@@ -96,11 +96,10 @@ if "refuse" in rule:
                 "type": "result",
                 "subtype": "error_during_execution",
                 "is_error": True,
-                "num_turns": 0,
                 "session_id": session,
-                "total_cost_usd": rule["refuse"].get("cost", 0),
-                "modelUsage": {},
-                "errors": [rule["refuse"]["saying"]],
+                "errors": [rule["refuse"]["saying"].replace("{session}", session)],
+                # Whatever else it says of itself: its cost, its turns, what it used.
+                **rule["refuse"].get("also", {}),
             }
         ),
         flush=True,

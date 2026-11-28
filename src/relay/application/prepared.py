@@ -74,18 +74,20 @@ async def find(pool: Pool, code: str) -> Prepared | None:
     return Prepared(**row) if row else None
 
 
-async def end(pool: Pool, code: str, why: str) -> bool:
+async def end(pool: Pool, code: str, why: str, taken_by: str | None = None) -> bool:
     """A prepared action that will never be confirmed: stale, or expired. Said once. True
     if this is what settled it. False if it changed nothing: a confirmation took the
     code a moment before, or it had ended already, and what is true of it is to be read
     again and not assumed."""
     async with pool.connection() as connection:
         ended = await connection.execute(
-            # Never of a code a confirmation has taken: that one is settled by what its
-            # confirmation decides, and by nothing said of it meanwhile.
+            # Never of a code another confirmation has taken: that one is settled by
+            # what its confirmation decides, and by nothing said of it meanwhile. The
+            # confirmation that took it may end it itself: it began, decided nothing,
+            # and has now found there is nothing left for it to decide.
             "UPDATE prepared_actions SET ended = %s WHERE code = %s AND ended IS NULL "
-            "AND consumed_by IS NULL",
-            (why, code),
+            "AND (consumed_by IS NULL OR consumed_by = %s)",
+            (why, code, taken_by),
         )
     return ended.rowcount == 1
 

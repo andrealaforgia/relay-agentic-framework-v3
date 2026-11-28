@@ -97,32 +97,46 @@ class Ran:
     # with what it was given, as the session it was asked to be, and ended as that one.
     accepted: bool = False
 
-    @property
-    def could_not_resume(self) -> bool:
-        """The provider said, before anything was started or charged, that it has no such
-        session. Only this is a reason to make the turn again with a new one: a run that
-        merely ended without saying how may have been a call, and is left as one."""
-        if self.started is not None or self.terminal is None or self.terminal.succeeded:
+    # The provider said, of exactly the session asked for and before anything was
+    # started or charged, that it has no such session. Only this is a reason to make
+    # the turn again with a new one.
+    could_not_resume: bool = False
+
+
+def refused_to_resume(terminal: Terminal, wanted: str) -> bool:
+    """Whether a result is the provider's refusal of a session it does not have, as CLI
+    2.1.332 gives it: an error naming that session, with a cost of nought, no turn made,
+    no model billed and every counter nought, each said and none left out. Anything
+    missing or anything other than nought means it may have been a call, and one call is
+    all a turn is given."""
+    said = terminal.envelope
+    if said.get("is_error") is not True or said.get("session_id") != wanted:
+        return False
+    if f"No conversation found with session ID: {wanted}" not in [
+        each for each in said.get("errors") or () if isinstance(each, str)
+    ]:
+        return False
+    for explicit in ("total_cost_usd", "num_turns"):
+        value = said.get(explicit)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != 0:
             return False
-        # Nothing charged and nothing used: the real refusal reports a cost of nought and
-        # counters that are all nought, with no turn made.
-        if self.terminal.provider_cost_usd not in (None, Decimal(0)):
-            return False
-        if self.terminal.envelope.get("num_turns") not in (None, 0):
-            return False
-        if any(
-            count
-            for each in self.terminal.usage
-            for count in (
-                each.input_tokens,
-                each.output_tokens,
-                each.cache_read_tokens,
-                each.cache_write_tokens,
-            )
-        ):
-            return False
-        said = json.dumps(self.terminal.envelope.get("errors", ""))
-        return "No conversation found" in said
+    if said.get("modelUsage") != {} or not isinstance(said.get("usage"), dict):
+        return False
+    return _all_nought(said["usage"])
+
+
+def _all_nought(reported: Any) -> bool:
+    """Every number anywhere in what was reported is nought: whatever counters a version
+    of the CLI reports, none of them says anything was used."""
+    if isinstance(reported, bool) or reported is None or isinstance(reported, str):
+        return True
+    if isinstance(reported, (int, float)):
+        return reported == 0
+    if isinstance(reported, dict):
+        return all(_all_nought(each) for each in reported.values())
+    if isinstance(reported, list):
+        return all(_all_nought(each) for each in reported)
+    return False
 
 
 class Abandon:
@@ -201,6 +215,9 @@ async def call(
     """One call of the CLI: what it said is passed on as it streams, once it has started
     as the session it was asked to be, with what it was given and nothing else."""
     wanted = str(resume if resume is not None else new)
+    if abandon is not None and abandon.asked:
+        # Interrupted before anything was launched: nothing is, and that is known.
+        return Ran("not_started", "the host was interrupted before the call was launched")
     try:
         process = await asyncio.create_subprocess_exec(
             *command(launch, config, resume=resume, new=new),
@@ -252,6 +269,10 @@ async def call(
             os.killpg(process.pid, signal.SIGKILL)
         with contextlib.suppress(Exception):
             await process.wait()
+        if abandon is not None:
+            # Reaped: the group is no longer this call's to signal. Its number may be
+            # another process's by the time anything is interrupted.
+            abandon.group = 0
     if ended_for is not None:
         # Ended by Relay after it was launched: what it did before that nobody can say,
         # and whatever it was charged is not known.
@@ -276,6 +297,7 @@ async def call(
             or "a result came from a run that never said what it started with",
             None,
             terminal,
+            could_not_resume=resume is not None and refused_to_resume(terminal, wanted),
         )
     if terminal.session_id != wanted:
         return Ran(

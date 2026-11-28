@@ -145,6 +145,16 @@ async def test_a_turn_left_open_past_its_own_deadline_is_uncertain_to_whoever_re
     after = (await live_usage(pool, PROJECT))["by_role"]["interpreter"]
     assert (after["calls"], after["calls_whose_end_is_not_known"]) == (1, 0)
     assert after["charged_by_the_provider"]["usd"] == "0.001"
+    # 3C-S4-2.5: and that it was never launched is as definite. A host held past its
+    # own deadline, swept by another session, then finds its CLI cannot be launched.
+    never = await conversations.begin_turn(pool, talk, "held up", MODEL, gives_up_after=0.0)
+    assert await conversations.give_up_on_turns_left_open(pool, PROJECT) == 1
+    assert (await live_usage(pool, PROJECT))["calls_whose_end_is_not_known"] == 1
+    assert await conversations.settle_turn(
+        pool, never.turn_id, "not_started", reason="could not be launched"
+    )
+    cleared = await live_usage(pool, PROJECT)
+    assert (cleared["calls_whose_end_is_not_known"], cleared["calls_that_never_started"]) == (0, 1)
     # A turn nobody knows the end of for another reason is not replaced by a guess.
     await conversations.settle_turn(pool, slow.turn_id, "uncertain", reason="no result")
     assert not await conversations.settle_turn(pool, slow.turn_id, "applied", reply="?")
@@ -212,6 +222,11 @@ async def test_the_persons_own_words_are_kept_against_the_note_they_answered(
         await conversations.note_answered(pool, talk, "0")  # nothing has been said yet
     earlier = await conversations.begin_turn(pool, talk, "Before any question.", MODEL)
     note = await conversations.note_question(pool, talk, " Does it apply to exports? ")
+    # 3C-S4-2.7: made in a turn, and "answered" in that same turn with no turn named:
+    # what the person typed before the question existed is not its answer. It stays open.
+    with pytest.raises(conversations.NotThisConversation, match="said nothing since that note"):
+        await conversations.note_answered(pool, talk, str(note))
+    assert (await conversations.context(pool, PROJECT))["notes"][0]["outstanding"] is True
     other = await conversations.note_question(pool, talk, "And to books?")
     first = await conversations.begin_turn(pool, talk, "No, exports are zero-rated.", MODEL)
 
@@ -234,9 +249,9 @@ async def test_the_persons_own_words_are_kept_against_the_note_they_answered(
     # still the words of the turn it was given in, which the Interpreter names.
     again = await conversations.open_conversation(pool, PROJECT)
     await conversations.begin_turn(pool, again, "hello again", MODEL)
-    with pytest.raises(conversations.NotThisConversation, match="no one turn after that note"):
+    with pytest.raises(conversations.NotThisConversation, match="no one turn of"):
         await conversations.note_answered(pool, again, str(note), "ffffffff")
-    with pytest.raises(conversations.NotThisConversation, match="no one turn after that note"):
+    with pytest.raises(conversations.NotThisConversation, match="said nothing since that note"):
         # Said before the question was thought of: it answers nothing.
         await conversations.note_answered(pool, again, str(note), str(earlier.turn_id))
     words = await conversations.note_answered(pool, again, str(note)[:23], str(first.turn_id))

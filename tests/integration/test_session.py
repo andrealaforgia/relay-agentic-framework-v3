@@ -25,6 +25,21 @@ from tests.integration.story_world import STANDARD_RATE
 from tests.integration.test_deciding_commands import PASSPHRASE, Desk
 from tests.integration.trunk_world import PROJECT
 
+# What the real CLI says with its refusal of a session it does not have: that nothing
+# was charged, no turn made, no model billed and nothing used, each said.
+NOUGHT = {
+    "total_cost_usd": 0,
+    "num_turns": 0,
+    "modelUsage": {},
+    "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0},
+    },
+}
+GONE = "No conversation found with session ID: {session}"
 STAND_IN = Path(__file__).resolve().parent.parent / "fixtures" / "claude" / "session_claude.py"
 MODEL = "claude-haiku-5-5"
 
@@ -425,12 +440,9 @@ async def test_a_resume_that_ends_without_saying_how_is_one_call_and_not_two(tal
         {"when": "second", "vanish": True, "say": "(nothing)"},
         {"when": "third", "no_start": True, "say": "A result with no start."},
         # An error before the start that is not the provider saying it has no such session.
-        {"when": "fourth", "refuse": {"saying": "Not logged in"}},
+        {"when": "fourth", "refuse": {"saying": "Not logged in", "also": NOUGHT}},
         # And one that says so, and says it cost something: then it was a call.
-        {
-            "when": "fifth",
-            "refuse": {"saying": "No conversation found with session ID: x", "cost": 0.01},
-        },
+        {"when": "fifth", "refuse": {"saying": GONE, "also": {**NOUGHT, "total_cost_usd": 0.01}}},
     )
 
     await talk.say("first", "second", "third", "fourth", "fifth")
@@ -450,6 +462,123 @@ async def test_a_resume_that_ends_without_saying_how_is_one_call_and_not_two(tal
     costs = talk.desk.anyone("costs", "--project", PROJECT).out
     assert "the interpreter: 4 call(s), and 1 whose end is not known" in costs
     assert "charged by the provider: 0.014 USD over 4 call(s)" in costs
+
+
+def test_only_the_whole_of_the_providers_refusal_is_a_refusal() -> None:
+    """3C-S4-2.1: what is missing is not nought. The refusal as CLI 2.1.332 gave it is
+    one; the same words with anything left out, or anything that was used or charged, is
+    a result that may have been a call."""
+    wanted = "da166473-0bd2-4c15-90e8-a02ff14d7c92"
+    real = {
+        "type": "result", "subtype": "error_during_execution", "duration_ms": 0,
+        "is_error": True, "num_turns": 0, "stop_reason": None, "session_id": wanted,
+        "total_cost_usd": 0,
+        "usage": {
+            "output_tokens_details": {"thinking_tokens": 0}, "input_tokens": 0,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0,
+            "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+            "service_tier": "standard",
+            "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0},
+            "inference_geo": "", "iterations": [], "speed": "standard", "fallback_credit": None,
+        },
+        "modelUsage": {}, "permission_denials": [],
+        "errors": [f"No conversation found with session ID: {wanted}"], "result_index": 0,
+    }  # fmt: skip
+
+    def refused(**changed: Any) -> bool:
+        said = {name: value for name, value in {**real, **changed}.items() if value is not ...}
+        return host.refused_to_resume(host.Terminal(said), wanted)
+
+    assert refused()
+    # Left out: its cost, its turns, what it used, whom it billed.
+    for missing in ("total_cost_usd", "num_turns", "usage", "modelUsage"):
+        assert not refused(**{missing: ...}), missing
+    assert not refused(total_cost_usd=..., num_turns=..., usage=..., modelUsage=...)
+    # Or contradicted: something written to the cache, a model charged, a turn made.
+    lifetimes = {**real["usage"], "cache_creation": {"ephemeral_1h_input_tokens": 500}}
+    assert not refused(usage=lifetimes)
+    assert not refused(modelUsage={"claude-haiku-5-5": {"costUSD": 0.01}})
+    assert not refused(num_turns=1) and not refused(total_cost_usd=0.01)
+    assert not refused(total_cost_usd=None) and not refused(num_turns=False)
+    # Or of another session, or not an error, or in other words.
+    assert not refused(session_id="another") and not refused(is_error=False)
+    assert not refused(errors=["No conversation found with session ID: another"])
+    assert not refused(errors=[]) and not refused(errors=...)
+
+
+async def test_a_partial_or_contradicted_refusal_is_one_call_whose_use_is_kept(
+    talk: Talk,
+) -> None:
+    """3C-S4-2.1, through the session: one launch for each, and what each reported is in
+    `relay costs`."""
+    billed = {MODEL: {"inputTokens": 5, "outputTokens": 1, "cacheReadInputTokens": 0,
+                      "cacheCreationInputTokens": 0, "costUSD": 0.01}}  # fmt: skip
+    written = {**NOUGHT["usage"], "cache_creation": {"ephemeral_1h_input_tokens": 500}}  # type: ignore[dict-item]
+    talk.script(
+        {"when": "first", "say": "One."},
+        {"when": "says nothing of itself", "refuse": {"saying": GONE}},
+        {
+            "when": "wrote to the cache",
+            "refuse": {"saying": GONE, "also": {**NOUGHT, "usage": written}},
+        },
+        {
+            "when": "billed a model",
+            "refuse": {"saying": GONE, "also": {**NOUGHT, "modelUsage": billed}},
+        },
+        {"when": "really gone", "say": "Turn {turns}."},
+    )
+
+    def and_the_transcript_is_lost() -> str:
+        for each in (talk.home / "sessions").iterdir():
+            each.unlink()
+        return "really gone"
+
+    await talk.say(
+        "first", "says nothing of itself", "wrote to the cache", "billed a model",
+        and_the_transcript_is_lost,
+    )  # fmt: skip
+
+    launched = talk.launched()
+    # One launch for each of the three; two only for the one the provider really refused.
+    assert [each["resumed"] for each in launched] == [False, True, True, True, True, False]
+    _, bare, cached, charged, afresh = await talk.turns()
+    assert (bare["state"], cached["state"], charged["state"]) == ("errored",) * 3
+    assert charged["usage"][0]["provider_cost_usd"] == "0.01"  # what it reported is kept
+    assert (afresh["state"], afresh["continued"]) == ("applied", False)
+    costs = talk.desk.read("costs", "--project", PROJECT)
+    assert costs["by_role"]["interpreter"]["calls"] == 5
+    assert costs["by_model"][MODEL]["charged_usd"] == "0.014"  # 0.002 twice, and the 0.01
+
+
+async def test_a_host_interrupted_before_it_launches_anything_launches_nothing(
+    talk: Talk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3C-S4-2.2: interrupted while it is still reading the record for the call."""
+    import asyncio
+
+    talk.script({"when": "first", "say": "One."})
+    read, reached, release = conversations.context, asyncio.Event(), asyncio.Event()
+
+    async def held(*arguments: Any) -> Any:
+        reached.set()
+        await release.wait()
+        return await read(*arguments)
+
+    monkeypatch.setattr(conversations, "context", held)
+    session = asyncio.create_task(talk.say("first"))
+    await asyncio.wait_for(reached.wait(), 30)
+
+    session.cancel()
+    await asyncio.sleep(0.1)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await session
+
+    assert talk.launched() == []  # nothing was launched, and that is what is on record
+    [turn] = await talk.turns()
+    assert turn["state"] == "not_started" and "before the call was launched" in turn["reason"]
+    account = await live_usage(talk.world.database, PROJECT)
+    assert (account["calls_that_never_started"], account["calls_whose_end_is_not_known"]) == (1, 0)
 
 
 async def test_a_run_is_held_to_the_session_it_was_asked_to_be(talk: Talk) -> None:
@@ -495,6 +624,10 @@ async def test_a_result_relay_has_read_is_recorded_though_the_host_is_interrupte
     monkeypatch.setattr(conversations, "settle_turn", held)
     session = asyncio.create_task(talk.say("first"))
     await asyncio.wait_for(reached.wait(), 30)
+    # 3C-S4-2.3: the call's process has been reaped by now. Its group is no longer the
+    # host's to signal: the number may be another process's.
+    signalled: list[int] = []
+    monkeypatch.setattr(host.os, "killpg", lambda group, _: signalled.append(group))
 
     session.cancel()  # Ctrl-C, here
     await asyncio.sleep(0.2)
@@ -505,6 +638,7 @@ async def test_a_result_relay_has_read_is_recorded_though_the_host_is_interrupte
     [turn] = await talk.turns()
     assert (turn["state"], turn["reply"]) == ("applied", "One.")
     assert turn["provider_cost_usd"] == Decimal("0.002")
+    assert signalled == []
     account = await live_usage(talk.world.database, PROJECT)
     assert account["by_role"]["interpreter"]["charged_by_the_provider"] == {
         "usd": "0.002",
@@ -615,6 +749,19 @@ async def test_starting_from_an_analysis_is_starting_from_that_version(talk: Tal
         "problem": "VAT is added twice on export.",
         "analysis": "1",
     }
+    # 3C-S4-2.6: and before any receipt exists. A command stopped at its prompt has taken
+    # its handle, for the version it named; the handle is not another version's to use.
+    stopped = desk.po(
+        "feature", "start", "--analysis", "1", "--request-id", "stopped", typing=("not it",)
+    )
+    assert stopped.code == 1
+    for different in (["--analysis", "2"], ["VAT is added twice on export."]):
+        refused = desk.po("feature", "start", *different, "--request-id", "stopped")
+        assert refused.code == 1 and "stopped" in refused.printed, refused.printed
+        assert "passphrase" not in refused.shown  # refused before anything is asked
+    assert await world.column("SELECT count(*) FROM features") == [1]
+    resumed = desk.po("feature", "start", "--analysis", "1", "--request-id", "stopped")
+    assert resumed.code == 0 and "started F2" in resumed.printed
     again = desk.po("feature", "start", "--analysis", "1", "--request-id", "start-from-one")
     other = desk.po("feature", "start", "--analysis", "2", "--request-id", "start-from-one")
     stated = desk.po(
@@ -623,7 +770,7 @@ async def test_starting_from_an_analysis_is_starting_from_that_version(talk: Tal
     assert again.code == 0 and "started F1 (as on record)" in again.printed
     for different in (other, stated):
         assert different.code == 1 and "a request for something else" in different.printed
-    assert await world.column("SELECT count(*) FROM features") == [1]
+    assert await world.column("SELECT count(*) FROM features") == [2]
 
 
 async def test_with_no_statement_of_policy_no_session_is_launched(talk: Talk) -> None:
@@ -774,7 +921,10 @@ async def test_the_real_cli_holds_a_conversation_through_relays_server(talk: Tal
     )
     [code] = await world.column("SELECT code FROM prepared_actions")
     assert await world.column("SELECT state FROM gates") == ["open"]  # the model decided nothing
-    assert await world.column("SELECT target, prepared_by FROM prepared_actions") == [str(gate)]
+    assert await world.column("SELECT target FROM prepared_actions") == [str(gate)]
+    assert await world.column("SELECT prepared_by FROM prepared_actions") == [
+        "the Interpreter, in the Product Owner's session"
+    ]
     assert str(code) in "\n".join(talk.heard)
     confirmed = talk.desk.po("confirm", str(code))
     assert confirmed.code == 0, confirmed.printed

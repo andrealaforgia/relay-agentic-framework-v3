@@ -287,6 +287,39 @@ async def test_context_gives_a_returning_person_the_state_the_commands_give(
     assert feature["state"] == desk.read("status")["features"][0]["state"] == "paused"
 
 
+async def test_a_confirmation_that_can_no_longer_finish_is_not_offered_for_ever(
+    session: Session,
+) -> None:
+    """3C-S4-2.8: a confirmation took the code and died; the gate was then decided another
+    way. Confirming again says it is stale, for good, and `context` stops offering it."""
+    world, desk = session.world, session.desk
+    desk.shell["RELAY_PROJECT"] = PROJECT
+    gate = await world.roadmap(STANDARD_RATE)
+    code = (await session.call("prepare", action="approve", of=str(gate), why="as asked"))[
+        "prepared"
+    ]
+    assert await prepared.consume(world.database, code, f"confirm:{code}")
+    await world.decide(gate, "request_changes", reason="split it")
+    [offered] = (await session.call("context"))["prepared_and_not_confirmed"]
+    assert offered["code"] == code  # until somebody tries it, it looks as if it could finish
+
+    stale = desk.po("confirm", code)
+
+    assert stale.code == 1 and "stale: nothing changed" in stale.printed
+    assert (await session.call("context"))["prepared_and_not_confirmed"] == []
+    again = desk.po("confirm", code)
+    assert again.code == 1 and "stale" in again.printed and "Nothing was done" in again.printed
+    assert await world.column("SELECT outcome FROM gates") == ["changes_requested"]
+    # A code another confirmation holds is still not ended by anyone else.
+    other = (await session.call("prepare", action="pause", of="F1", reason="r", why="w"))[
+        "prepared"
+    ]
+    assert await prepared.consume(world.database, other, f"confirm:{other}")
+    assert not await prepared.end(world.database, other, "stale", taken_by="confirm:someone-else")
+    assert not await prepared.end(world.database, other, "stale")
+    assert await prepared.end(world.database, other, "stale", taken_by=f"confirm:{other}")
+
+
 async def test_what_is_written_to_the_client_is_the_protocol_and_nothing_else(
     session: Session,
 ) -> None:

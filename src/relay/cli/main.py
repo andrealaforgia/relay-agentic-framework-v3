@@ -450,6 +450,14 @@ def _typed(project: str, asked: argparse.Namespace) -> str:
             getattr(asked, "target", "") or "",
             getattr(asked, "text", None) or "",
             getattr(asked, "reason", None) or "",
+            # A feature started from a version of the analysis is asked for as that
+            # version: the same words stated by the person, or another version saying
+            # the same, is another request, from the moment its handle is taken.
+            *(
+                [f"analysis {asked.analysis}"]
+                if getattr(asked, "analysis", None) is not None
+                else []
+            ),
         ]
     )
 
@@ -693,8 +701,14 @@ async def _confirm(asked: argparse.Namespace, command: Sequence[str]) -> int:
             if moved:
                 # What it was prepared against is closed, or is no longer what was
                 # shown. That is this code's answer, for good.
+                # Said durably, also of a code this same confirmation took earlier and
+                # then decided nothing under: it is not offered again as something
+                # that confirming would finish.
                 await prepared.end(
-                    pool, code, "stale: what this was prepared against has changed since"
+                    pool,
+                    code,
+                    "stale: what this was prepared against has changed since",
+                    taken_by=request_id,
                 )
                 print(
                     "stale: nothing changed. What this was prepared against has been "

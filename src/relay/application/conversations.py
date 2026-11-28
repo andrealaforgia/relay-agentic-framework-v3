@@ -125,7 +125,9 @@ async def settle_turn(
                 "ended_at = clock_timestamp() WHERE turn_id = %s AND (state = 'intended' "
                 # Given up on, and now known after all: a definite result that arrives
                 # late replaces "nobody knows". Nothing replaces a definite result.
-                "OR (state = 'uncertain' AND reason = %s AND %s IN ('applied', 'errored'))) "
+                "OR (state = 'uncertain' AND reason = %s "
+                # That it was never launched is as definite as that it ended.
+                "AND %s IN ('applied', 'errored', 'not_started'))) "
                 "RETURNING conversation_id",
                 (
                     state,
@@ -269,8 +271,8 @@ async def note_answered(
         if said_in is None:
             turns = await (
                 await connection.execute(
-                    "SELECT turn_id, said FROM conversation_turns WHERE conversation_id = %s "
-                    "ORDER BY number DESC LIMIT 1",
+                    "SELECT turn_id, said, started_at FROM conversation_turns "
+                    "WHERE conversation_id = %s ORDER BY number DESC LIMIT 1",
                     (conversation,),
                 )
             ).fetchall()
@@ -281,17 +283,25 @@ async def note_answered(
             # `context` lists beside it, in this conversation or an earlier one.
             turns = await (
                 await connection.execute(
-                    "SELECT turn_id, said FROM conversation_turns WHERE project_id = %s "
-                    "AND turn_id::text LIKE %s || '%%' AND started_at > %s",
-                    (of, said_in.strip().lower(), found[0]["noted_at"]),
+                    "SELECT turn_id, said, started_at FROM conversation_turns "
+                    "WHERE project_id = %s AND turn_id::text LIKE %s || '%%'",
+                    (of, said_in.strip().lower()),
                 )
             ).fetchall()
             if len(turns) != 1:
                 raise NotThisConversation(
-                    f"no one turn after that note is {said_in!r}: `context` lists what the "
+                    f"no one turn of {of} is {said_in!r}: `context` lists what the "
                     "person has said since each open note, with the turn it was said in"
                 )
         [turn] = turns
+        if turn["started_at"] <= found[0]["noted_at"]:
+            # By either route: what was typed before the question was thought of is
+            # what prompted it, and answers nothing. The note stays open until the
+            # person says something more.
+            raise NotThisConversation(
+                "the person has said nothing since that note was made: it is answered by "
+                "something they say after it"
+            )
         await connection.execute(
             "UPDATE notes SET answered_in = %s, answer = %s, answered_at = clock_timestamp() "
             "WHERE note_id = %s",

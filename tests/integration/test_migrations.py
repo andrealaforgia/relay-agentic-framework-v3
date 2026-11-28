@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,7 @@ SHIPPED = {
     "0020_held_since.sql": "b88fe7d42a6ec7dfac1d0dd063858be3aac271eae6f6805c9eb19a582ff30d4b",
     "0021_conversations.sql": "d89852099301e96df5af8a13b72f5a4a0e852e072c35cb4f390e701081723300",
     "0022_turn_deadlines.sql": "19a770f04366b31d24a8997169a8089eb5a8407b374fd2afd80baa11f867f735",
+    "0023_turns_open_before_deadlines.sql": "6892ad233a4816997f50d8113e908153d325f3bdf4e4de207ff346825cace4fc",
 }
 
 
@@ -331,6 +333,88 @@ async def test_an_installation_opened_by_either_build_that_was_pushed_with_0018_
             else:
                 assert sorted(applied) == ["0019_confirmation.sql", *later]
                 assert code["consumed_by"] is None and which["passphrase_revision"] == 0
+    finally:
+        async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+            await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')
+
+
+async def test_a_turn_left_open_by_the_build_before_deadlines_is_recovered_after_upgrade(
+    namespace: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3C-S4-2.4: a session of the build that had `0021` and no deadlines was interrupted.
+    After the upgrade its open turn has a deadline, from when it started, and is read as
+    one nobody knows the end of; a turn that was settled keeps its charge untouched."""
+    from importlib import resources
+
+    from relay.application.conversations import give_up_on_turns_left_open
+    from relay.application.usage import live_usage
+    from relay.persistence import database as database_module
+    from relay.persistence.database import open_pool
+    from tests.integration.conftest import DATABASE_URL
+
+    real = resources.files("relay.persistence") / "migrations"
+    then = tmp_path / "persistence" / "migrations"
+    then.mkdir(parents=True)
+    for script in real.iterdir():
+        if script.name.endswith(".sql") and script.name < "0022":
+            (then / script.name).write_bytes(script.read_bytes())
+
+    class ThatBuild:
+        @staticmethod
+        def files(_: str) -> Path:
+            return tmp_path / "persistence"
+
+    async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+        await connection.execute(f'CREATE SCHEMA "{namespace}"')
+    try:
+        async with open_pool(DATABASE_URL, schema=namespace) as pool:
+            with monkeypatch.context() as that:
+                that.setattr(database_module, "resources", ThatBuild)
+                await migrate(pool)
+            async with pool.connection() as connection:
+                await connection.execute(
+                    "INSERT INTO projects (project_id, repository, trunk) VALUES ('vat', 'r', 'main')"
+                )
+                await connection.execute(
+                    "INSERT INTO conversations (conversation_id, project_id) VALUES "
+                    "('00000000-0000-7000-8000-000000000001', 'vat')"
+                )
+                for number, state, more in (
+                    (1, "applied", ", ended_at, provider_cost_usd, usage"),
+                    (2, "intended", ""),  # interrupted two hours ago
+                    (3, "intended", ""),  # and one that began a minute ago
+                ):
+                    await connection.execute(
+                        "INSERT INTO conversation_turns (turn_id, conversation_id, project_id, "
+                        f"number, said, model, state, started_at{more}) VALUES (gen_random_uuid(), "
+                        "'00000000-0000-7000-8000-000000000001', 'vat', %s, 'said', 'm', %s, "
+                        "now() - %s::interval" + (", now(), 0.25, '[]'::jsonb)" if more else ")"),
+                        (number, state, "1 minute" if number == 3 else "2 hours"),
+                    )
+
+            applied = await migrate(pool)
+
+            assert "0023_turns_open_before_deadlines.sql" in applied
+            account = (await live_usage(pool, "vat"))["by_role"]["interpreter"]
+            assert (account["calls"], account["calls_whose_end_is_not_known"]) == (1, 1)
+            assert account["calls_in_flight"] == 1  # the one a minute old may be running yet
+            assert account["charged_by_the_provider"]["usd"] == "0.25"
+            assert await give_up_on_turns_left_open(pool, "vat") == 1
+            async with pool.connection() as connection:
+                rows = await (
+                    await connection.execute(
+                        "SELECT number, state, provider_cost_usd, gives_up_at IS NOT NULL AS "
+                        "timed, gives_up_at - started_at AS allowed FROM conversation_turns "
+                        "ORDER BY number"
+                    )
+                ).fetchall()
+            assert [(each["state"], each["timed"]) for each in rows] == [
+                ("applied", False),  # settled: not touched
+                ("uncertain", True),
+                ("intended", True),
+            ]
+            assert rows[0]["provider_cost_usd"] == Decimal("0.25")
+            assert rows[1]["allowed"].total_seconds() == 31 * 60
     finally:
         async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
             await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')
