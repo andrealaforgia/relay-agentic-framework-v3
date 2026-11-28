@@ -6,7 +6,7 @@
 CREATE FUNCTION conversation_turns_have_a_deadline() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.gives_up_at IS NULL AND NEW.state = 'intended' THEN
+    IF NEW.gives_up_at IS NULL THEN
         NEW.gives_up_at := NEW.started_at + interval '31 minutes';
     END IF;
     RETURN NEW;

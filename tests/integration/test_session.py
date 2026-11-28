@@ -710,8 +710,14 @@ async def test_a_call_whose_words_cannot_be_shown_is_settled_before_the_host_giv
     talk.script({"when": "first", "say": "One."})
     pending = ["first"]
 
+    said: list[str] = []
+
     def nobody_is_listening(text: str) -> None:
-        raise BrokenPipeError(32, "Broken pipe")
+        # Only as the session's own words are passed on: anything Relay says after is
+        # taken, so that it is this failure that is seen to end the session.
+        said.append(text)
+        if len(said) == 1:
+            raise BrokenPipeError(32, "Broken pipe")
 
     with pytest.raises(BrokenPipeError):
         await host.converse(
