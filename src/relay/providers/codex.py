@@ -1,0 +1,395 @@
+"""The Codex CLI as a provider, on its own terms (specification 3.3).
+
+Nothing here is taken from the Claude adapter by assumption: what `codex exec` takes and
+emits was read from `codex-cli 0.167.1` itself, and is said where it is used.
+
+The launch is for a role that reads what it is told and writes a reply: no repository, an
+empty directory, the read-only sandbox, web search off, and every feature that gives the
+model a tool switched off. With all of that the model is still told it has an `exec`
+function; called, it fails closed. A run in whose stream any tool item appears is not the
+run that was launched, and is ended.
+
+The stream does not say which model answered or what the call cost. Neither is supplied
+here: the model billed is unknown, the charge is unknown, and the counters are kept under
+the names Codex gives them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from relay.providers.claude import (
+    _NEEDED_TO_START,
+    Outcome,
+    ProviderResult,
+    ProviderUnavailable,
+    Request,
+    resolved,
+)
+from relay.providers.stream import ModelUsage
+
+NAME = "codex"
+# Every feature of 0.167.1 that gives a model a tool or a way to act, switched off for a
+# role that only reads and replies. A feature added by a later version is not in this
+# list: the stream is watched for any tool item, and a run that shows one is ended.
+FEATURES_OFF = (
+    "shell_tool",
+    "unified_exec",
+    "code_mode_host",
+    "multi_agent",
+    "goals",
+    "browser_use",
+    "browser_use_external",
+    "in_app_browser",
+    "computer_use",
+    "apps",
+    "plugins",
+    "remote_plugin",
+    "image_generation",
+    "view_image",
+    "skill_search",
+    "tool_suggest",
+    "sleep_tool",
+    "hooks",
+)
+# The kinds of item a model's own words and thinking come as. Anything else in the
+# stream is a tool at work.
+_WORDS = ("agent_message", "reasoning", "error")
+_ASKING_FOR = 30.0
+_ONE_LINE_LIMIT = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class CodexEnded:
+    """How a Codex call ended, as its stream said: completed or failed, with the events
+    kept as they came."""
+
+    envelope: dict[str, Any]
+
+    @property
+    def succeeded(self) -> bool:
+        return self.envelope.get("ended") == "turn.completed"
+
+    @property
+    def subtype(self) -> str | None:
+        ended = self.envelope.get("ended")
+        return ended if isinstance(ended, str) else None
+
+    @property
+    def terminal_reason(self) -> str | None:
+        failure = self.envelope.get("failure")
+        return failure if isinstance(failure, str) else None
+
+    @property
+    def session_id(self) -> str | None:
+        thread = self.envelope.get("thread_id")
+        return thread if isinstance(thread, str) else None
+
+    @property
+    def text(self) -> str | None:
+        """The last thing the model said before the turn ended."""
+        said = self.envelope.get("messages") or []
+        return said[-1] if said and isinstance(said[-1], str) else None
+
+    @property
+    def structured_output(self) -> Any:
+        """The reply, if the last message is one: an object, as the schema asks for one.
+        A last message that is prose, or JSON that is no object, is no reply."""
+        if not self.succeeded or self.text is None:
+            return None
+        try:
+            reply = json.loads(self.text)
+        except ValueError:
+            return None
+        return reply if isinstance(reply, dict) else None
+
+    @property
+    def provider_cost_usd(self) -> Decimal | None:
+        return None  # the stream gives none, and none is made up
+
+    @property
+    def usage(self) -> tuple[ModelUsage, ...]:
+        counted = self.envelope.get("usage")
+        if not isinstance(counted, dict):
+            return ()
+        counters = {
+            str(name): value
+            for name, value in counted.items()
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+        if not counters:
+            return ()
+        return (
+            ModelUsage(
+                # Which model was billed is not in the stream.
+                model=None,
+                input_tokens=None,
+                output_tokens=None,
+                cache_read_tokens=None,
+                cache_write_tokens=None,
+                cache_write_5m_tokens=None,
+                cache_write_1h_tokens=None,
+                provider_cost_usd=None,
+                counters=counters,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class Read:
+    """What a Codex stream has said so far."""
+
+    thread_id: str | None = None
+    messages: tuple[str, ...] = ()
+    # Items that are a tool at work, as they came.
+    tools: tuple[dict[str, Any], ...] = ()
+    ended: str | None = None
+    failure: str | None = None
+    usage: dict[str, Any] | None = None
+    events: tuple[dict[str, Any], ...] = ()
+
+    def with_line(self, line: str) -> Read:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return self
+        if not isinstance(event, dict) or self.ended is not None:
+            # Nothing after the end of the turn is part of the turn.
+            return self
+        kind, more = event.get("type"), dict(self.__dict__)
+        more["events"] = (*self.events, event)
+        if kind == "thread.started" and isinstance(event.get("thread_id"), str):
+            more["thread_id"] = event["thread_id"]
+        elif kind in ("item.started", "item.completed"):
+            item = event.get("item")
+            if isinstance(item, dict):
+                if item.get("type") not in _WORDS:
+                    more["tools"] = (*self.tools, item)
+                elif (
+                    kind == "item.completed"
+                    and item.get("type") == "agent_message"
+                    and isinstance(item.get("text"), str)
+                ):
+                    more["messages"] = (*self.messages, item["text"])
+        elif kind == "turn.completed":
+            more["ended"] = "turn.completed"
+            more["usage"] = event.get("usage") if isinstance(event.get("usage"), dict) else None
+        elif kind == "turn.failed":
+            error = event.get("error")
+            more["ended"] = "turn.failed"
+            more["failure"] = (
+                str(error.get("message")) if isinstance(error, dict) else "the turn failed"
+            )
+            more["usage"] = event.get("usage") if isinstance(event.get("usage"), dict) else None
+        return Read(**more)
+
+    def as_ended(self) -> CodexEnded:
+        return CodexEnded(
+            {
+                "provider": NAME,
+                "thread_id": self.thread_id,
+                "ended": self.ended,
+                "failure": self.failure,
+                "usage": self.usage,
+                "messages": list(self.messages),
+                "events": list(self.events),
+            }
+        )
+
+
+def read_codex(lines: Iterable[str]) -> Read:
+    read = Read()
+    for line in lines:
+        read = read.with_line(line)
+    return read
+
+
+def arguments(model: str, schema: Path, workdir: Path) -> list[str]:
+    """What `codex exec` is launched with, after the binary: every one of them is part of
+    what a pass of the bounds is a pass of."""
+    return [
+        "exec",
+        "--json",
+        "--output-schema", str(schema),
+        "-s", "read-only",
+        "--skip-git-repo-check",
+        "--ephemeral",
+        # Nothing is taken from the user's configuration or rules.
+        "--ignore-user-config",
+        "--ignore-rules",
+        # The provider's own search and page fetching run on the provider's side, where
+        # no sandbox of this host reaches: off.
+        "-c", 'web_search="disabled"',
+        *(part for feature in FEATURES_OFF for part in ("--disable", feature)),
+        "-m", model,
+        "-C", str(workdir),
+        "-",
+    ]  # fmt: skip
+
+
+class CodexAdapter:
+    name = NAME
+
+    def __init__(
+        self,
+        binary: str = "codex",
+        environment: Mapping[str, str] | None = None,
+        grace: float = 2.0,
+    ) -> None:
+        self._binary = resolved(binary)
+        self._environment = dict(
+            {name: value for name, value in os.environ.items() if name in _NEEDED_TO_START}
+            if environment is None
+            else environment
+        )
+        self._grace = grace
+
+    @property
+    def executable(self) -> str:
+        return self._binary
+
+    async def version(self) -> str:
+        """The installed CLI's version, asked now."""
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self._binary,
+                "--version",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=self._environment,
+            )
+        except OSError as failure:
+            raise ProviderUnavailable(f"the Codex CLI could not be run: {failure}") from None
+        try:
+            answered, _ = await asyncio.wait_for(process.communicate(), _ASKING_FOR)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise ProviderUnavailable("the Codex CLI did not answer --version in time") from None
+        if process.returncode != 0:
+            raise ProviderUnavailable("the Codex CLI did not answer --version")
+        return answered.decode(errors="replace").strip()
+
+    def prompt(self, request: Request) -> str:
+        """What the run is told: the agent's own instructions, as its definition has them,
+        and then the briefing. `codex exec` is given no agent by name."""
+        return f"{request.definition.prompt.rstrip()}\n\n---\n\n{request.briefing}"
+
+    async def invoke(
+        self,
+        request: Request,
+        *,
+        on_event: Callable[[Any], None] | None = None,
+        on_start: Callable[[int], None] | None = None,
+        on_result: Callable[[ProviderResult], None] | None = None,
+        checked: bool = True,
+    ) -> ProviderResult:
+        """One call. The outcome is what the stream is evidence of: a turn that completed
+        returned; a turn the provider said failed errored; a stream that ends with
+        neither is a call nobody knows the end of."""
+        with tempfile.TemporaryDirectory(prefix="relay-codex-") as scratch:
+            schema = Path(scratch) / "reply.schema.json"
+            schema.write_text(json.dumps(dict(request.schema)))
+            request.workdir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile() as complaints:
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        self._binary,
+                        *arguments(request.model, schema, request.workdir),
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=complaints,
+                        cwd=request.workdir,
+                        env=self._environment,
+                        start_new_session=True,
+                        limit=_ONE_LINE_LIMIT,
+                    )
+                except OSError as failure:
+                    return ProviderResult(
+                        Outcome.NOT_STARTED, reason=f"could not be launched: {failure}"
+                    )
+                group = process.pid
+                if on_start is not None:
+                    on_start(group)
+                read, reason, result = Read(), "", None
+                try:
+                    try:
+                        async with asyncio.timeout(request.timeout):
+                            assert process.stdin is not None and process.stdout is not None
+                            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                                process.stdin.write(self.prompt(request).encode())
+                                await process.stdin.drain()
+                            process.stdin.close()
+                            async for raw in process.stdout:
+                                before = len(read.events)
+                                read = read.with_line(raw.decode(errors="replace"))
+                                if on_event is not None:
+                                    for event in read.events[before:]:
+                                        on_event(event)
+                                if read.tools:
+                                    used = sorted({str(each.get("type")) for each in read.tools})
+                                    reason = (
+                                        "the run was not confined as asked: a tool was at "
+                                        f"work in it ({', '.join(used)})"
+                                    )
+                                if read.ended is not None or reason:
+                                    break
+                    except TimeoutError:
+                        reason = f"no result within {request.timeout} seconds"
+                    if read.ended is not None and not reason:
+                        ended = read.as_ended()
+                        result = ProviderResult(
+                            Outcome.RETURNED if ended.succeeded else Outcome.ERRORED,
+                            ended,
+                            reason="" if ended.succeeded else (ended.terminal_reason or ""),
+                            process_group=group,
+                        )
+                        if on_result is not None:
+                            on_result(result)
+                        with contextlib.suppress(TimeoutError):
+                            async with asyncio.timeout(self._grace):
+                                await process.wait()
+                finally:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(group, signal.SIGKILL)
+                    await asyncio.shield(process.wait())
+                if result is not None:
+                    return result
+                complaints.seek(0)
+                said = complaints.read()[-2000:].decode(errors="replace").strip()
+                reason = reason or "the run ended without saying how its turn ended"
+                return ProviderResult(
+                    Outcome.UNCERTAIN,
+                    # What it said before it stopped is kept as evidence, and is no reply.
+                    read.as_ended() if read.events else None,
+                    reason=f"{reason}: {said}" if said else reason,
+                    process_group=group,
+                    unusable=reason,
+                )
+
+
+def launch_identity(arguments_: Sequence[str]) -> list[str]:
+    """The launch's arguments with what differs from call to call taken out: the schema's
+    file, the working directory, the model. What is left is the same for every call of
+    the role, and is what a pass of its bounds is a pass of."""
+    kept, skip = [], False
+    for each in arguments_:
+        if skip:
+            kept.append("<per call>")
+            skip = False
+            continue
+        kept.append(each)
+        skip = each in ("--output-schema", "-C", "-m")
+    return kept

@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from relay.providers.definitions import AgentDefinition
-from relay.providers.stream import Event, Started, Terminal, read_line
+from relay.providers.stream import Ended, Event, Started, Terminal, read_line
 
 # The tool the CLI adds for itself when a reply has to satisfy a schema.
 STRUCTURED_OUTPUT = "StructuredOutput"
@@ -99,7 +99,7 @@ class Request:
 @dataclass(frozen=True)
 class ProviderResult:
     outcome: Outcome
-    terminal: Terminal | None = None
+    terminal: Ended | None = None
     reason: str = ""
     process_group: int | None = None
     started: Started | None = None

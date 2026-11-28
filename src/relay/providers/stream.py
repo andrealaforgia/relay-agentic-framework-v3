@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,10 @@ class ModelUsage:
     cache_write_5m_tokens: int | None
     cache_write_1h_tokens: int | None
     provider_cost_usd: Decimal | None
+    # What a provider counted under names of its own, kept as it gave them: for one whose
+    # counters are not known to mean what the four above mean, they are here and those
+    # are None. Nothing is carried from one set of names to the other by assumption.
+    counters: Mapping[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -223,3 +227,35 @@ def _money(value: Any) -> Decimal | None:
     # The shortest decimal that reads back as the number reported: 0.0008912, not its
     # binary neighbour.
     return Decimal(repr(value))
+
+
+class Ended(Protocol):
+    """What a call's end is known by, whichever provider it was of: whether it succeeded,
+    what it replied, what it reports having used, and the evidence as it came."""
+
+    @property
+    def envelope(self) -> dict[str, Any]: ...
+
+    @property
+    def succeeded(self) -> bool: ...
+
+    @property
+    def subtype(self) -> str | None: ...
+
+    @property
+    def terminal_reason(self) -> str | None: ...
+
+    @property
+    def session_id(self) -> str | None: ...
+
+    @property
+    def text(self) -> str | None: ...
+
+    @property
+    def structured_output(self) -> Any: ...
+
+    @property
+    def provider_cost_usd(self) -> Decimal | None: ...
+
+    @property
+    def usage(self) -> tuple[ModelUsage, ...]: ...

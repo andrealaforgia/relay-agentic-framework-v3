@@ -60,7 +60,7 @@ from relay.persistence.ledger import append_event
 from relay.providers.claude import Outcome, ProviderResult
 from relay.providers.definitions import AgentDefinition
 from relay.providers.pricing import PRICES, PriceTable, estimate
-from relay.providers.stream import Terminal
+from relay.providers.stream import Ended
 
 # Calls that gave nothing usable, per assignment, before a person is asked.
 ATTEMPTS_BEFORE_ASKING = 3
@@ -161,7 +161,7 @@ EffectsFor = Callable[[dict[str, Any]], Sequence[Effect]]
 
 
 def use_of(
-    prices: PriceTable, terminal: Terminal
+    prices: PriceTable, terminal: Ended
 ) -> tuple[list[dict[str, Any]], Decimal | None, Decimal | None]:
     """What a call's terminal result says it used, by model billed; what the provider
     said the whole call cost; and Relay's estimate of the whole, by `prices`."""
@@ -192,6 +192,9 @@ def use_of(
             "provider_cost_usd": (
                 str(each.provider_cost_usd) if each.provider_cost_usd is not None else None
             ),
+            # A provider's own counters, under its own names, where that is how it
+            # counted: they are not Claude's four, and are not put under them.
+            **({"provider_counters": dict(each.counters)} if each.counters else {}),
         }
         for each, its in zip(used, estimates, strict=True)
     ]
