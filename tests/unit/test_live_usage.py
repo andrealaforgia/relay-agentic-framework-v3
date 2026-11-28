@@ -475,3 +475,70 @@ def test_an_absurd_amount_is_shown_as_it_is_and_breaks_nothing() -> None:
     assert account["by_role"]["builder"]["charged_by_the_provider"]["usd"] == "0.1"
     assert frozen["by_role"]["qa"]["provider_cost_usd"] == "100000000000000000000"
     assert "100000000000000000000.1 USD" in shown(account)
+
+
+def test_a_claude_call_and_a_codex_call_in_one_account_are_not_added_to_each_other() -> None:
+    """S4-1.9. Codex's stream says neither which model answered nor what it cost, and
+    counts under names of its own. What was asked for is Relay's record; what was billed
+    is the provider's, and for Codex it is unknown and stays so."""
+    codex = {
+        "model": None, "input_tokens": None, "output_tokens": None,
+        "cache_read_tokens": None, "cache_write_tokens": None, "provider_cost_usd": None,
+        "estimated_cost_usd": None, "price_table": None,
+        "provider_counters": {
+            "input_tokens": 45874, "cached_input_tokens": 22656, "cache_write_input_tokens": 0,
+            "output_tokens": 208, "reasoning_output_tokens": 53,
+        },
+    }  # fmt: skip
+    account = account_of(
+        [
+            {**call(role="analyst", usage=[billed("claude-haiku-5-5", cost="0.002")],
+                    charged="0.002", estimated="0.002"),
+             "provider": "claude", "model": "claude-haiku-5-5"},
+            {**call(role="counterpart", usage=[codex]), "provider": "codex", "model": "gpt-6-luna"},
+            {**call(role="counterpart", usage=[{**codex, "provider_counters": {"input_tokens": 10}}]),
+             "provider": "codex", "model": "gpt-6-luna"},
+        ]
+    )  # fmt: skip
+
+    assert account["by_provider"] == {
+        "claude": {"calls": 1, "by_model_asked_for": {"claude-haiku-5-5": 1}},
+        "codex": {
+            "calls": 2,
+            "by_model_asked_for": {"gpt-6-luna": 2},
+            "counters_as_the_provider_names_them": {
+                # Given by both calls, and added among themselves only.
+                "input_tokens": 45884,
+                # Given by one of the two: not a total.
+                "cached_input_tokens": UNKNOWN,
+                "cache_write_input_tokens": UNKNOWN,
+                "output_tokens": UNKNOWN,
+                "reasoning_output_tokens": UNKNOWN,
+            },
+        },
+    }
+    # What was asked for is not what was billed: no model of Codex's is among those billed.
+    assert set(account["by_model"]) == {"claude-haiku-5-5", UNKNOWN}
+    assert "gpt-6-luna" not in account["by_model"]
+    # No total of tokens across providers, no charge and no estimate for Codex.
+    assert account["input_tokens"] == UNKNOWN
+    counterpart = account["by_role"]["counterpart"]
+    assert counterpart["input_tokens"] == UNKNOWN
+    assert counterpart["charged_by_the_provider"]["usd"] == UNKNOWN
+    assert counterpart["estimated_by_relay"] == [] and counterpart["calls_with_no_estimate"] == 2
+    # It did report what it used: under its own names.
+    assert counterpart["calls_with_no_use_reported"] == 0
+    assert account["charged_by_the_provider"] == {
+        "usd": "0.002",
+        "calls_it_said_the_cost_of": 1,
+        "calls_it_did_not": 2,
+    }
+    text = shown(account)
+    assert "calls of codex: 2, by the model asked for (not the model billed): gpt-6-luna 2" in text
+    assert "as codex counts, under its own names: cache_write_input_tokens unknown" in text
+    assert "input_tokens 45884" in text
+    assert "calls of claude: 1, by the model asked for (not the model billed)" in text
+    # A call on record from before the provider was kept beside it.
+    assert account_of([call(usage=[billed("opus")])])["by_provider"] == {
+        UNKNOWN: {"calls": 1, "by_model_asked_for": {UNKNOWN: 1}}
+    }

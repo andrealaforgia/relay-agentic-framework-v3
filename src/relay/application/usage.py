@@ -66,6 +66,13 @@ def _totals(ended: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             if isinstance(each, Mapping)
             for counted in COUNTED
         )
+        # A provider that counts under names of its own has reported its use, though
+        # none of it is under these four.
+        and not any(
+            each.get("provider_counters")
+            for each in call["usage"] or ()
+            if isinstance(each, Mapping)
+        )
     )
     by_table: dict[str, list[Decimal]] = {}
     for call in ended:
@@ -196,7 +203,51 @@ def account_of(calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             for role in roles
         },
         "by_model": dict(sorted(by_model.items())),
+        "by_provider": _by_provider(ended),
     }
+
+
+def _by_provider(ended: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Who was called, and what was asked of them: each provider's calls, by the model
+    that was **asked for**, which is Relay's own record and is not what was billed. A
+    provider that counts under names of its own has its counters here, under those
+    names, added up only among themselves: nothing says they mean what another
+    provider's mean, and there is no total of tokens across providers."""
+    providers: dict[str, dict[str, Any]] = {}
+    for call in ended:
+        provider = str(call.get("provider") or UNKNOWN)
+        into = providers.setdefault(
+            provider, {"calls": 0, "by_model_asked_for": {}, "own": [], "without": 0}
+        )
+        into["calls"] += 1
+        asked = str(call.get("model") or UNKNOWN)
+        into["by_model_asked_for"][asked] = into["by_model_asked_for"].get(asked, 0) + 1
+        own = [
+            each["provider_counters"]
+            for each in call["usage"] or ()
+            if isinstance(each, Mapping) and isinstance(each.get("provider_counters"), Mapping)
+        ]
+        into["own"] += own
+        into["without"] += 0 if own else 1
+    said: dict[str, Any] = {}
+    for provider, found in sorted(providers.items()):
+        said[provider] = {
+            "calls": found["calls"],
+            "by_model_asked_for": dict(sorted(found["by_model_asked_for"].items())),
+        }
+        if found["own"]:
+            names = sorted({name for each in found["own"] for name in each})
+            said[provider]["counters_as_the_provider_names_them"] = {
+                # A total only if every call of the provider's that reported this way
+                # gave the counter, and every call of the provider's reported this way.
+                name: (
+                    UNKNOWN
+                    if found["without"] or any(name not in each for each in found["own"])
+                    else sum(int(each[name]) for each in found["own"])
+                )
+                for name in names
+            }
+    return said
 
 
 class NoSuchFeature(LookupError):
@@ -224,7 +275,8 @@ async def live_usage(pool: Pool, project_id: str, feature_id: str | None = None)
         calls = await (
             await connection.execute(
                 "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
-                "v.price_table, v.envelope->'modelUsage' AS billed_by_model "
+                "v.price_table, v.provider, v.model, "
+                "v.envelope->'modelUsage' AS billed_by_model "
                 "FROM invocations v JOIN assignments a USING (assignment_id) "
                 "WHERE a.project_id = %s AND (%s::text IS NULL OR a.feature_id = %s) "
                 "ORDER BY v.started_at",
@@ -240,7 +292,8 @@ async def live_usage(pool: Pool, project_id: str, feature_id: str | None = None)
                     # As it stands now: a turn left open past its own deadline is one
                     # nobody knows the end of, whoever is or is not there to say so.
                     f"SELECT role, {STATE_NOW} AS state, usage, provider_cost_usd, "
-                    "estimated_cost_usd, price_table, envelope->'modelUsage' AS billed_by_model "
+                    "estimated_cost_usd, price_table, 'claude' AS provider, model, "
+                    "envelope->'modelUsage' AS billed_by_model "
                     "FROM conversation_turns WHERE project_id = %s ORDER BY started_at",
                     (project_id,),
                 )
@@ -343,6 +396,20 @@ def account_text(account: Mapping[str, Any]) -> str:
             lines.append(
                 f"    with no estimate on record for this model: "
                 f"{used['lines_with_no_estimate']} of its part(s) in calls"
+            )
+    for provider, of in account.get("by_provider", {}).items():
+        asked = ", ".join(
+            f"{_shown(model)} {calls}" for model, calls in of["by_model_asked_for"].items()
+        )
+        lines.append(
+            f"  calls of {_shown(provider)}: {of['calls']}, by the model asked for "
+            f"(not the model billed): {asked}"
+        )
+        own = of.get("counters_as_the_provider_names_them")
+        if own:
+            lines.append(
+                f"    as {_shown(provider)} counts, under its own names: "
+                + ", ".join(f"{_shown(name)} {value}" for name, value in own.items())
             )
     return "\n".join(lines)
 
