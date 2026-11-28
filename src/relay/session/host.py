@@ -112,17 +112,36 @@ def refused_to_resume(terminal: Terminal, wanted: str) -> bool:
     said = terminal.envelope
     if said.get("is_error") is not True or said.get("session_id") != wanted:
         return False
-    if f"No conversation found with session ID: {wanted}" not in [
-        each for each in said.get("errors") or () if isinstance(each, str)
+    errors = said.get("errors")
+    # A diagnostic of some other shape is not this one, whatever it is: it is not read
+    # as a list of words unless it is one.
+    if not isinstance(errors, list) or f"No conversation found with session ID: {wanted}" not in [
+        each for each in errors if isinstance(each, str)
     ]:
         return False
     for explicit in ("total_cost_usd", "num_turns"):
         value = said.get(explicit)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != 0:
             return False
-    if said.get("modelUsage") != {} or not isinstance(said.get("usage"), dict):
+    used = said.get("usage")
+    if said.get("modelUsage") != {} or not isinstance(used, dict):
         return False
-    return _all_nought(said["usage"])
+    # Each counter of what a call uses, there and a number and nought: one left out, or
+    # given as something that is no number, is not known to be nought.
+    for counter in _COUNTERS:
+        value = used.get(counter)
+        if isinstance(value, bool) or not isinstance(value, int) or value != 0:
+            return False
+    # And nothing else it reports, of whatever kind, says anything was used.
+    return _all_nought(used)
+
+
+_COUNTERS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
 
 
 def _all_nought(reported: Any) -> bool:
@@ -379,8 +398,23 @@ async def _turn(
     theirs = await conversations.provider_session_of(pool, conversation)
     continued, new = theirs is not None, uuid.uuid4()
     ran: Ran | None = None
+    lost: Exception | None = None
+
+    async def made_call(briefing: str, resume: uuid.UUID | None) -> Ran:
+        """One call, whose outcome is something to record however it came about: if
+        passing on what it said failed (the output was closed, say), the call was
+        launched and has been ended, and that is what is known of it."""
+        nonlocal lost
+        try:
+            return await call(
+                launch, config, briefing, resume=resume, new=new, heard=heard, abandon=abandon
+            )
+        except Exception as failure:  # noqa: BLE001 - recorded first, and then raised again
+            lost = failure
+            return Ran("uncertain", f"the call was ended: {failure!r}")
+
     if theirs is not None:
-        ran = await call(launch, config, said, resume=theirs, new=new, heard=heard, abandon=abandon)
+        ran = await made_call(said, theirs)
         if ran.could_not_resume and not abandon.asked:
             # The provider's session is not there to continue, and it said so before
             # anything was started. The turn is made all the same, with a new one
@@ -392,9 +426,7 @@ async def _turn(
             await conversations.turns_before(pool, conversation, made.number),
             said,
         )
-        ran = await call(
-            launch, config, briefing, resume=None, new=new, heard=heard, abandon=abandon
-        )
+        ran = await made_call(briefing, None)
     # Whatever a result says was used is kept, whether or not the rest of it is.
     used, charged, estimated = (
         use_of(launch.prices, ran.terminal) if ran.terminal is not None else (None, None, None)
@@ -418,6 +450,8 @@ async def _turn(
         price_table=launch.prices.version if estimated is not None else None,
         envelope=ran.terminal.envelope if ran.terminal is not None else None,
     )
+    if lost is not None:
+        raise lost
     return ran
 
 

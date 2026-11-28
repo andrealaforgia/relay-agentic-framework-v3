@@ -132,7 +132,11 @@ TOOLS = (
         "of that turn against it, as they typed them.",
         _schema(
             ("note",),
-            note={"type": "string", "description": "The note's identity."},
+            note={
+                "type": "string",
+                "minLength": 8,
+                "description": "The note's identity, as `context` gives it.",
+            },
             said_in={
                 "type": "string",
                 "description": "The turn they answered it in, as `context` lists it beside "

@@ -453,10 +453,16 @@ def _typed(project: str, asked: argparse.Namespace) -> str:
             # A feature started from a version of the analysis is asked for as that
             # version: the same words stated by the person, or another version saying
             # the same, is another request, from the moment its handle is taken.
+            # A start says which of the two it is, in so many words. A handle taken for
+            # a start by a build that did not say is neither: it could have been either,
+            # nothing on record tells which, and it is refused for both. A start that
+            # was left unfinished under such a handle is made again under a new one.
             *(
-                [f"analysis {asked.analysis}"]
+                []
+                if asked.verb != "start"
+                else [f"analysis {asked.analysis}"]
                 if getattr(asked, "analysis", None) is not None
-                else []
+                else ["stated by the person"]
             ),
         ]
     )
@@ -871,6 +877,14 @@ async def _session(asked: argparse.Namespace) -> int:
             )
         except (NoProject, NotConfigured, host.NotLaunched, terminal.NoTerminal) as no:
             print(f"relay: {no}", file=sys.stderr)
+            return 1
+        except BrokenPipeError:
+            # Whatever was reading what the session says has gone. The turn that was
+            # being made is on record as one nobody knows the end of.
+            with contextlib.suppress(OSError, ValueError):
+                # Nothing more can be said there, and nothing more is tried at exit.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            print("relay: the session's output was closed: the session is ended", file=sys.stderr)
             return 1
     print(f"relay session: ended after {turns} turn(s). `relay costs` has what they used.")
     return 0

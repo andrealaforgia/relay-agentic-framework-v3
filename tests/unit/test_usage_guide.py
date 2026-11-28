@@ -34,3 +34,10 @@ def test_every_command_the_guide_names_is_one_relay_has() -> None:
     assert named - known == set(), named - known
     assert {"init", "doctor", "policy", "up", "worker", "feature", "inbox", "show", "approve",
             "answer", "watch", "costs", "session", "confirm"} <= named  # fmt: skip
+
+
+def test_the_guide_says_to_send_again_only_what_takes_a_request_id() -> None:
+    """3C-S4-3.7: `relay prepare` decides nothing and has no handle to send it again by."""
+    assert "`relay prepare` is the exception" in GUIDE
+    assert "takes no `--request-id`" in GUIDE
+    assert "Every command that changes something" not in GUIDE

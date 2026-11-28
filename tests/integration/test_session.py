@@ -500,6 +500,19 @@ def test_only_the_whole_of_the_providers_refusal_is_a_refusal() -> None:
     assert not refused(modelUsage={"claude-haiku-5-5": {"costUSD": 0.01}})
     assert not refused(num_turns=1) and not refused(total_cost_usd=0.01)
     assert not refused(total_cost_usd=None) and not refused(num_turns=False)
+    # 3C-S4-3.1: or a counter that is not there, or is there and is no number. Nought is
+    # something that has to be said, of each of them.
+    assert not refused(usage={})
+    for counter in (
+        "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"
+    ):  # fmt: skip
+        without = {name: value for name, value in real["usage"].items() if name != counter}
+        assert not refused(usage=without), counter
+        for no_number in ("unknown", None, False, 0.5, "0"):
+            assert not refused(usage={**real["usage"], counter: no_number}), (counter, no_number)
+    # 3C-S4-3.2: or a diagnostic of another shape, which is read as nothing and breaks nothing.
+    for shape in (7, "No conversation found", {"a": 1}, None, [7, None]):
+        assert not refused(errors=shape), shape
     # Or of another session, or not an error, or in other words.
     assert not refused(session_id="another") and not refused(is_error=False)
     assert not refused(errors=["No conversation found with session ID: another"])
@@ -525,6 +538,19 @@ async def test_a_partial_or_contradicted_refusal_is_one_call_whose_use_is_kept(
             "when": "billed a model",
             "refuse": {"saying": GONE, "also": {**NOUGHT, "modelUsage": billed}},
         },
+        {"when": "counted nothing", "refuse": {"saying": GONE, "also": {**NOUGHT, "usage": {}}}},
+        {
+            "when": "did not know",
+            "refuse": {
+                "saying": GONE,
+                "also": {**NOUGHT, "usage": {**NOUGHT["usage"], "input_tokens": "unknown"}},  # type: ignore[dict-item]
+            },
+        },
+        # 3C-S4-3.2: a diagnostic that is no list, beside a charge that is known.
+        {
+            "when": "garbled",
+            "refuse": {"saying": GONE, "also": {**NOUGHT, "total_cost_usd": 0.01, "errors": 7}},
+        },
         {"when": "really gone", "say": "Turn {turns}."},
     )
 
@@ -535,19 +561,24 @@ async def test_a_partial_or_contradicted_refusal_is_one_call_whose_use_is_kept(
 
     await talk.say(
         "first", "says nothing of itself", "wrote to the cache", "billed a model",
-        and_the_transcript_is_lost,
+        "counted nothing", "did not know", "garbled", and_the_transcript_is_lost,
     )  # fmt: skip
 
     launched = talk.launched()
-    # One launch for each of the three; two only for the one the provider really refused.
-    assert [each["resumed"] for each in launched] == [False, True, True, True, True, False]
-    _, bare, cached, charged, afresh = await talk.turns()
-    assert (bare["state"], cached["state"], charged["state"]) == ("errored",) * 3
+    # One launch for each of the six; two only for the one the provider really refused.
+    assert [each["resumed"] for each in launched] == [False, *[True] * 7, False]
+    _, bare, cached, charged, empty, unknown, garbled, afresh = await talk.turns()
+    assert {each["state"] for each in (bare, cached, charged, empty, unknown, garbled)} == {
+        "errored"
+    }
+    assert garbled["provider_cost_usd"] == Decimal("0.01")  # known, and kept
     assert charged["usage"][0]["provider_cost_usd"] == "0.01"  # what it reported is kept
     assert (afresh["state"], afresh["continued"]) == ("applied", False)
     costs = talk.desk.read("costs", "--project", PROJECT)
-    assert costs["by_role"]["interpreter"]["calls"] == 5
+    assert costs["by_role"]["interpreter"]["calls"] == 8
     assert costs["by_model"][MODEL]["charged_usd"] == "0.014"  # 0.002 twice, and the 0.01
+    # Every whole call's charge that was reported: those two, the model's, the garbled one's.
+    assert costs["by_role"]["interpreter"]["charged_by_the_provider"]["usd"] == "0.014"
 
 
 async def test_a_host_interrupted_before_it_launches_anything_launches_nothing(
@@ -668,6 +699,65 @@ async def test_a_host_interrupted_while_its_call_runs_leaves_one_uncertain_call(
     [turn] = await talk.turns()
     assert turn["state"] == "uncertain" and turn["ended_at"] is not None
     assert "interrupted" in turn["reason"] or "without a result" in turn["reason"]
+
+
+async def test_a_call_whose_words_cannot_be_shown_is_settled_before_the_host_gives_up(
+    talk: Talk,
+) -> None:
+    """3C-S4-3.5: whatever was reading what the session says has gone. The call was
+    launched and is ended, and the very next reading of the costs says its end is not
+    known: it is not left as in flight until its deadline."""
+    talk.script({"when": "first", "say": "One."})
+    pending = ["first"]
+
+    def nobody_is_listening(text: str) -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+    with pytest.raises(BrokenPipeError):
+        await host.converse(
+            talk.world.database,
+            PROJECT,
+            talk.launch,
+            listen=lambda: pending.pop(0) if pending else None,
+            say=nobody_is_listening,
+        )
+
+    assert len(talk.launched()) == 1
+    [turn] = await talk.turns()
+    assert turn["state"] == "uncertain" and "BrokenPipeError" in turn["reason"]
+    account = await live_usage(talk.world.database, PROJECT)
+    assert (account["calls_in_flight"], account["calls_whose_end_is_not_known"]) == (0, 1)
+    assert await talk.world.column("SELECT closed_at IS NOT NULL FROM conversations") == [True]
+
+
+async def test_a_start_handle_from_before_a_start_said_what_it_was_from_is_retired(
+    talk: Talk,
+) -> None:
+    """3C-S4-3.4: a start stopped at its prompt by the build before, whose handle did not
+    say whether it was from an analysis or from words stated by hand. Nothing on record
+    tells which. It is refused for both, before anything is asked, and a new one works."""
+    world, desk = talk.world, talk.desk
+    desk.shell["RELAY_PROJECT"] = PROJECT
+    words = "VAT is added twice on export."
+    talk.script(
+        {
+            "when": "VAT",
+            "calls": [{"tool": "record_analysis", "arguments": {"text": words}}],
+            "say": "Recorded.",
+        }
+    )
+    await talk.say("VAT is wrong")
+    as_that_build_asked = f"{PROJECT}:start::{words}:"
+    assert await authority.take_handle(
+        world.database, "from-before", "feature", as_that_build_asked
+    )
+
+    for how in (["--analysis", "1"], [words]):
+        refused = desk.po("feature", "start", *how, "--request-id", "from-before")
+        assert refused.code == 1 and "a request for something else" in refused.printed
+        assert "passphrase" not in refused.shown
+    assert await world.column("SELECT count(*) FROM features") == [0]
+    assert desk.po("feature", "start", "--analysis", "1").code == 0
 
 
 async def test_a_new_provider_session_is_told_what_was_said_before(talk: Talk) -> None:

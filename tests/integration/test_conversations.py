@@ -278,6 +278,14 @@ async def test_the_persons_own_words_are_kept_against_the_note_they_answered(
         await conversations.note_answered(pool, talk, str(note)[:8])  # two begin alike
     with pytest.raises(conversations.NotThisConversation, match="no one note"):
         await conversations.note_answered(pool, talk, "ffffffff")
+    # 3C-S4-3.6: a note is named, and a turn is: nothing is chosen by an empty name, a
+    # short one, or a pattern, though there is only one it could be.
+    for no_name in ("", "   ", "%", "0123456", "________", "not-a-note", str(other)[:8] + "%"):
+        with pytest.raises(conversations.NotThisConversation, match="does not name a note"):
+            await conversations.note_answered(pool, again, no_name)
+        with pytest.raises(conversations.NotThisConversation, match="does not name a turn"):
+            await conversations.note_answered(pool, again, str(other), no_name)
+    assert (await conversations.context(pool, PROJECT))["notes"][1]["outstanding"] is True
     with pytest.raises(ValueError):
         await conversations.note_question(pool, talk, "")
     with pytest.raises(conversations.NotThisConversation):

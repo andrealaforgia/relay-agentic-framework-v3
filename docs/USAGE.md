@@ -279,7 +279,9 @@ Between them they say what is not running, what work is owed and to whom, and wh
 | You want a feature to wait | | `relay pause F1 --reason "..."`, later `relay resume F1` |
 | You want a feature gone | It cannot be undone | `relay cancel F1 --reason "..."` |
 
-Every command that changes something prints `request <id>`. If a command was interrupted and you do not know whether it took effect, send it again with `--request-id <id>`: you get the same answer, and nothing is done twice. `relay requests` lists the requests made from this machine.
+Every command that decides or sets something prints `request <id>` before it asks for your passphrase. If such a command was interrupted and you do not know whether it took effect, send exactly the same command again with `--request-id <id>`: you get the same answer, and nothing is done twice. `relay requests` lists the requests made from this machine.
+
+`relay prepare` is the exception: it decides nothing, prints a code and takes no `--request-id`. If you lose the code, nothing is lost with it. Only a code you confirm does anything, and one left unconfirmed lapses after an hour. Prepare the action again, or ask in `relay session` what is prepared and not yet confirmed.
 
 `relay ledger` is Relay's whole record, in order. There is no other log: what is not in the ledger did not happen as far as Relay is concerned.
 

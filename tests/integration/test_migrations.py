@@ -70,6 +70,7 @@ SHIPPED = {
     "0021_conversations.sql": "d89852099301e96df5af8a13b72f5a4a0e852e072c35cb4f390e701081723300",
     "0022_turn_deadlines.sql": "19a770f04366b31d24a8997169a8089eb5a8407b374fd2afd80baa11f867f735",
     "0023_turns_open_before_deadlines.sql": "6892ad233a4816997f50d8113e908153d325f3bdf4e4de207ff346825cace4fc",
+    "0024_every_turn_has_a_deadline.sql": "a2d71650e0cdc03da738fa22e1b0a7a98b3767054fd08ed2443dc7a76b8ebd47",
 }
 
 
@@ -415,6 +416,27 @@ async def test_a_turn_left_open_by_the_build_before_deadlines_is_recovered_after
             ]
             assert rows[0]["provider_cost_usd"] == Decimal("0.25")
             assert rows[1]["allowed"].total_seconds() == 31 * 60
+            # 3C-S4-3.3: a session of that build, still at its prompt through the upgrade,
+            # records its next turn as that build did: with no deadline. It is given one.
+            async with pool.connection() as connection:
+                await connection.execute(
+                    "INSERT INTO conversation_turns (turn_id, conversation_id, project_id, "
+                    "number, said, model) VALUES (gen_random_uuid(), "
+                    "'00000000-0000-7000-8000-000000000001', 'vat', 4, 'after upgrade', 'm')"
+                )
+                late = await (
+                    await connection.execute(
+                        "SELECT gives_up_at - started_at AS allowed FROM conversation_turns "
+                        "WHERE number = 4"
+                    )
+                ).fetchone()
+                assert late is not None and late["allowed"].total_seconds() == 31 * 60
+                await connection.execute(
+                    "UPDATE conversation_turns SET started_at = started_at - interval '1 hour', "
+                    "gives_up_at = gives_up_at - interval '1 hour' WHERE number = 4"
+                )
+            after = (await live_usage(pool, "vat"))["by_role"]["interpreter"]
+            assert after["calls_whose_end_is_not_known"] == 2  # and it is given up on in turn
     finally:
         async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
             await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')

@@ -10,6 +10,7 @@ provider session is lost, leaves all of it: `context` is what a new one is given
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -246,6 +247,22 @@ async def note_question(
     return note
 
 
+_IDENTITY = re.compile(r"[0-9a-f]{8}(-[0-9a-f-]{0,27})?")
+
+
+def _named(given: str, what: str) -> str:
+    """An identity, or the start of one: its first eight characters at the least, and
+    nothing that is not part of an identity. Nothing is chosen by an empty name, or by
+    one that is a pattern."""
+    name = given.strip().lower()
+    if not _IDENTITY.fullmatch(name):
+        raise NotThisConversation(
+            f"{given!r} does not name a {what}: give its identity as `context` lists it, "
+            "or at least its first eight characters"
+        )
+    return name
+
+
 async def note_answered(
     pool: Pool, conversation: uuid.UUID, note: str, said_in: str | None = None
 ) -> str:
@@ -253,13 +270,14 @@ async def note_answered(
     being made, unless it names an earlier one that `context` listed beside the note.
     What is recorded against the note is what the person typed in that turn, as typed:
     the model names the note and the turn, and has no say in the words. Returns them."""
+    note, said_in = _named(note, "note"), None if said_in is None else _named(said_in, "turn")
     async with pool.connection() as connection, connection.transaction():
         of = await _project_of(connection, conversation)
         found = await (
             await connection.execute(
                 "SELECT note_id, answered_in, noted_at FROM notes WHERE project_id = %s "
                 "AND note_id::text LIKE %s || '%%' FOR UPDATE",
-                (of, note.strip().lower()),
+                (of, note),
             )
         ).fetchall()
         if len(found) != 1:
@@ -285,7 +303,7 @@ async def note_answered(
                 await connection.execute(
                     "SELECT turn_id, said, started_at FROM conversation_turns "
                     "WHERE project_id = %s AND turn_id::text LIKE %s || '%%'",
-                    (of, said_in.strip().lower()),
+                    (of, said_in),
                 )
             ).fetchall()
             if len(turns) != 1:

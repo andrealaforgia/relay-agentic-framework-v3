@@ -255,6 +255,9 @@ async def test_an_analysis_and_a_question_outlive_the_session_that_made_them(
     assert after["outstanding"] is False
     assert after["answer_in_the_persons_words"] == "Gross, since March."
     assert "has its answer already" in await new.refused("note_answered", note=note["note"])
+    # 3C-S4-3.6: the tool takes a note's identity, and not nothing in its place.
+    assert "'note' says something" in await new.refused("note_answered", note="")
+    assert "does not name a note" in await new.refused("note_answered", note="%")
 
 
 async def test_context_gives_a_returning_person_the_state_the_commands_give(
