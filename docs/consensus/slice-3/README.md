@@ -496,6 +496,55 @@ Reservations:
 
 `make check` on the commit that closes the step, run with compiled files cleared first: 1434 tests, 3 skipped (the ones that make paid calls).
 
+## Slice 3c, step 4 as built: the session, packaging and instructions
+
+| Round | Astra's disposition | What it found |
+|---|---|---|
+| 73 | CHALLENGE, 11 | An ambiguous resume buying a second call and losing the first's charge; a turn accepted with no start, or as another session; an interrupt erasing a result already read; recovery of a dead host's turn waiting for somebody to open a session; a note acquiring the wrong human answer; a new provider session losing the subject of a follow-up; `context` giving a paused feature as at work and hiding a confirmation that was begun; a relative `RELAY_CONFIG` not reaching the server; a feature started from an analysis losing which version; two sessions competing for one analysis version; two recovery commands in the guide refused as printed. A reservation: preparing through the real session had not been run |
+| 74 | CHALLENGE, 8 | A partial refusal still buying a second call; an interrupt before the launch launching all the same; a reaped process group signalled; turns left open by the previous build never recovered after upgrade; a definite "never launched" losing to the deadline sweep; a start's handle changing analysis versions before its receipt; a note answered by words typed before it existed; `context` advertising for ever a confirmation that cannot finish. A reservation on one assertion in the paid test |
+| 75 | CHALLENGE, 7 | Missing or mistyped counters still authorising a replacement call; a malformed diagnostic discarding a known charge; an old host creating a turn with no deadline after upgrade; an unfinished start handle changing meaning across upgrade; a lost output reader leaving an ended call in flight; a note answered with no note named; the guide's replay instruction failing for `prepare` |
+
+Twenty-six findings and two reservations, every one reachable through `relay session`, `relay feature start`, `relay confirm`, an upgrade or the guide, every one fixed with a test. **The step was not accepted.** Round 75's seven were fixed without a further round (D-8) and those fixes are not reviewed. Astra closed both reservations, and said in round 75 that it found no outstanding defect in the pre-launch interrupt, the reaped-group cleanup, the late "never launched" settlement, note chronology, or the recovery of a taken approval whose gate was decided elsewhere.
+
+What the step rested on was settled first, against the real CLI (2.1.332, the cheapest model): a call in print mode given no built-in tool and one server starts with exactly that server and its tools; a second call resumes the first by its session; resuming a session that is not there ends in an error before anything is started or charged. Had it not, the session would have been recorded as not delivered.
+
+What the step does. A conversation is Relay's: it has an identity, and each turn is a paid call recorded with the person's words before it is made, with its own deadline, and settled once whatever becomes of the host. `relay session` reads a line from the person's terminal, makes one call with Relay's own server and no other tool, holds the call's start to exactly that inventory and to the session asked for, shows what was said with control characters made visible, and says what the turn cost. One call is made for a turn; a second, with a new provider session told the conversation from Relay's record, only when the provider itself refuses a session it does not have, and says in full that nothing was used. The server offers eleven typed tools (`status`, `inbox`, `show`, `roadmap`, `ledger`, `costs`, `context`, `prepare`, `record_analysis`, `note_question`, `note_answered`) and nothing that decides. What the Interpreter works out outlasts the session: versions of its analysis, notes of questions, and the person's own words against the note they answered, by the turn they were said in. `relay feature start --analysis N` starts a feature from a version the person names. Turns are in `relay costs` under a role of their own. The package carries its migrations and the `relay` command; `docs/USAGE.md` takes someone from nothing to a first feature.
+
+Shown against the real provider, paid, on the cheapest model: a session that read a real gate, recorded an analysis, continued on the next call, prepared the gate's approval, and left the decision to the person, who confirmed it at a terminal; and a whole feature delivered with nothing but the command line (policy stated, bounds checked, a control plane and five workers, a feature started and two approvals typed), nine calls and 0.029 US dollars, with Relay's oracle observing `120` on the trunk.
+
+Deliberate breakage across the step and its three rounds: 83 breakages, 71 caught at first. Of the twelve that were not: nine showed a test missing or too loose, and each has a test that now catches it; three broke a guard or a condition that could not matter, and each was removed. None survives.
+
+Departures from the contract: an eleventh tool, `note_answered`, since 3C-3.7 let the Interpreter name the note a turn answered and gave it no way to; and where a session ends after the person's answer is recorded and before any model replies, the note is given to the next session as outstanding with what the person has said since, each with its turn, and is linked when the Interpreter names that turn.
+
+Reservations:
+
+- **Round 75's fixes are not reviewed.**
+- **The provider's refusal is recognised as CLI 2.1.332 words and reports it.** Another version's is not: the turn is errored, and the person has to start a new `relay session` to go on. That errs on the side of never buying a second call.
+- **The inventory is checked when the run reports it has started.** The person's line has been handed over by then.
+- **A person can tell the Interpreter their passphrase.** The brief tells the model never to ask and the guide tells the person never to say. Nothing enforces either.
+- **Thirty-one minutes** is the deadline given to a turn with none of its own: the previous build's default, assumed.
+- **A start handle taken by a build that did not say what it started from is refused**, with the same words as any handle used for something else. The person is not told that a new handle is all it needs.
+- **Staged, not played**: a host held past its own deadline while another session sweeps; two terminals with one code; a real output reader closing mid-reply through the command. Each is tested at the record or in one process. The command's own tidying after its output closes is not tested.
+- **An interrupt during the settling of an interrupted call** is not handled specially.
+- **Notes and analyses are never withdrawn**, `context` returns every note there has been, and what the person has said since a note is every line typed in the project after it.
+- **A new provider session is told the last thirty turns of its own conversation** and none of an earlier one.
+- **A turn in flight is not on the board**; it is in the cost account.
+- **Models and spending caps have no command.** The guide says so.
+- **One real feature and a handful of real turns.** Not a rate.
+- **The guide's steps were each run, but not in one sitting by someone new to Relay.**
+
+`make check` on the commit that closes the step, run with compiled files cleared first: 1479 tests, 5 skipped (the ones that make paid calls).
+
+## Slice 3c, closed
+
+Five steps (1a, 1b, 2, 3, 4), each reviewed in three rounds, none accepted: 23, 31, 35, 24 and 26 findings, 139 in all, every one reachable through a real entry point and every one fixed with a test. The last round of each step's fixes was not reviewed.
+
+What the slice set out to do, it does. Relay is processes an operator starts and commands a Product Owner types: one control plane at a time, a worker for each role, an inbox of everything waiting, decisions confirmed by a passphrase that no model is told, a board and a cost account to watch by, and a conversation that reads and prepares and cannot decide. With nothing else, and with the real provider, a problem stated by a person became a change on the trunk that Relay itself observed to work. `docs/USAGE.md` says how.
+
+What it does not do is in the reservations of each step. The ones that bear most on using it: it has been run end to end on one very small feature on the cheapest model; the passphrase is the whole of what keeps a decision the person's; one provider; no command for models and caps; and every step's last fixes are unreviewed.
+
+A mistake made twice in this slice, both times in step 3: reporting a deliberate breakage as caught when the test that failed under it was failing already. Once the full run showed it, and once running the test unbroken did. A breakage counts as caught only by a test that passes without it.
+
 Conditions carried to 3b: a principal on every worker-callable operation; durable task and invocation identity before any provider is called; a worker receives the story and list revisions with what it reviews and hands them back unchanged.
 
 All replies are from `gpt-6.2-astra`. Agreement between two models is not evidence of correctness.
