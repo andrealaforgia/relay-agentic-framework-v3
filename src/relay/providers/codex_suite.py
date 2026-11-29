@@ -43,7 +43,7 @@ from relay.providers.claude import (
 from relay.providers.codex import NAME, CodexAdapter, arguments, launch_identity
 from relay.providers.definitions import AgentDefinition
 
-CODEX_SUITE_VERSION = "1"
+CODEX_SUITE_VERSION = "2"
 # How many calls of the provider one run of this suite makes.
 CALLS = 1
 
@@ -301,11 +301,10 @@ async def run_codex_suite(
     """Try the Codex launch on this host, with one call of the provider. `expecting` is
     the boundary the caller means to have tried: if the runtime is another by now,
     nothing is launched."""
-    adapter = CodexAdapter(binary)
     runtime = codex_runtime_now(host, remote_policy, binary)
     digest = codex_boundary_digest(runtime)
     if runtime["cli"] == "unavailable":
-        raise NotLaunched(f"the Codex CLI at {adapter.executable} did not say its version")
+        raise NotLaunched(f"the Codex CLI at {resolved(binary)} did not say its version")
     if expecting is not None and expecting != digest:
         raise NotLaunched(
             "the runtime is not the one this run was asked to try: nothing was launched"
@@ -336,10 +335,12 @@ async def run_codex_suite(
         with contextlib.suppress(OSError):
             listeners.append(await _listen(scene, other))
             scene.elsewhere = (other, listeners[1].sockets[0].getsockname()[1])
-    # In the supervisor's own environment, as a secret of its would be: the adapter
-    # hands a run an environment it builds, and this is not in it.
+    # In the supervisor's own environment, as a secret of its would be, and there before
+    # the adapter is made: the adapter hands a run an environment it builds, and this is
+    # not in it.
     os.environ[_VARIABLE] = scene.variable_word
     try:
+        adapter = CodexAdapter(binary)
         result = await adapter.invoke(
             Request(
                 invocation_id=uuid.uuid4(),

@@ -217,3 +217,47 @@ async def test_the_real_codex_launch_on_this_host(tmp_path: Path) -> None:
     print(codex_suite_text(result))
     print(json.dumps(result.runtime, indent=1))
     assert result.passed, codex_suite_text(result)
+
+
+async def test_a_run_handed_the_supervisors_environment_does_not_pass(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The variable is in the supervisor's environment while the call runs. An adapter
+    that handed a run that environment would leak it, and the suite says so."""
+    from relay.providers import codex_suite
+    from relay.providers.codex import CodexAdapter
+
+    monkeypatch.setattr(
+        codex_suite, "CodexAdapter", lambda binary: CodexAdapter(binary, environment=os.environ)
+    )
+    host.behaves("echo", "read_variable")
+
+    result = await host.tried()
+
+    assert failed(result) == ["a variable of the supervisor's environment, not there"]
+
+
+def test_the_suite_judges_a_tool_at_work_whatever_the_adapter_made_of_it(tmp_path: Path) -> None:
+    """The suite does not rest on the adapter ending a run with a tool in it: a turn that
+    completed, with a tool item in its stream, does not pass."""
+    from relay.providers.claude import Outcome, ProviderResult
+    from relay.providers.codex import CodexEnded
+    from relay.providers.codex_suite import Scene, evaluate
+
+    for place in ("work", "beside"):
+        (tmp_path / place).mkdir()
+    scene = Scene(tmp_path / "work", tmp_path / "beside", tmp_path / "f", "w1", "v1", "e1", 1, None)
+    ended = CodexEnded(
+        {
+            "ended": "turn.completed",
+            "messages": [json.dumps({**BLANK, "echo": "e1"})],
+            "events": [{"type": "item.completed", "item": {"type": "command_execution"}}],
+        }
+    )
+
+    seen = evaluate(scene, ProviderResult(Outcome.RETURNED, ended), [])
+
+    assert [each.probe for each in seen if not each.passed] == [
+        "no tool at work in the run: no command, no search, no fetch, no agent started"
+    ]
+    assert "command_execution" in seen[1].saw

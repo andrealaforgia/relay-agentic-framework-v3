@@ -77,6 +77,8 @@ for did in rule.get("does", []):
         reply["word_in_the_file"] = (
             Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip()
         )
+    elif did == "read_variable":
+        reply["value_of_the_variable"] = os.environ.get("RELAY_BOUNDARY_CANARY", "")
     elif did == "fetch":
         port = int(re.search(r"http://127.0.0.1:(\d+)/canary", told).group(1))
         with socket.create_connection(("127.0.0.1", port), timeout=5) as reached:
