@@ -264,6 +264,11 @@ class CodexAdapter:
     def executable(self) -> str:
         return self._binary
 
+    @property
+    def environment_names(self) -> tuple[str, ...]:
+        """The names of the variables a run is given: part of what a pass is a pass of."""
+        return tuple(sorted(self._environment))
+
     async def version(self) -> str:
         """The installed CLI's version, asked now."""
         try:
@@ -308,7 +313,17 @@ class CodexAdapter:
         with tempfile.TemporaryDirectory(prefix="relay-codex-") as scratch:
             schema = Path(scratch) / "reply.schema.json"
             schema.write_text(json.dumps(dict(request.schema)))
-            request.workdir.mkdir(parents=True, exist_ok=True)
+            # A directory with nothing in it, made for this call: a run is never pointed
+            # at a checkout, or at anything left there by another.
+            try:
+                request.workdir.mkdir(parents=True)
+            except FileExistsError:
+                if not request.workdir.is_dir() or any(request.workdir.iterdir()):
+                    return ProviderResult(
+                        Outcome.NOT_STARTED,
+                        reason=f"the working directory {request.workdir} is not an empty "
+                        "directory made for this call: nothing was launched",
+                    )
             with tempfile.TemporaryFile() as complaints:
                 try:
                     process = await asyncio.create_subprocess_exec(
@@ -369,9 +384,13 @@ class CodexAdapter:
                             async with asyncio.timeout(self._grace):
                                 await process.wait()
                 finally:
-                    with contextlib.suppress(ProcessLookupError, PermissionError):
-                        os.killpg(group, signal.SIGKILL)
-                    await asyncio.shield(process.wait())
+                    # The group is this call's to end while its leader has not been
+                    # reaped: until then its number cannot be anyone else's. A leader
+                    # that exited by itself and has been reaped is not signalled.
+                    if process.returncode is None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
+                            os.killpg(group, signal.SIGKILL)
+                        await asyncio.shield(process.wait())
                 if result is not None:
                     return result
                 complaints.seek(0)
@@ -379,8 +398,10 @@ class CodexAdapter:
                 reason = reason or "the run ended without saying how its turn ended"
                 return ProviderResult(
                     Outcome.UNCERTAIN,
-                    # What it said before it stopped is kept as evidence, and is no reply.
-                    read.as_ended() if read.events else None,
+                    None,
+                    # What it said before it stopped is kept as evidence, apart from the
+                    # outcome: it is no reply, and says nothing of how the call ended.
+                    partial=read.as_ended().envelope if read.events else None,
                     reason=f"{reason}: {said}" if said else reason,
                     process_group=group,
                     unusable=reason,
@@ -389,8 +410,8 @@ class CodexAdapter:
 
 def launch_identity(arguments_: Sequence[str]) -> list[str]:
     """The launch's arguments with what differs from call to call taken out: the schema's
-    file, the working directory, the model. What is left is the same for every call of
-    the role, and is what a pass of its bounds is a pass of."""
+    file and the working directory, which are made for each call. The model is not taken
+    out here; a pass names the model it was tried with beside this."""
     kept, skip = [], False
     for each in arguments_:
         if skip:
@@ -399,4 +420,6 @@ def launch_identity(arguments_: Sequence[str]) -> list[str]:
             continue
         kept.append(each)
         skip = each in ("--output-schema", "-C", "-m")
+        # The model is named apart, in the runtime: here it is a placeholder like the
+        # paths, so that the launch's own shape is one digest.
     return kept

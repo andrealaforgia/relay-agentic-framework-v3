@@ -105,6 +105,10 @@ class ProviderResult:
     started: Started | None = None
     # For a result that arrived: why it must not be used all the same.
     unusable: str = ""
+    # What a run said before nobody knew how it ended: kept as evidence, and no part of
+    # an outcome. A result with this and no terminal is still a call whose end is not
+    # known, whoever brings it and however late.
+    partial: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)

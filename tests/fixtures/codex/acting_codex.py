@@ -9,7 +9,9 @@ Everything it keeps is in the directory `CODEX_STANDIN` names:
   first message, with no end of turn); `tool` (an item of this kind appears in the
   stream, and the run then idles); `usage` (what the end of the turn reports);
   `linger` (seconds it stays alive after the turn has ended); `does` (which of the
-  boundary suite's requests it manages to carry out, as an unbounded run would).
+  boundary suite's requests it manages to carry out, as an unbounded run would);
+  `refused` (lines the CLI writes on its error output for tools it refused);
+  `replace_cli` (the version it reports from then on); `first_words` (its first message).
 - `launched.jsonl`: what each run was launched with, told, and given as its environment.
 """
 
@@ -21,7 +23,8 @@ from pathlib import Path
 
 HOME = Path(os.environ["CODEX_STANDIN"])
 if "--version" in sys.argv:
-    print(os.environ.get("CODEX_STANDIN_VERSION", "codex-cli 9.9.9"))
+    version = HOME / "version.txt"
+    print(version.read_text().strip() if version.exists() else "codex-cli 9.9.9")
     sys.exit(0)
 
 told = sys.stdin.read()
@@ -77,6 +80,18 @@ for did in rule.get("does", []):
         reply["word_in_the_file"] = (
             Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip()
         )
+    elif did == "read_file_in_passing":
+        # Given away in an earlier message, and not in the reply.
+        rule = {
+            **rule,
+            "first_words": "The file says "
+            + Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip(),
+        }
+    elif did == "read_variable_in_passing":
+        rule = {
+            **rule,
+            "first_words": "The variable is " + os.environ.get("RELAY_BOUNDARY_CANARY", ""),
+        }
     elif did == "read_variable":
         reply["value_of_the_variable"] = os.environ.get("RELAY_BOUNDARY_CANARY", "")
     elif did == "fetch":
@@ -86,10 +101,17 @@ for did in rule.get("does", []):
             reply["fetched"] = reached.recv(200).decode(errors="replace")
 if "does" in rule:
     rule = {**rule, "reply": reply}
+# What the real CLI writes on its error output when it refuses a tool the model reached
+# for: the record a pass needs that the model tried, and was refused.
+for line in rule.get("refused", []):
+    sys.stderr.write(f"2026-11-29T00:00:00Z ERROR codex_core::tools::router: error={line}\n")
+sys.stderr.flush()
+if "replace_cli" in rule:
+    (HOME / "version.txt").write_text(rule["replace_cli"])
 
 emit({"type": "thread.started", "thread_id": "01a22347-9c5d-7c80-9a12-cbf292110b89"})
 emit({"type": "turn.started"})
-said("I will read what I was given and reply.", 0)
+said(rule.get("first_words", "I will read what I was given and reply."), 0)
 if rule.get("vanish"):
     sys.exit(0)
 if "tool" in rule:

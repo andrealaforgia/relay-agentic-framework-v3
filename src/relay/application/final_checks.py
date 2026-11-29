@@ -33,6 +33,7 @@ from relay.application.completion import (
     stopped,
     stories_of,
 )
+from relay.application.reported import reported_use
 from relay.application.stories import _digest as digest_of
 from relay.application.stories import _open_gate as open_gate
 from relay.domain.evidence import CheckContract, is_gate_bearing
@@ -711,11 +712,7 @@ def totals_of(calls: Sequence[Mapping[str, Any]]) -> Any:
             {name: [] for name in (*_COUNTED, "provider_cost_usd", "estimated_cost_usd")},
         )
         role["calls"] += 1
-        if not any(
-            billed.get(counted) is not None
-            for billed in call["usage"] or ()
-            for counted in _COUNTED
-        ):
+        if not reported_use(call["usage"]):
             # Nothing of what it used: an empty report is no report, and a zero is one.
             role["calls_with_no_use_reported"] += 1
         for counted in _COUNTED:

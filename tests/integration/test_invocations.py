@@ -1829,3 +1829,95 @@ async def test_a_refusal_cut_short_before_it_was_on_record_does_not_leave_the_ef
     await calling.invocations.recover(PROJECT)
 
     assert await calling.states() == ["rejected"]
+
+
+async def test_a_late_partial_report_leaves_a_persons_retry_and_the_unknown_end_as_they_were(
+    calling: Calling,
+) -> None:
+    """S4-S1-1.7: recovery parks a call, a person authorises its retry, and the old worker
+    brings back only the start of a stream. That is evidence, and no ending: the retry
+    stands, and the call is still one whose end is not known."""
+    first = await calling.worker()
+    invocation = await calling.admitted(first)
+    await first.stop()
+    await calling.invocations.recover(PROJECT)
+    assert await calling.invocations.decide(calling.person(invocation, "retry")) == Receipt(
+        "effective", "retry_authorised"
+    )
+    prefix = ProviderResult(
+        Outcome.UNCERTAIN,
+        None,
+        reason="the run ended without saying how its turn ended",
+        unusable="the run ended without saying how its turn ended",
+        partial={"provider": "codex", "ended": None, "messages": ["I will look."]},
+    )
+
+    assert await calling.invocations.record(invocation, prefix) == "uncertain"
+
+    assert await calling.states() == ["uncertain"]
+    [authorised] = await calling.world.column("SELECT retry_authorised_by FROM invocations")
+    assert authorised is not None
+    assert await calling.invocations.parked(PROJECT) == []  # not parked again
+    second = await calling.worker()
+    assignment, grant = await calling.claimed(second)
+    admission = await calling.invocations.admit(second, assignment, grant, await calling.prepared())
+    assert (admission.outcome, admission.attempt) == ("admitted", 2)
+
+
+async def test_a_partial_report_is_kept_with_its_call_as_no_ending(calling: Calling) -> None:
+    invocation = await calling.admitted(await calling.worker())
+    prefix = ProviderResult(
+        Outcome.UNCERTAIN, None, reason="stopped", partial={"messages": ["I will look."]}
+    )
+
+    assert await calling.invocations.record(invocation, prefix) == "uncertain"
+
+    [envelope] = await calling.world.column("SELECT envelope FROM invocations")
+    assert envelope == {"partial": {"messages": ["I will look."]}}
+
+
+async def test_a_turn_codex_says_failed_is_recorded_in_the_providers_own_words(
+    calling: Calling,
+) -> None:
+    """S4-S1-1.11: the kind of ending stays with the evidence; the reason a person reads
+    is what the provider said."""
+    from relay.providers.codex import read_codex
+
+    fixtures = Path(__file__).resolve().parent.parent / "fixtures" / "codex"
+    ended = read_codex((fixtures / "real-0.167.1-turn-failed.jsonl").read_text().splitlines())
+    invocation = await calling.admitted(await calling.worker())
+
+    state = await calling.invocations.record(
+        invocation,
+        ProviderResult(Outcome.ERRORED, ended.as_ended(), reason=str(ended.failure)),
+    )
+
+    assert state == "errored"
+    [reason] = await calling.world.column("SELECT reason FROM invocations")
+    assert "is not supported when using Codex" in str(reason)
+    [envelope] = await calling.world.column("SELECT envelope FROM invocations")
+    assert isinstance(envelope, dict) and envelope["ended"] == "turn.failed"
+
+
+def test_the_live_and_the_frozen_account_agree_that_codex_reported_its_use() -> None:
+    """S4-S1-1.10: one rule for both."""
+    from relay.application.final_checks import totals_of
+    from relay.application.invocations import use_of
+    from relay.application.usage import account_of
+    from relay.providers.codex import read_codex
+    from relay.providers.pricing import PRICES
+
+    fixtures = Path(__file__).resolve().parent.parent / "fixtures" / "codex"
+    ended = read_codex((fixtures / "real-0.167.1-turn-completed.jsonl").read_text().splitlines())
+    lines, charged, estimated = use_of(PRICES, ended.as_ended())
+    call = {
+        "role": "counterpart", "state": "applied", "usage": lines, "provider_cost_usd": charged,
+        "estimated_cost_usd": estimated, "price_table": None, "provider": "codex",
+        "model": "gpt-6-luna",
+    }  # fmt: skip
+    silent = {**call, "usage": [{"model": None, "provider_counters": {}}]}
+
+    assert account_of([call])["calls_with_no_use_reported"] == 0
+    assert totals_of([call])["by_role"]["counterpart"]["calls_with_no_use_reported"] == 0
+    assert account_of([silent])["calls_with_no_use_reported"] == 1
+    assert totals_of([silent])["by_role"]["counterpart"]["calls_with_no_use_reported"] == 1

@@ -205,9 +205,11 @@ async def test_a_turn_the_provider_says_failed_is_an_error_and_a_stream_that_sto
     assert failed.terminal is not None and failed.terminal.subtype == "turn.failed"
     assert stopped.outcome is Outcome.UNCERTAIN
     assert "without saying how its turn ended" in stopped.reason and stopped.unusable
-    # What it said before it stopped is kept, and is a reply to nothing.
-    assert stopped.terminal is not None and stopped.terminal.text is not None
-    assert stopped.terminal.structured_output is None and not stopped.terminal.succeeded
+    # S4-S1-1.7: what it said before it stopped is kept as evidence, apart from the
+    # outcome: no terminal, so nobody takes it for an ending.
+    assert stopped.terminal is None
+    assert stopped.partial is not None and stopped.partial["ended"] is None
+    assert stopped.partial["messages"] == ["I will read what I was given and reply."]
 
 
 async def test_a_completed_turn_whose_answer_is_no_reply_keeps_what_it_used(codex: Codex) -> None:
@@ -232,7 +234,7 @@ async def test_a_run_in_which_a_tool_is_at_work_is_ended(codex: Codex) -> None:
     assert time.monotonic() - started < 20  # ended, not waited for
     assert result.outcome is Outcome.UNCERTAIN
     assert "a tool was at work in it (web_search)" in result.reason and result.unusable
-    assert result.terminal is not None and result.terminal.structured_output is None
+    assert result.terminal is None and result.partial is not None
 
 
 async def test_a_call_that_runs_too_long_or_cannot_be_launched(
@@ -280,3 +282,47 @@ def test_what_a_pass_of_the_launch_is_a_pass_of_leaves_out_only_what_differs_by_
 
     assert one == other and "<per call>" in one
     assert 'web_search="disabled"' in one and "read-only" in one and "shell_tool" in one
+
+
+async def test_a_call_is_never_pointed_at_a_directory_with_something_in_it(codex: Codex) -> None:
+    """S4-S1-1.6: a checkout, say. Nothing is launched."""
+    codex.script({"when": "x", "reply": REPLY})
+    request = codex.request("look at this")
+    request.workdir.mkdir(parents=True)
+    (request.workdir / "secret.py").write_text("KEY = 1\n")
+    a_file = codex.request("look at that")
+    a_file.workdir.parent.mkdir(parents=True, exist_ok=True)
+    a_file.workdir.write_text("not a directory")
+
+    for refused in (request, a_file):
+        result = await codex.adapter.invoke(refused)
+        assert result.outcome is Outcome.NOT_STARTED
+        assert "not an empty directory made for this call" in result.reason
+
+    assert not (codex.home / "launched.jsonl").exists()
+    empty = codex.request("an empty one is fine")
+    empty.workdir.mkdir(parents=True)
+    assert (await codex.adapter.invoke(empty)).outcome is Outcome.RETURNED
+
+
+async def test_a_group_whose_leader_was_reaped_is_never_signalled(
+    codex: Codex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S1-1.8: a CLI that exits by itself is waited for and not signalled; one that
+    lingers past its grace is ended while its leader is still there to hold the number."""
+    from relay.providers import codex as module
+
+    signalled: list[int] = []
+    real = module.os.killpg
+    monkeypatch.setattr(
+        module.os, "killpg", lambda group, sig: (signalled.append(group), real(group, sig))
+    )
+    codex.script({"when": "quick", "reply": REPLY}, {"when": "slow", "reply": REPLY, "linger": 30})
+
+    quick = await codex.adapter.invoke(codex.request("quick"))
+    assert quick.outcome is Outcome.RETURNED and signalled == []
+
+    started = time.monotonic()
+    slow = await codex.adapter.invoke(codex.request("slow"))
+    assert slow.outcome is Outcome.RETURNED and len(signalled) == 1
+    assert time.monotonic() - started < 15

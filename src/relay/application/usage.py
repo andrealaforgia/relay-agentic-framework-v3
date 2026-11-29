@@ -22,6 +22,7 @@ from decimal import Decimal, localcontext
 from typing import Any
 
 from relay.application.conversations import STATE_NOW
+from relay.application.reported import reported_use
 from relay.persistence.database import Pool
 from relay.providers.stream import money_as_reported
 
@@ -57,23 +58,7 @@ def _charged(ended: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 def _totals(ended: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """What some ended calls used and cost, each call counted once."""
     lines = [each for call in ended for each in call["usage"] or () if isinstance(each, Mapping)]
-    silent = sum(
-        1
-        for call in ended
-        if not any(
-            each.get(counted) is not None
-            for each in call["usage"] or ()
-            if isinstance(each, Mapping)
-            for counted in COUNTED
-        )
-        # A provider that counts under names of its own has reported its use, though
-        # none of it is under these four.
-        and not any(
-            each.get("provider_counters")
-            for each in call["usage"] or ()
-            if isinstance(each, Mapping)
-        )
-    )
+    silent = sum(1 for call in ended if not reported_use(call["usage"]))
     by_table: dict[str, list[Decimal]] = {}
     for call in ended:
         if call["estimated_cost_usd"] is not None:

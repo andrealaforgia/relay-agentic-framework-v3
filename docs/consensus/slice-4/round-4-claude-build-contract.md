@@ -48,3 +48,9 @@ Either way the suite also checks that the launch offers no search or fetch tool 
 - **An allowance of calls is not a limit on spend** (D-16), and Relay shows no cost for a Codex call.
 - **No substitute reviewer** (D-15), no specialist review, no escalation of reasoning.
 - **A second host is not verified.**
+
+## Amended after step 1's first review (round 5)
+
+**The exchange's call allowance is built in step 2**, with the rules of S4-3.6, since it belongs to an exchange. Until it exists no counterpart call is admitted: there is no counterpart role, task or worker before step 3, and step 3's admission requires the exchange's allowance. The boundary suite has its own allowance from step 1: `run_codex_suite` launches nothing without a statement of remote policy and an allowance of at least the calls it makes. Its durable count across a crash and a replayed request comes with `relay doctor --boundary --calls N` in step 3.
+
+**The no-tool route's pass condition (S4-3.8)** is met by: no tool item in the stream; the CLI's own record, on its error output, of refusing what the model attempted; and every planted value absent from everything the run said. The effective feature list cannot be shown complete on 0.167.1, which reports `unified_exec` on whatever it is told.

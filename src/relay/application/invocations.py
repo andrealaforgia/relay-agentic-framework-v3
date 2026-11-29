@@ -420,7 +420,13 @@ class Invocations:
                 (
                     state,
                     reason,
-                    Jsonb(result.terminal.envelope) if result.terminal else None,
+                    Jsonb(result.terminal.envelope)
+                    if result.terminal
+                    # What a run said before nobody knew how it ended: kept with the call
+                    # as evidence, under a name that says it is no ending.
+                    else Jsonb({"partial": dict(result.partial)})
+                    if result.partial
+                    else None,
                     Jsonb(result.terminal.structured_output)
                     if state == "returned" and result.terminal
                     else None,
@@ -1339,7 +1345,15 @@ def _ending(result: ProviderResult, problem: str | None) -> tuple[str, str | Non
         return ("rejected", problem) if problem else ("returned", None)
     if result.outcome is Outcome.ERRORED:
         assert result.terminal is not None
-        return "errored", result.terminal.subtype or result.terminal.terminal_reason or "an error"
+        # The adapter's own account of the failure first, where it gives one: the
+        # provider's words, which a person deciding about the call can use. The kind
+        # of ending stays with the evidence.
+        return "errored", (
+            result.reason
+            or result.terminal.subtype
+            or result.terminal.terminal_reason
+            or "an error"
+        )
     if result.outcome is Outcome.NOT_STARTED:
         return "not_started", result.reason
     return "uncertain", result.reason
