@@ -40,3 +40,33 @@ Reservations:
 - **A second host is not used.**
 
 `make check` on the commit that closes the step, run with compiled files cleared first: 1529 tests, 6 skipped (the ones that make paid calls).
+
+## Step 2 as built: the exchange
+
+| Round | Astra's disposition | What it found |
+|---|---|---|
+| 8 | CHALLENGE, 11 | A reply reopening a cancelled feature; approval on a basis the Analyst had not reconfirmed; a replaced round left live when review was disabled; a required review reaching a gate, and an outage of answered work; any assignment taken as a commission; a sent-back proposal losing its ancestry; an objection that could stand only by inventing another; a repeated request losing its answer; malformed replies taking effect; an unrelated question holding an acceptance; the gate and receipt short of S4-3.2's evidence |
+| 9 | CHALLENGE, 9 | A sent-back commission reused to shed a blocker; an old reply resolving a finding before reconfirmation; a restatement spending a round; a required review reaching a gate by reconfirmation; a cancelled feature's exchange live across upgrade; an uncommissioned proposal starting fresh exchanges; a repeated request's history lost; an Analyst's unrelated question holding an acceptance; the receipt without the material |
+| 10 | CHALLENGE, 8 | A malformed late reply counting as a required review; a reply to a withdrawn proposal resolving a blocker; an amendment skipping the Analyst's response; a spent commission usable again after a later approval; a gate left open on a cancelled feature across upgrade; a blocker hidden on a legacy uncommissioned proposal; the command line losing the approval's material; an inherited review attributed to a provider that never replied |
+
+Twenty-eight findings, every one reachable through the services of this step, an upgrade or the command line, every one fixed with a test. **The step was not accepted.** Round 10's eight were fixed without a further round and are not reviewed. Astra closed along the way the standing objection, malformed replies, duplicate repeats, inherited request history and question ownership, and accepted the allowance's admission as an acceptance condition of step 3.
+
+What the step does. The one place a roadmap's gate opens gives the proposal's material (the gate's manifest as it would be) to the exchange first. With the counterpart disabled and nothing to carry on, the gate opens as it always did. Otherwise one exchange follows the proposal from the work that asked for it to the decision of its gate, through amendments and changes of basis, on one cap of rounds and one allowance, each fixed when it starts. Each round stores its material; a reply takes effect only for the round owed, is read by its plain meaning or refused, and is applied in one transaction. Findings and requests have states of their own and outlive the counterpart. A new exchange descends from the last unsettled one of the feature and carries in what it left open, with each request's earlier answers. The gate opens agreed, not agreed or not reviewed, shows the material whole with the review beside it, says who reviewed which revision and who was asked now, and shows what differs when an acceptance was of other material. Nothing is presented while the proposal's basis has moved and its author has not reconfirmed it; a reply in that interval, or after the proposal is gone, is kept as evidence and disposes of nothing. A required review never reaches a gate without a reply on record. Cancelling a feature retires its exchanges, and an upgrade retires those of features cancelled before and closes their gates. A commission must be the feature's own roadmap work, not already spent. An approval of a reviewed roadmap is held to its material at the moment of decision, recorded in the ledger, and named in its receipt and its replay, on the command line too.
+
+Deliberate breakage across the step and its three rounds: 64 breakages, 52 caught at first. Of the twelve that were not: five showed a test missing, and each now has one; three broke guards that could not matter, and each was removed; four were aimed at lines the formatter had rewrapped and were caught when aimed again. None survives.
+
+Departures from the contract: the round and the Analyst's response are owed as records, not yet as work for workers; a held publication returns the round's identity; the allowance's slots exist and nothing yet reserves one.
+
+Reservations:
+
+- **Round 10's fixes are not reviewed.**
+- **Everything is driven by service calls.** No worker, counterpart or Analyst reply reaches it before step 3; the items, `waive`, `extend` and the allowance's admission are step 3's.
+- **The approval's digest is not carried into the action at the command line.** The command prints it, the receipt and its replay name it, and the decision is held to the material by the comparison at the moment of decision.
+- **The withdrawal history of S4-S2-3.2 is put in place**, the proposal ended by SQL, not driven through a reconfirmation that withdraws it.
+- **The exchange's own questions are those asked for its commission or a response's work**; step 3 is what asks them so.
+- **A reply kept as evidence is kept once on its round.**
+- **Every change of basis is a round**, and a cap of four is a default.
+- **Carried findings and requests accumulate** until a counterpart or a person deals with each.
+- **Nothing checks that a finding is true.**
+
+`make check` on the commit that closes the step, run with compiled files cleared first: 1589 tests, 6 skipped (the ones that make paid calls).
