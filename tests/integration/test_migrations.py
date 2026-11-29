@@ -74,6 +74,7 @@ SHIPPED = {
     "0025_exchanges.sql": "33d674be74d2f2d4f2ec38b8153780c429aa0d8936d09f41f18f5081c3d7a01d",
     "0026_exchanges_retired.sql": "4f733bbbad82ae6b2ed7c71fda02aab83d2f8abd4bb8beb7136dd82b44b87c64",
     "0027_exchanges_of_cancelled_features.sql": "e3bf01fa978bf959b32898f048837dba40c1d9cee8e193c42d64f134d6c0b505",
+    "0028_gates_of_cancelled_features.sql": "9303e7e4b28292cab4f64014c15409fb1a026b477383e9b5dac132d613f4a150",
 }
 
 
@@ -511,6 +512,77 @@ async def test_an_exchange_of_a_feature_cancelled_before_upgrade_is_retired(
             assert [(each["feature_id"], each["state"], each["round"]) for each in rows] == [
                 ("F1", "retired", "abandoned"),
                 ("F2", "open", "owed"),
+            ]
+    finally:
+        async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+            await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')
+
+
+async def test_a_gate_opened_on_a_cancelled_feature_before_upgrade_is_closed(
+    namespace: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S2-3.5: a late acceptance opened a gate on a cancelled feature under the build
+    before. After upgrade the gate is closed and its inbox item with it, so an approval of
+    it finds it no longer open; another feature's gate is not touched."""
+    from importlib import resources
+
+    from relay.persistence import database as database_module
+    from relay.persistence.database import open_pool
+    from tests.integration.conftest import DATABASE_URL
+
+    real = resources.files("relay.persistence") / "migrations"
+    then = tmp_path / "persistence" / "migrations"
+    then.mkdir(parents=True)
+    for script in real.iterdir():
+        if script.name.endswith(".sql") and script.name < "0028":
+            (then / script.name).write_bytes(script.read_bytes())
+
+    class ThatBuild:
+        @staticmethod
+        def files(_: str) -> Path:
+            return tmp_path / "persistence"
+
+    async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+        await connection.execute(f'CREATE SCHEMA "{namespace}"')
+    try:
+        async with open_pool(DATABASE_URL, schema=namespace) as pool:
+            with monkeypatch.context() as that:
+                that.setattr(database_module, "resources", ThatBuild)
+                await migrate(pool)
+            async with pool.connection() as connection:
+                await connection.execute(
+                    "INSERT INTO projects (project_id, repository, trunk) VALUES ('vat', 'r', 'main')"
+                )
+                for feature, closed in (("F1", "cancelled"), ("F2", None)):
+                    await connection.execute(
+                        "INSERT INTO features (project_id, feature_id, problem, state, closed_by) "
+                        "VALUES ('vat', %s, 'p', 'planning', %s)",
+                        (feature, closed),
+                    )
+                    await connection.execute(
+                        "INSERT INTO gates (gate_id, project_id, feature_id, kind, basis, "
+                        "manifest, manifest_digest) VALUES (gen_random_uuid(), 'vat', %s, "
+                        "'roadmap', '{}'::jsonb, '{}'::jsonb, 'd')",
+                        (feature,),
+                    )
+                    await connection.execute(
+                        "INSERT INTO inbox_items (item_id, project_id, kind, gate_id) SELECT "
+                        "gen_random_uuid(), 'vat', 'gate', gate_id FROM gates WHERE feature_id = %s",
+                        (feature,),
+                    )
+
+            assert "0028_gates_of_cancelled_features.sql" in await migrate(pool)
+
+            async with pool.connection() as connection:
+                rows = await (
+                    await connection.execute(
+                        "SELECT g.feature_id, g.state, i.state AS item FROM gates g "
+                        "JOIN inbox_items i USING (gate_id) ORDER BY g.feature_id"
+                    )
+                ).fetchall()
+            assert [(each["feature_id"], each["state"], each["item"]) for each in rows] == [
+                ("F1", "superseded", "closed"),
+                ("F2", "open", "open"),
             ]
     finally:
         async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:

@@ -534,6 +534,8 @@ async def _decide(asked: argparse.Namespace, command: Sequence[str]) -> int:
                     # is asked for, and what it was about need no longer be there.
                     print(f"request {asked.request_id}")
                     print(f"{done.disposition}: {done.outcome} (as on record)")
+                    if done.material:
+                        print(f"material approved: {done.material}")
                     return 0 if done.disposition == "effective" else 1
             relay = await assemble(pool, broker)
             try:
@@ -564,6 +566,8 @@ async def _decide(asked: argparse.Namespace, command: Sequence[str]) -> int:
                 ):
                     print(f"request {asked.request_id}")
                     print(f"{done.disposition}: {done.outcome} (as on record)")
+                    if done.material:
+                        print(f"material approved: {done.material}")
                     return 0 if done.disposition == "effective" else 1
                 raise
             request = await _handle(
@@ -596,6 +600,9 @@ async def _decide(asked: argparse.Namespace, command: Sequence[str]) -> int:
             print(f"relay: {refused}", file=sys.stderr)
             return 1
     print(f"{receipt.disposition}: {receipt.outcome}")
+    if receipt.material:
+        # The reviewed material this approval was of, as its gate showed it.
+        print(f"material approved: {receipt.material}")
     return 0 if receipt.disposition == "effective" else 1
 
 
@@ -663,6 +670,8 @@ async def _confirm(asked: argparse.Namespace, command: Sequence[str]) -> int:
 
             if done := await answered():
                 print(f"{done.disposition}: {done.outcome} (as on record: this code was confirmed)")
+                if done.material:
+                    print(f"material approved: {done.material}")
                 return 0 if done.disposition == "effective" else 1
             if made.ended is not None:
                 raise deciding.CannotDecide(f"{made.ended}. Nothing was done under this code")
@@ -703,6 +712,8 @@ async def _confirm(asked: argparse.Namespace, command: Sequence[str]) -> int:
                 # a moment ago: the item closes in the transaction that writes the
                 # receipt. Both terminals are given that one answer.
                 print(f"{done.disposition}: {done.outcome} (as on record: this code was confirmed)")
+                if done.material:
+                    print(f"material approved: {done.material}")
                 return 0 if done.disposition == "effective" else 1
             if moved:
                 # What it was prepared against is closed, or is no longer what was
@@ -762,6 +773,9 @@ async def _confirm(asked: argparse.Namespace, command: Sequence[str]) -> int:
             print(f"relay: {refused}", file=sys.stderr)
             return 1
     print(f"{receipt.disposition}: {receipt.outcome}")
+    if receipt.material:
+        # The reviewed material this approval was of, as its gate showed it.
+        print(f"material approved: {receipt.material}")
     return 0 if receipt.disposition == "effective" else 1
 
 

@@ -307,8 +307,19 @@ async def present(
     if commission is None:
         # Published for no work, which is allowed only while no counterpart reviews
         # roadmaps and nothing is carried on: it was not reviewed then, and is not taken
-        # into a review later by being presented again (S4-S2-2.6).
-        return None
+        # into a review later by being presented again (S4-S2-2.6). One that an earlier
+        # build did take into a review keeps it, with whatever it raised (S4-S2-3.6).
+        legacy = await (
+            await connection.execute(
+                "SELECT * FROM exchanges WHERE project_id = %s AND feature_id = %s "
+                "AND commission IS NULL AND state IN ('open', 'waiting', 'gated') "
+                "ORDER BY started_at DESC LIMIT 1 FOR UPDATE",
+                (project_id, feature_id),
+            )
+        ).fetchone()
+        if legacy is None:
+            return None
+        return await _next(connection, dict(legacy), revision, material)
     exchange = await exchange_of(connection, project_id, feature_id, commission)
     if exchange is None:
         policy = await policy_in(connection)
@@ -422,7 +433,10 @@ async def _review(
             "not_reviewed": "a counterpart was wanted, and no review by one is on record",
         }[outcome],
         "policy": exchange["policy"],
-        "reviewer": {"provider": exchange["provider"], "model_asked_for": exchange["model"]},
+        # Who was asked to review this proposal, which is not who reviewed anything: a
+        # review on record is shown with who gave it and of which revision (S4-S2-3.8).
+        "requested": {"provider": exchange["provider"], "model_asked_for": exchange["model"]},
+        "reviewed_by": await _reviews(connection, exchange),
         "rounds": len(_issued(await _rounds(connection, exchange["exchange_id"]))),
         "outstanding": [
             {
@@ -481,6 +495,34 @@ def _difference(accepted: Mapping[str, Any], shown: Mapping[str, Any]) -> list[d
         {"part": key, "accepted": accepted.get(key), "shown": shown.get(key)}
         for key in sorted(set(accepted) | set(shown))
         if accepted.get(key) != shown.get(key)
+    ]
+
+
+async def _reviews(connection: Connection, exchange: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every reply on record for this exchange and those it descends from: who gave it,
+    asked for which model, of which revision, and what it said."""
+    rows = await (
+        await connection.execute(
+            "WITH RECURSIVE chain AS (SELECT exchange_id, inherits_from FROM exchanges "
+            "WHERE exchange_id = %s UNION ALL SELECT e.exchange_id, e.inherits_from "
+            "FROM exchanges e JOIN chain c ON e.exchange_id = c.inherits_from) "
+            "SELECT e.provider, e.model, r.roadmap_revision, r.number, r.disposition, "
+            "e.exchange_id = %s AS this_proposal FROM exchange_rounds r JOIN chain c "
+            "USING (exchange_id) JOIN exchanges e USING (exchange_id) "
+            "WHERE r.disposition IS NOT NULL ORDER BY r.issued_at",
+            (exchange["exchange_id"], exchange["exchange_id"]),
+        )
+    ).fetchall()
+    return [
+        {
+            "provider": each["provider"],
+            "model_asked_for": each["model"],
+            "roadmap_revision": each["roadmap_revision"],
+            "round": each["number"],
+            "said": each["disposition"],
+            "of_this_proposal": each["this_proposal"],
+        }
+        for each in rows
     ]
 
 
@@ -583,18 +625,33 @@ async def keep_as_evidence(
     of anything (S4-S2-2.2). The round has been spent."""
     turn = await (
         await connection.execute(
-            "SELECT state, digest FROM exchange_rounds WHERE round_id = %s FOR UPDATE",
+            "SELECT state, digest, exchange_id FROM exchange_rounds WHERE round_id = %s FOR UPDATE",
             (round_id,),
         )
     ).fetchone()
     if turn is None:
         raise ActionRefused(f"there is no round {round_id}")
-    # A disposition of the material it was asked about, said plainly, is on record as
-    # what the counterpart said of that material: the exchange was reviewed. Nothing of
-    # it is applied.
+    # A disposition of the material it was asked about is on record as what the
+    # counterpart said of that material, and the exchange as reviewed, only if the reply
+    # passes every rule a reply applied would have to (S4-S2-3.1). Nothing of it is applied.
+    outstanding = [str(each["finding_id"]) for each in await (
+        await connection.execute(
+            "SELECT finding_id FROM exchange_findings WHERE exchange_id = %s "
+            "AND state = 'outstanding'",
+            (turn["exchange_id"],),
+        )
+    ).fetchall()]  # fmt: skip
+    answered = [str(each["request_id"]) for each in await (
+        await connection.execute(
+            "SELECT request_id FROM exchange_requests WHERE exchange_id = %s "
+            "AND state = 'answered'",
+            (turn["exchange_id"],),
+        )
+    ).fetchall()]  # fmt: skip
     said = reply.get("disposition")
     of_it = (
-        turn["state"] == "owed" and said in DISPOSITIONS and reply.get("reviewed") == turn["digest"]
+        turn["state"] == "owed"
+        and _reply_problem(reply, turn["digest"], outstanding, answered) is None
     )
     await connection.execute(
         "UPDATE exchange_rounds SET late_reply = coalesce(late_reply, %s), "

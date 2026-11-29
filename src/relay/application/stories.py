@@ -1044,9 +1044,10 @@ async def counterpart_replied(
     project_id, feature_id = located["project_id"], located["feature_id"]
     await lock_gate(connection, project_id, exclusive=True)
     _, waiting = await _revisions_of(connection, project_id, feature_id)
-    if waiting is not None and await _awaiting_its_author(
-        connection, project_id, feature_id, waiting
-    ):
+    if waiting is None or await _awaiting_its_author(connection, project_id, feature_id, waiting):
+        # S4-S2-3.2: no proposal is waiting (it was withdrawn, say), or the one waiting
+        # is on a basis that has moved. Either way what the reply says is kept, and it
+        # disposes of nothing: what was open is carried to whatever comes next.
         # S4-S2-2.2: written about material on a basis that has moved since. What it
         # says is kept, of what it reviewed, and none of it disposes of anything: not a
         # finding, not a request. The round is spent.
@@ -1156,7 +1157,8 @@ async def _require_commission(
             # Not spent: no proposal it was published for has been approved or sent back.
             # Sent back, what was open is the successor work's to answer (S4-S2-2.1).
             "AND NOT EXISTS (SELECT 1 FROM roadmaps r WHERE r.submitted_for = a.assignment_id "
-            "AND r.state IN ('approved', 'sent_back')) "
+            # Approved and later superseded by another roadmap is still spent (S4-S2-3.4).
+            "AND r.state IN ('approved', 'sent_back', 'superseded')) "
             "AND a.feature_id = %s AND (a.kind = ANY(%s) OR EXISTS (SELECT 1 FROM "
             "exchange_rounds r JOIN exchanges e USING (exchange_id) WHERE r.response_by = "
             "a.assignment_id AND e.project_id = a.project_id AND e.feature_id = a.feature_id))",
@@ -2165,6 +2167,24 @@ async def publish_roadmap_in(
     require_basis(basis, await feature_basis(connection, project_id, feature_id))
     if submitted_for is not None:
         await _require_commission(connection, project_id, feature_id, submitted_for)
+        # S4-S2-3.3: an amendment that answers a counterpart's reply comes with the
+        # Analyst's response to it, or not at all.
+        under_review = await exchanges.exchange_of(
+            connection, project_id, feature_id, submitted_for
+        )
+        if (
+            under_review is not None
+            and await (
+                await connection.execute(
+                    "SELECT 1 FROM exchange_rounds WHERE exchange_id = %s AND state = 'replied'",
+                    (under_review["exchange_id"],),
+                )
+            ).fetchone()
+        ):
+            raise ActionRefused(
+                "the counterpart's reply in this review has not been answered: the Analyst's "
+                "response to each finding and request comes before a revision is published"
+            )
     if submitted_for is None and await exchanges.needs_a_commission(
         connection, project_id, feature_id
     ):

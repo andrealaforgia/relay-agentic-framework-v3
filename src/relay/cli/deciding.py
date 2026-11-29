@@ -418,7 +418,7 @@ async def receipt_on_record(
     async with pool.connection() as connection:
         row = await (
             await connection.execute(
-                "SELECT action, target, payload, disposition, outcome FROM human_actions "
+                "SELECT action, target, payload, disposition, outcome, material FROM human_actions "
                 "WHERE principal = %s AND request_id = %s",
                 (PRODUCT_OWNER.identity, request_id),
             )
@@ -480,4 +480,4 @@ async def receipt_on_record(
             f"request {request_id} is a request for something else: a request's identity is "
             "used again only to ask for the same thing. Nothing is done"
         )
-    return Receipt(row["disposition"], row["outcome"])
+    return Receipt(row["disposition"], row["outcome"], row["material"])

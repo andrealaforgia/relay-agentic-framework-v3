@@ -14,6 +14,7 @@ from psycopg_pool import AsyncConnectionPool
 from relay.application import exchanges
 from relay.application.exchanges import ReplyRefused
 from relay.application.stories import (
+    Kept,
     analyst_responded,
     counterpart_replied,
     counterpart_unavailable,
@@ -190,10 +191,14 @@ async def test_an_acceptance_of_exactly_what_is_shown_opens_the_gate_as_agreed(
     gate = await review.gate()
     assert gate["gate_id"] == done["gate"]
     assert gate["manifest"]["review"]["outcome"] == "agreed"
-    assert gate["manifest"]["review"]["reviewer"] == {
+    assert gate["manifest"]["review"]["requested"] == {
         "provider": "codex",
         "model_asked_for": "gpt-6-luna",
     }
+    [reviewed] = gate["manifest"]["review"]["reviewed_by"]
+    assert (reviewed["provider"], reviewed["said"], reviewed["of_this_proposal"]) == (
+        "codex", "ACCEPT", True,
+    )  # fmt: skip
     # What the person sees is exactly what the counterpart was shown.
     shown = {key: value for key, value in gate["manifest"].items() if key != "review"}
     assert shown == owed["material"]
@@ -1037,3 +1042,167 @@ async def test_an_approval_of_a_reviewed_roadmap_names_its_material_and_so_does_
         "effective", "approved", owed["digest"],
     )  # fmt: skip
     assert again == first
+
+
+async def test_a_malformed_late_reply_is_not_a_required_review(review: Review) -> None:
+    """S4-S2-3.1: an acceptance that asks something, after the basis moved, is kept and
+    is no review: reconfirmed onto the spent cap, the required review waits."""
+    await review.with_counterpart("required", rounds=1)
+    await review.propose(STANDARD_RATE)
+    owed = await review.owed()
+    question = await review.world.ask(None)
+    await review.world.answer(question, "exports are zero-rated")
+
+    await review.reply(owed, disposition="ACCEPT", asks=["In pounds?"])
+    assert await review.reconfirm() == 1
+
+    assert await review.rows("SELECT * FROM gates") == []
+    assert await review.world.column("SELECT state FROM exchanges") == ["waiting"]
+    [kept] = await review.rows("SELECT disposition, late_reply FROM exchange_rounds")
+    assert kept["disposition"] is None and kept["late_reply"]["disposition"] == "ACCEPT"
+
+
+async def test_a_reply_after_its_proposal_is_gone_resolves_nothing(review: Review) -> None:
+    """S4-S2-3.2: round two reviewing a blocker; the proposal ends (as a withdrawal at
+    reconfirmation leaves it, put in place here); round two's acceptance with the
+    blocker resolved arrives. The successor inherits the blocker."""
+    await review.with_counterpart()
+    await review.propose(STANDARD_RATE)
+    first = await review.owed()
+    await review.reply(first, **challenge())
+    [finding] = await review.rows("SELECT * FROM exchange_findings")
+    await review.respond(
+        first["round_id"], restate=True,
+        findings=[{"finding": str(finding["finding_id"]), "verdict": "rebutted", "why": "no"}],
+    )  # fmt: skip
+    second = await review.owed()
+    async with review.db.connection() as connection:
+        await connection.execute("UPDATE roadmaps SET state = 'superseded' WHERE revision = 1")
+
+    done = await review.reply(
+        second, disposition="ACCEPT",
+        verdicts=[{"finding": str(finding["finding_id"]), "verdict": "resolved"}],
+    )  # fmt: skip
+
+    assert done["applied"] is False
+    assert await review.world.column("SELECT state FROM exchange_findings") == ["outstanding"]
+    await review.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=await review.another_commission(),
+    )  # fmt: skip
+    carried = await review.rows(
+        "SELECT f.claim FROM exchange_findings f JOIN exchanges e USING (exchange_id) "
+        "WHERE e.state = 'open' AND f.state = 'outstanding'"
+    )
+    assert [each["claim"] for each in carried] == [
+        "exports are zero-rated, and the story says every sale"
+    ]
+
+
+async def test_an_amendment_comes_with_the_analysts_response_or_not_at_all(
+    review: Review,
+) -> None:
+    """S4-S2-3.3."""
+    await review.with_counterpart()
+    await review.propose(STANDARD_RATE)
+    await review.reply(await review.owed(), **challenge())
+    [commission] = await review.world.column("SELECT commission FROM exchanges")
+
+    with pytest.raises(ActionRefused, match="has not been answered"):
+        await review.world.stories.publish_roadmap(
+            ANALYST, PROJECT, "F1", [STANDARD_RATE, GREETS], basis=0, replaces=1,
+            submitted_for=commission,  # type: ignore[arg-type]
+        )  # fmt: skip
+
+    assert await review.world.column("SELECT count(*) FROM exchange_rounds") == [1]
+
+
+async def test_a_commission_stays_spent_after_its_roadmap_is_superseded(review: Review) -> None:
+    """S4-S2-3.4: revision one approved under the plan, revision two approved under a
+    revision's work; the plan cannot commission a third."""
+    gate = await review.propose(STANDARD_RATE)
+    [plan] = await review.world.column("SELECT submitted_for FROM roadmaps")
+    await review.world.decide(gate)
+    second = await review.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [Kept("S1"), GREETS], basis=0, revises=1,
+        submitted_for=await review.another_commission(),
+    )  # fmt: skip
+    await review.world.decide(second)
+    assert await review.world.column("SELECT state FROM roadmaps ORDER BY revision") == [
+        "superseded",
+        "approved",
+    ]
+
+    with pytest.raises(ActionRefused, match="already approved or sent back"):
+        await review.world.stories.publish_roadmap(
+            ANALYST, PROJECT, "F1", [Kept("S1"), Kept("S2")], basis=0, revises=2,
+            submitted_for=plan,  # type: ignore[arg-type]
+        )  # fmt: skip
+
+
+async def test_a_legacy_exchange_of_an_uncommissioned_proposal_keeps_its_findings(
+    review: Review,
+) -> None:
+    """S4-S2-3.6: the build before took an uncommissioned proposal into a review, and it
+    raised a blocker. After upgrade, a reconfirmation still shows it."""
+    await review.world.stories.open_feature(PRODUCT_OWNER, PROJECT, "F1", "prices need VAT")
+    await review.world.stories.publish_roadmap(ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0)
+    [gate] = await review.world.column("SELECT gate_id FROM gates WHERE state = 'open'")
+    async with review.db.connection() as connection:
+        # What that build left: an exchange with no commission, its one round answered
+        # with a challenge, and the gate it opened.
+        await connection.execute(
+            "INSERT INTO exchanges (exchange_id, project_id, feature_id, policy, provider, "
+            "model, cap, allowance, state, outcome, gate_id) VALUES ('00000000-0000-7000-8000-"
+            "0000000000e1', %s, 'F1', 'best_effort', 'codex', 'm', 1, 1, 'gated', "
+            "'not_agreed', %s)",
+            (PROJECT, gate),
+        )
+        await connection.execute(
+            "INSERT INTO exchange_rounds (round_id, exchange_id, number, roadmap_revision, "
+            "material, digest, state, disposition) VALUES ('00000000-0000-7000-8000-"
+            "0000000000a1', '00000000-0000-7000-8000-0000000000e1', 1, 1, '{}'::jsonb, 'd', "
+            "'settled', 'CHALLENGE')"
+        )
+        await connection.execute(
+            "INSERT INTO exchange_findings (finding_id, exchange_id, raised_in, claim, evidence, "
+            "resolution, blocking, state) VALUES (gen_random_uuid(), '00000000-0000-7000-8000-"
+            "0000000000e1', '00000000-0000-7000-8000-0000000000a1', 'a legacy blocker', 'e', "
+            "'r', true, 'outstanding')"
+        )
+    await review.with_counterpart()
+    question = await review.world.ask(None)
+    await review.world.answer(question, "exports are zero-rated")
+
+    assert await review.reconfirm() == 1
+
+    shown = (await review.gate())["manifest"]["review"]
+    assert [each["claim"] for each in shown["outstanding"]] == ["a legacy blocker"]
+
+
+async def test_a_gate_says_who_reviewed_which_revision_and_who_was_asked_now(
+    review: Review,
+) -> None:
+    """S4-S2-3.8: provider A reviewed the first proposal; B is asked for its successor and
+    cannot be had. The gate does not attribute A's review to B."""
+    await review.with_counterpart("best_effort", provider="provider-a", model="a-1")
+    await review.propose(STANDARD_RATE)
+    await review.reply(await review.owed(), disposition="ACCEPT")
+    await review.world.decide((await review.gate())["gate_id"], "request_changes", reason="mine")
+    await review.with_counterpart("best_effort", provider="provider-b", model="b-1")
+    [successor] = await review.world.column(
+        "SELECT assignment_id FROM assignments WHERE kind IN ('plan', 'revise') "
+        "AND state = 'wanted' ORDER BY created_at DESC LIMIT 1"
+    )
+    await review.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=successor,  # type: ignore[arg-type]
+    )  # fmt: skip
+
+    await review.unavailable()
+
+    shown = (await review.gate())["manifest"]["review"]
+    assert shown["requested"] == {"provider": "provider-b", "model_asked_for": "b-1"}
+    [reviewed] = shown["reviewed_by"]
+    assert (reviewed["provider"], reviewed["model_asked_for"]) == ("provider-a", "a-1")
+    assert (reviewed["roadmap_revision"], reviewed["of_this_proposal"]) == (1, False)
