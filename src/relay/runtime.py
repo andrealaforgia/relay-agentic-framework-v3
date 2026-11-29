@@ -33,6 +33,7 @@ from relay.application.features import Features
 from relay.application.integration import Integration
 from relay.application.invocations import Invocations
 from relay.application.leadership import installation_of
+from relay.application.reviewing import CounterpartTask, ResponseTask
 from relay.application.reviews import Reviews
 from relay.application.stories import Stories
 from relay.application.tasks import BuildTask, Profile, ReviewTask, Tasks, Workspaces
@@ -42,6 +43,27 @@ from relay.testing.oracle import ContainerIsolation, ProcessOracle
 from relay.transport.streams import Streams
 
 ROLES = ("analyst", "verifier", "builder", "qa", "sentinel")
+# Roles of another provider than Claude: the counterpart (slice 4), through Codex.
+COUNTERPART = "counterpart"
+WORKER_ROLES = (*ROLES, COUNTERPART)
+
+
+def state_directory(environ: Mapping[str, str] = os.environ) -> Path:
+    """Where this host keeps what is its own, its identity among it: `RELAY_STATE`, or
+    the user's state directory."""
+    named = environ.get("RELAY_STATE")
+    return Path(named) if named else Path(environ.get("HOME", "~")) / ".local/state/relay"
+
+
+def codex_definitions(
+    settings: Mapping[str, Any], environ: Mapping[str, str] = os.environ
+) -> list[Path]:
+    """Where agents installed for Codex are looked for: the installation's own places,
+    then the user's Codex agents."""
+    return [
+        *(Path(each) for each in settings.get("codex_definitions", [])),
+        Path(environ.get("HOME", "~")) / ".codex/agents",
+    ]
 
 
 class NotConfigured(Exception):
@@ -182,7 +204,9 @@ class Relay:
     tasks: dict[str, dict[str, Any]]
 
 
-async def assemble(pool: Pool, broker: redis.Redis, *, control_plane: bool = False) -> Relay:
+async def assemble(
+    pool: Pool, broker: redis.Redis, *, control_plane: bool = False, host: str = ""
+) -> Relay:
     """Everything, from the installation's own record. Refs and streams are named under
     the installation from here on. Only the control plane is given a pass that runs:
     every other process's pass is a wake."""
@@ -235,7 +259,18 @@ async def assemble(pool: Pool, broker: redis.Redis, *, control_plane: bool = Fal
             "reconfirm": ReconfirmTask("verifier", decisions, *authoring("verifier")),
         },
         "builder": {"build": build, "remediate": build},
+        COUNTERPART: {
+            "counterpart": CounterpartTask(
+                pool,
+                invocations,
+                workspaces,
+                codex_definitions(settings),
+                host,
+                float(settings.get("profiles", {}).get(COUNTERPART, {}).get("timeout", 1800.0)),
+            )
+        },
     }
+    tasks["analyst"]["respond"] = ResponseTask(*authoring("analyst"))
     for reviewer in ("qa", "sentinel"):
         tasks[reviewer] = {
             "review": ReviewTask(

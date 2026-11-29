@@ -941,6 +941,19 @@ async def _open_roadmap_gate(
     revision: int,
     basis: int,
 ) -> uuid.UUID:
+    opened = await _presented(connection, project_id, feature, revision, basis)
+    # Whatever review work the exchange no longer asks for ends with it (slice 4 step 3).
+    await exchanges.end_work_overtaken(connection, project_id, feature["feature_id"])
+    return opened
+
+
+async def _presented(
+    connection: Connection,
+    project_id: str,
+    feature: Mapping[str, Any],
+    revision: int,
+    basis: int,
+) -> uuid.UUID:
     """The one place a roadmap's gate opens, whoever asks: a first proposal, a revision,
     a correction, a reconfirmation. With a counterpart to review it, or anything carried
     on from an earlier review, the proposal goes to the exchange first (slice 4): the
@@ -1027,7 +1040,7 @@ async def _reviewed_material_moved(connection: Connection, gate: Mapping[str, An
     return bool(exchanges.digest_of(now) != exchange["gate_material"])
 
 
-async def counterpart_replied(
+async def _counterpart_replied(
     connection: Connection, round_id: uuid.UUID, reply: Mapping[str, Any]
 ) -> dict[str, Any]:
     """A counterpart's reply to a round, and what follows from it in this transaction:
@@ -1090,7 +1103,7 @@ async def counterpart_replied(
     return {**done, "gate": gate_id, "outcome": held["gate"]["outcome"]}
 
 
-async def analyst_responded(
+async def _analyst_responded(
     connection: Connection, round_id: uuid.UUID, response: Mapping[str, Any], *, restate: bool
 ) -> dict[str, Any]:
     """The Analyst's response. With `restate`, the proposal is put to the counterpart
@@ -1111,7 +1124,7 @@ async def analyst_responded(
     return {"responded": round_id}
 
 
-async def counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+async def _counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
     """The counterpart could not be had for the work owed in this round (S4-1.1): waiting
     under `required`; the gate, as not agreed or not reviewed, under `best_effort`."""
     exchange = await (
@@ -1492,6 +1505,7 @@ async def _cancel(connection: Connection, project_id: str, feature_id: str) -> N
     # Nothing of a review is owed for a cancelled feature, and nothing a counterpart
     # says afterwards opens a gate (S4-S2-1.1).
     await exchanges.retire(connection, project_id, feature_id)
+    await exchanges.end_work_overtaken(connection, project_id, feature_id)
     await connection.execute(
         "UPDATE stories SET state = 'cancelled' WHERE project_id = %s AND feature_id = %s "
         "AND state NOT IN ('approved', 'rejected', 'withdrawn')",
@@ -1908,6 +1922,7 @@ async def _close_gate(
         # carried into the proposal that answers. Closed with no decision, the exchange is
         # the proposal's still, and the next presentation of it carries it on (S4-3.1).
         await exchanges.decided(connection, gate["gate_id"], outcome)
+        await exchanges.end_work_overtaken(connection, gate["project_id"], gate["feature_id"])
     await connection.execute(
         "UPDATE inbox_items SET state = 'closed' WHERE gate_id = %s", (gate["gate_id"],)
     )
@@ -2476,3 +2491,48 @@ async def owe_a_revision(
         issued_on={"reason": reason},
         feature_id=feature_id,
     )
+
+
+async def _feature_of_round(connection: Connection, round_id: uuid.UUID) -> tuple[str, str] | None:
+    row = await (
+        await connection.execute(
+            "SELECT e.project_id, e.feature_id FROM exchange_rounds r JOIN exchanges e "
+            "USING (exchange_id) WHERE r.round_id = %s",
+            (round_id,),
+        )
+    ).fetchone()
+    return (row["project_id"], row["feature_id"]) if row else None
+
+
+async def counterpart_replied(
+    connection: Connection, round_id: uuid.UUID, reply: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A counterpart's reply to a round, and what follows from it in this transaction:
+    an Analyst's response owed, as work; the next round, owed to the counterpart as work;
+    or the gate, as what it is. Work the exchange no longer asks for ends."""
+    done = await _counterpart_replied(connection, round_id, reply)
+    if done.get("applied") and done.get("next") == "analyst":
+        done = {**done, "response_by": await exchanges.owe_response(connection, round_id)}
+    if (located := await _feature_of_round(connection, round_id)) is not None:
+        await exchanges.end_work_overtaken(connection, *located)
+    return done
+
+
+async def analyst_responded(
+    connection: Connection, round_id: uuid.UUID, response: Mapping[str, Any], *, restate: bool
+) -> dict[str, Any]:
+    """The Analyst's response. With `restate`, the proposal is put to the counterpart
+    again as it now stands; otherwise a revised proposal follows, and is the next round."""
+    done = await _analyst_responded(connection, round_id, response, restate=restate)
+    if (located := await _feature_of_round(connection, round_id)) is not None:
+        await exchanges.end_work_overtaken(connection, *located)
+    return done
+
+
+async def counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+    """The counterpart could not be had for the work owed in this round (S4-1.1): waiting
+    under `required`; the gate, as not agreed or not reviewed, under `best_effort`."""
+    done = await _counterpart_unavailable(connection, round_id)
+    if (located := await _feature_of_round(connection, round_id)) is not None:
+        await exchanges.end_work_overtaken(connection, *located)
+    return done

@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import redis.asyncio as redis
@@ -251,9 +251,12 @@ async def worker(
     *,
     idle: float = IDLE,
     stated: Callable[[Any], Awaitable[str | None]] | None = None,
+    runtime_for: Callable[[Any], Mapping[str, str]] | None = None,
+    digest_of: Callable[[Any, Mapping[str, str]], str] | None = None,
+    host: str | None = None,
 ) -> None:
     """Serve one role across every project until told to stop."""
-    session = await WorkerSession.start(relay.pool, role)
+    session = await WorkerSession.start(relay.pool, role, host)
     _say(f"relay: worker {session.worker_id} for {role}")
 
     async def then(project_id: str) -> None:
@@ -285,6 +288,8 @@ async def worker(
     serving: Any = Worker(
         session, relay.claims, relay.invocations, provider, relay.tasks[role], relay.boundaries,
         runtime, then=then, may_launch=may_launch, stated=stated, stopping=stop.is_set,
+        runtime_for=runtime_for,
+        **({"digest_of": digest_of} if digest_of is not None else {}),
     )  # fmt: skip
     try:
         while not stop.is_set():

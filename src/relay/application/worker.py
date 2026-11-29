@@ -115,7 +115,13 @@ class Worker:
         may_launch: Callable[[Connection | None], Awaitable[str | None]] | None = None,
         stated: Callable[[Connection], Awaitable[str | None]] | None = None,
         stopping: Callable[[], bool] | None = None,
+        runtime_for: Callable[[Call], Mapping[str, str]] | None = None,
+        digest_of: Callable[[Confinement, Mapping[str, str]], str] = boundary_digest,
     ) -> None:
+        # For a provider whose bounds are a pass of the model asked for (Codex's): the
+        # runtime of this call, and what a pass of it is a pass of.
+        self._runtime_for = runtime_for
+        self._digest_of = digest_of
         # Asked, without waiting on anything, at the moment the provider would be
         # called: every other check has waited on something, and a process told to stop
         # during the last of those waits makes no call.
@@ -236,7 +242,11 @@ class Worker:
                     raise
                 prepared.append(call)
                 try:
-                    runtime = self._runtime()
+                    runtime = (
+                        self._runtime_for(call)
+                        if self._runtime_for is not None
+                        else self._runtime()
+                    )
                 except OSError as unreadable:
                     # A policy file that cannot be read says nothing of what bounds a
                     # run here. Nothing is launched, and the grant is not left with a
@@ -251,7 +261,7 @@ class Worker:
                     return (
                         "refused: nobody has stated what policy this host is given from elsewhere"
                     )
-                boundary = boundary_digest(call.confinement, runtime)
+                boundary = self._digest_of(call.confinement, runtime)
 
                 async def authorised(
                     connection: Connection,

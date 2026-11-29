@@ -25,6 +25,7 @@ import dataclasses
 import json
 import os
 import signal
+import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -310,6 +311,26 @@ class CodexAdapter:
         if process.returncode != 0:
             raise ProviderUnavailable("the Codex CLI did not answer --version")
         return answered.decode(errors="replace").strip()
+
+    def version_now(self) -> str:
+        """The same, asked without an event loop: by a worker working out, at the moment
+        it would launch, which runtime a pass would have to be of."""
+        try:
+            answered = subprocess.run(
+                [self._binary, "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=self._environment,
+                timeout=_ASKING_FOR,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            raise ProviderUnavailable(
+                f"the Codex CLI could not be asked its version: {failure}"
+            ) from None
+        if answered.returncode != 0:
+            raise ProviderUnavailable("the Codex CLI did not answer --version")
+        return answered.stdout.decode(errors="replace").strip()
 
     def prompt(self, request: Request) -> str:
         """What the run is told: the agent's own instructions, as its definition has them,

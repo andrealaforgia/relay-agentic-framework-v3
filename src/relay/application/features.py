@@ -14,6 +14,7 @@ from relay.application.assignments import announce_again, revoke_every_grant
 from relay.application.behaviours import Behaviours
 from relay.application.closure import lock_gate, lock_project
 from relay.application.completion import evaluate_completion
+from relay.application.counterparts import counterparts_wanted
 from relay.application.final_checks import Completion, end_batches_left_running, usage_of
 from relay.application.integration import (
     Integration,
@@ -150,6 +151,8 @@ class Features:
         if self._invocations is not None:
             # What a worker that is gone left behind: a grant, a call, a known result.
             await self._invocations.recover(project_id)
+        # A round owed to a counterpart that none can serve is the policy's (S4-2.8).
+        await counterparts_wanted(self._pool, project_id)
         if self._behaviours is not None:
             # A red is the control plane's to observe, and nobody else asks for one.
             await self._behaviours.observe_owed_reds(project_id)

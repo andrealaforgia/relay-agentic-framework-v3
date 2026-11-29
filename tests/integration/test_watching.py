@@ -74,7 +74,14 @@ async def test_the_board_shows_who_is_alive_what_is_being_delivered_and_what_wai
         assert f"`relay show {waiting['handle']}`" in board
         assert facts["processes"] == {
             "control_plane": "not running",
-            "workers": {"analyst": 0, "verifier": 0, "builder": 1, "qa": 0, "sentinel": 0},
+            "workers": {
+                "analyst": 0,
+                "verifier": 0,
+                "builder": 1,
+                "qa": 0,
+                "sentinel": 0,
+                "counterpart": 0,
+            },
         }
         [call] = facts["calls_in_flight"]
         assert (call["role"], call["work"], call["of"]) == ("builder", "build", "B1")
@@ -128,7 +135,14 @@ async def test_the_board_says_when_the_control_plane_and_each_roles_worker_are_a
     after = await watching.board(world.database, PROJECT)
     assert after["processes"] == {
         "control_plane": "not running",
-        "workers": {"analyst": 0, "verifier": 0, "builder": 0, "qa": 0, "sentinel": 0},
+        "workers": {
+            "analyst": 0,
+            "verifier": 0,
+            "builder": 0,
+            "qa": 0,
+            "sentinel": 0,
+            "counterpart": 0,
+        },
     }
 
 

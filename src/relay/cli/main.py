@@ -42,14 +42,23 @@ from relay.git.checkout import require_credential_free
 from relay.persistence.database import Pool, migrate, open_pool, schema_state
 from relay.providers.boundary_suite import SuiteResult, run_suite, runtime_now
 from relay.providers.claude import ClaudeAdapter
+from relay.providers.codex import CodexAdapter
+from relay.providers.codex_suite import (
+    HostIdentityDamaged,
+    codex_boundary_digest,
+    codex_runtime_for,
+    host_identity,
+)
 from relay.runtime import (
+    COUNTERPART,
     DEFAULT_BUDGET_USD,
-    ROLES,
+    WORKER_ROLES,
     NotConfigured,
     assemble,
     bootstrap,
     profile_of,
     settings_of,
+    state_directory,
     stated_policy,
     wake,
 )
@@ -89,6 +98,8 @@ async def _up(every: float) -> int:
 
 
 async def _worker(role: str) -> int:
+    if role == COUNTERPART:
+        return await _counterpart_worker()
     async with _opened() as (pool, broker):
         relay = await assemble(pool, broker)
         binary = str(relay.settings.get("cli", "claude"))
@@ -119,6 +130,55 @@ async def _worker(role: str) -> int:
                 # transaction: a call worked out from one that has since changed is not
                 # launched.
                 stated=stated_policy,
+            )
+        except processes.LostIdentity as lost:
+            print(f"relay: {lost}", file=sys.stderr)
+            return 1
+        finally:
+            reading.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reading
+    return 0
+
+
+async def _counterpart_worker() -> int:
+    """A worker of the counterpart, through the Codex CLI. Its host is the identity its
+    passes are recorded under; the runtime a call must have a pass of is worked out for
+    that call's model, at the moment it would be launched."""
+    try:
+        host = host_identity(state_directory())
+    except (HostIdentityDamaged, OSError) as cannot:
+        print(f"relay: {cannot}", file=sys.stderr)
+        return 1
+    async with _opened() as (pool, broker):
+        relay = await assemble(pool, broker, host=host)
+        adapter = CodexAdapter(str(relay.settings.get("codex_cli", "codex")))
+        stated: dict[str, str | None] = {"policy": None}
+
+        async def reading_the_statement() -> None:
+            while True:
+                try:
+                    async with pool.connection() as connection:
+                        stated["policy"] = await stated_policy(connection)
+                except Exception:  # noqa: BLE001 - nothing is launched on a statement not read
+                    stated["policy"] = None
+                await asyncio.sleep(1.0)
+
+        reading = asyncio.create_task(reading_the_statement())
+        try:
+            await processes.worker(
+                relay,
+                broker,
+                COUNTERPART,
+                adapter,
+                lambda: codex_runtime_for(adapter, host, stated["policy"], ""),
+                _until_told_to_stop(),
+                stated=stated_policy,
+                runtime_for=lambda call: codex_runtime_for(
+                    adapter, host, stated["policy"], call.prepared.model
+                ),
+                digest_of=lambda _, runtime: codex_boundary_digest(runtime),
+                host=host,
             )
         except processes.LostIdentity as lost:
             print(f"relay: {lost}", file=sys.stderr)
@@ -963,7 +1023,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker = commands.add_parser("worker", help="run a worker")
     of_worker = worker.add_subparsers(dest="doing", required=True)
     start = of_worker.add_parser("start", help="serve one role")
-    start.add_argument("--role", required=True, choices=ROLES)
+    start.add_argument("--role", required=True, choices=WORKER_ROLES)
     init = commands.add_parser(
         "init", help="set the installation up, register this checkout's project, set the passphrase"
     )

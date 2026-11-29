@@ -1,0 +1,451 @@
+"""The work of a roadmap's review (slice 4 step 3): the counterpart's review of a round,
+made by a worker of the counterpart role through its own provider, and the Analyst's
+response to its reply, made by a worker of the Analyst's.
+
+Neither model calls Relay. Each replies; what the reply does is done here, in the
+transaction that marks the work done, through the same services a person's actions go
+through (`counterpart_replied`, `analyst_responded`, `publish_roadmap_in`)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from relay.application.assignments import complete
+from relay.application.authoring import RoadmapTask, _entries
+from relay.application.exchanges import DISPOSITIONS, ReplyRefused, still_owed
+from relay.application.invocations import Effect, EffectRun, Invocations, Prepared
+from relay.application.stories import (
+    _revisions_of,
+    analyst_responded,
+    counterpart_replied,
+    publish_roadmap_in,
+)
+from relay.application.tasks import Workspaces, caller_of, work_of
+from relay.application.worker import Call
+from relay.domain.story import ActionRefused
+from relay.persistence.database import Connection, Pool
+from relay.providers.claude import Confinement
+from relay.providers.definitions import AgentDefinition, find_codex_definition
+
+# The agent the counterpart of a roadmap is: the Analyst's own, as installed for Codex
+# (specification section 5.3: "a Codex Analyst independently reviews").
+ROADMAP_COUNTERPART = "alf-user-story-writer"
+
+_FINDING = {
+    "type": "object",
+    "properties": {
+        "claim": {"type": "string"},
+        "evidence": {"type": "string"},
+        "resolution": {"type": "string"},
+        "blocking": {"type": "boolean"},
+    },
+    "required": ["claim", "evidence", "resolution", "blocking"],
+    "additionalProperties": False,
+}
+_VERDICT = {
+    "type": "object",
+    "properties": {
+        "finding": {"type": "string"},
+        "verdict": {"enum": ["resolved", "stands"]},
+        "why": {"type": "string"},
+    },
+    "required": ["finding", "verdict", "why"],
+    "additionalProperties": False,
+}
+# Every property is required, and nothing else is allowed: the form a provider that
+# enforces a schema strictly accepts, and one reading of every reply.
+COUNTERPART_REPLY = {
+    "type": "object",
+    "properties": {
+        "disposition": {"enum": list(DISPOSITIONS)},
+        "reviewed": {"type": "string"},
+        "verdicts": {"type": "array", "items": _VERDICT},
+        "findings": {"type": "array", "items": _FINDING},
+        "asks": {"type": "array", "items": {"type": "string"}},
+        "repeats": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["disposition", "reviewed", "verdicts", "findings", "asks", "repeats"],
+    "additionalProperties": False,
+}
+
+
+async def _nothing(run: EffectRun) -> None:
+    """What these effects do, they do where they are marked done."""
+
+
+def _said(effect_settle: Any) -> Any:
+    """The same settle, with a reply the service refuses said as a refusal: the call is
+    rejected with why, and the next briefing says it."""
+
+    async def settle(connection: Connection, run: EffectRun) -> Mapping[str, Any] | None:
+        try:
+            result: Mapping[str, Any] | None = await effect_settle(connection, run)
+            return result
+        except ReplyRefused as refused:
+            raise ActionRefused(str(refused)) from None
+
+    return settle
+
+
+class CounterpartTask:
+    """The counterpart reviews the material of one round: what the person would be shown
+    at the gate, stored with the round. It is given nothing else: no checkout, no tool."""
+
+    role = "counterpart"
+
+    def __init__(
+        self,
+        pool: Pool,
+        invocations: Invocations,
+        workspaces: Workspaces,
+        definitions: Sequence[Path],
+        host: str,
+        timeout: float = 1800.0,
+    ) -> None:
+        self._pool = pool
+        self._invocations = invocations
+        self._workspaces = workspaces
+        self._definitions = definitions
+        self._host = host
+        self._timeout = timeout
+
+    async def prepare(
+        self, assignment: Mapping[str, Any], grant: uuid.UUID, last_problem: str | None
+    ) -> Call:
+        read_on = await self._invocations.as_it_stands(assignment["assignment_id"])
+        round_id = uuid.UUID(assignment["issued_on"]["round_id"])
+        async with self._pool.connection() as connection, connection.transaction():
+            await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            if (why := await still_owed(connection, assignment)) is not None:
+                raise ActionRefused(why)
+            about = await _round(connection, round_id)
+        definition = await self._definition(about["exchange_id"])
+        lines = _counterpart_briefing(about)
+        if last_problem:
+            lines += [
+                "",
+                f"Your last reply could not be used: {last_problem}. Reply again in full.",
+            ]
+        return Call(
+            Prepared(
+                provider=about["provider"],
+                model=about["model"],
+                effort=None,
+                definition=definition,
+                effective_agent_sha256=definition.sha256,
+                briefing="\n".join(lines) + "\n",
+                schema=COUNTERPART_REPLY,
+                read_on=read_on,
+                evidence={"round_id": str(round_id), "digest": about["digest"]},
+            ),
+            self._workspaces.fresh(),
+            Confinement((), {}),
+            self._timeout,
+        )
+
+    async def _definition(self, exchange_id: uuid.UUID) -> AgentDefinition:
+        """The counterpart's agent as this host has it. A host that cannot find it, or
+        cannot read it, cannot serve this exchange, and that is put on record with why;
+        one that can is cleared of any such record (S4-3.7)."""
+        try:
+            found = find_codex_definition(ROADMAP_COUNTERPART, self._definitions)
+        except (LookupError, ValueError) as cannot:
+            async with self._pool.connection() as connection, connection.transaction():
+                await connection.execute(
+                    "INSERT INTO counterpart_unable (exchange_id, host, reason) VALUES "
+                    "(%s, %s, %s) ON CONFLICT (exchange_id, host) DO UPDATE SET "
+                    "reason = excluded.reason, recorded_at = clock_timestamp()",
+                    (exchange_id, self._host, str(cannot)),
+                )
+            raise ActionRefused(
+                f"this host cannot prepare the counterpart's call: {cannot}"
+            ) from None
+        async with self._pool.connection() as connection, connection.transaction():
+            await connection.execute(
+                "DELETE FROM counterpart_unable WHERE exchange_id = %s AND host = %s",
+                (exchange_id, self._host),
+            )
+        return found
+
+    def problem_with(self, reply: Any) -> str | None:
+        """Its form: what it means is read where it is applied, against the exchange."""
+        if not isinstance(reply, dict):
+            return "the reply is an object"
+        if reply.get("disposition") not in DISPOSITIONS:
+            return f"the disposition is one of {', '.join(DISPOSITIONS)}"
+        if not isinstance(reply.get("reviewed"), str):
+            return "the reply names the material it reviewed"
+        for name in ("verdicts", "findings", "asks", "repeats"):
+            if not isinstance(reply.get(name), list):
+                return f"{name} is a list"
+        return None
+
+    async def retain(
+        self, assignment: Mapping[str, Any], call: Call, invocation_id: uuid.UUID
+    ) -> str | None:
+        return None  # the reply is all there is of it
+
+    def discard(self, call: Call) -> None:
+        shutil.rmtree(call.workdir.parent, ignore_errors=True)
+
+    def effects(self, invocation: Mapping[str, Any]) -> list[Effect]:
+        return [Effect("review", _nothing, _said(self._review))]
+
+    async def _review(self, connection: Connection, run: EffectRun) -> None:
+        work = await work_of(connection, run)
+        # Done first: what follows may end every other piece of the exchange's work.
+        await complete(connection, work["assignment_id"])
+        reply = {
+            **run.invocation["reply"],
+            # What a verdict says of why is kept with the reply; the exchange reads the
+            # verdict.
+        }
+        await counterpart_replied(connection, uuid.UUID(work["issued_on"]["round_id"]), reply)
+
+
+async def _round(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+    turn = await (
+        await connection.execute(
+            "SELECT r.round_id, r.number, r.material, r.digest, r.exchange_id, e.provider, "
+            "e.model, e.cap, e.feature_id FROM exchange_rounds r JOIN exchanges e "
+            "USING (exchange_id) WHERE r.round_id = %s",
+            (round_id,),
+        )
+    ).fetchone()
+    assert turn is not None
+    findings = await (
+        await connection.execute(
+            "SELECT finding_id, claim, evidence, resolution, answer FROM exchange_findings "
+            "WHERE exchange_id = %s AND state = 'outstanding' ORDER BY finding_id",
+            (turn["exchange_id"],),
+        )
+    ).fetchall()
+    answered = await (
+        await connection.execute(
+            "SELECT request_id, asked, answer FROM exchange_requests WHERE exchange_id = %s "
+            "AND state = 'answered' ORDER BY request_id",
+            (turn["exchange_id"],),
+        )
+    ).fetchall()
+    return {**dict(turn), "findings": findings, "answered": answered}
+
+
+def _counterpart_briefing(about: Mapping[str, Any]) -> list[str]:
+    lines = [
+        (
+            "You review, independently, a roadmap proposed by Relay's Analyst for one feature: "
+            "its user stories, in order. You are not the Analyst and you change nothing. A "
+            "person decides the proposal at a gate; you say whether it holds, and why not."
+        ),
+        (
+            "Look for gaps against the problem, stories that are not independent or not "
+            "valuable on their own, dependencies in the wrong order, acceptance criteria that "
+            "cannot be observed, and unnecessary complexity. Say only what you can show from "
+            "the material. A product question that only the person can settle is asked, not "
+            "settled by you."
+        ),
+        "",
+        (
+            f"Round {about['number']} of at most {about['cap']}. The material, as the person "
+            "would be shown it:"
+        ),
+        json.dumps(about["material"], indent=2, sort_keys=True),
+        "",
+        f'Name it, exactly, as reviewed: "{about["digest"]}".',
+    ]
+    if about["findings"]:
+        lines += ["", "Findings still outstanding, with the Analyst's answer where there is one:"]
+        for each in about["findings"]:
+            lines.append(f"  {each['finding_id']}: {each['claim']}")
+            lines.append(f"      evidence: {each['evidence']}")
+            lines.append(f"      proposed resolution: {each['resolution']}")
+            if each["answer"]:
+                lines.append(
+                    f"      the Analyst {each['answer']['verdict']} it: {each['answer']['why']}"
+                )
+        lines.append(
+            "Give exactly one verdict on each of these, by its identity: resolved, or stands."
+        )
+    else:
+        lines += ["", "No finding is outstanding: verdicts is an empty list."]
+    if about["answered"]:
+        lines += ["", "What you asked before, and the Analyst's answers:"]
+        lines += [
+            f"  {each['request_id']}: {each['asked']}\n      answer: {each['answer']}"
+            for each in about["answered"]
+        ]
+        lines.append(
+            "If an answer does not answer, name that request under repeats, once. Anything "
+            "else answered is closed."
+        )
+    lines += [
+        "",
+        "Your disposition:",
+        "  ACCEPT: nothing found, nothing asked, nothing left standing.",
+        (
+            "  ACCEPT_WITH_RESERVATIONS: findings, none of them blocking; nothing asked, "
+            "nothing left standing."
+        ),
+        "  CHALLENGE: at least one blocking finding, new, or one that stands.",
+        "  REQUEST_INFORMATION: something asked, and no findings of your own.",
+        (
+            "Each new finding has a claim, the evidence for it in the material, the resolution "
+            "you propose, and whether it blocks. Every list is given, empty if it has nothing."
+        ),
+    ]
+    return lines
+
+
+_ANSWER = {
+    "type": "object",
+    "properties": {
+        "finding": {"type": "string"},
+        "verdict": {"enum": ["accepted", "rebutted"]},
+        "why": {"type": "string"},
+    },
+    "required": ["finding", "verdict", "why"],
+    "additionalProperties": False,
+}
+_REQUEST_ANSWER = {
+    "type": "object",
+    "properties": {"request": {"type": "string"}, "answer": {"type": "string"}},
+    "required": ["request", "answer"],
+    "additionalProperties": False,
+}
+
+
+class ResponseTask(RoadmapTask):
+    """The Analyst answers the counterpart's reply: each outstanding finding accepted or
+    rebutted with why, each request answered; and then either the proposal stands as it
+    is, and is put to the counterpart again, or a revised proposal answers what was
+    accepted, and is the next round."""
+
+    delivered: Mapping[str, Any] = {
+        "type": "object",
+        "properties": {
+            "findings": {"type": "array", "items": _ANSWER},
+            "requests": {"type": "array", "items": _REQUEST_ANSWER},
+            "then": {"enum": ["restate", "revise"]},
+            "stories": RoadmapTask.delivered["properties"]["stories"],
+        },
+        "required": ["findings", "requests", "then"],
+        "additionalProperties": False,
+    }
+
+    async def _about(self, connection: Connection, assignment: Mapping[str, Any]) -> dict[str, Any]:
+        about = await super()._about(connection, assignment)
+        if (why := await still_owed(connection, assignment)) is not None:
+            raise ActionRefused(why)
+        round_id = uuid.UUID(assignment["issued_on"]["round_id"])
+        turn = await (
+            await connection.execute(
+                "SELECT number, reply, exchange_id FROM exchange_rounds WHERE round_id = %s",
+                (round_id,),
+            )
+        ).fetchone()
+        assert turn is not None
+        about["round"] = {
+            "number": turn["number"],
+            "reply": turn["reply"],
+            "findings": await (
+                await connection.execute(
+                    "SELECT finding_id, claim, evidence, resolution FROM exchange_findings "
+                    "WHERE exchange_id = %s AND state = 'outstanding' ORDER BY finding_id",
+                    (turn["exchange_id"],),
+                )
+            ).fetchall(),
+            "requests": await (
+                await connection.execute(
+                    "SELECT request_id, asked FROM exchange_requests WHERE exchange_id = %s "
+                    "AND state = 'unanswered' ORDER BY request_id",
+                    (turn["exchange_id"],),
+                )
+            ).fetchall(),
+        }
+        return about
+
+    def _evidence(self, about: Mapping[str, Any]) -> dict[str, Any]:
+        return {**super()._evidence(about), "round_id": str(about["issued_on"]["round_id"])}
+
+    def _briefing(self, about: Mapping[str, Any]) -> list[str]:
+        roadmap = super()._briefing(about)
+        # The roadmap's context as the Analyst always has it, up to what it is asked to
+        # deliver, which is said here instead.
+        context = roadmap[: roadmap.index("What to deliver: the stories of the roadmap, in order. "
+                                          "Each story is small, valuable on its own, independent "
+                                          "of the ones after it, and testable: its acceptance "
+                                          "criteria are what would be observed if it were "
+                                          "delivered.")]  # fmt: skip
+        turn = about["round"]
+        lines = [
+            *context,
+            (
+                f"Your proposal (revision {about['proposed']}) was reviewed by an independent "
+                f"counterpart, round {turn['number']}. It replied "
+                f"{turn['reply'].get('disposition')}."
+            ),
+        ]
+        if turn["findings"]:
+            lines += ["", "Findings outstanding: accept or rebut each, by its identity, with why."]
+            for each in turn["findings"]:
+                lines.append(f"  {each['finding_id']}: {each['claim']}")
+                lines.append(f"      evidence: {each['evidence']}")
+                lines.append(f"      proposed resolution: {each['resolution']}")
+        if turn["requests"]:
+            lines += ["", "What the counterpart asks: answer each, by its identity."]
+            lines += [f"  {each['request_id']}: {each['asked']}" for each in turn["requests"]]
+        lines += [
+            "",
+            (
+                'Then say "restate" if the proposal stands as it is, and it is put to the '
+                'counterpart again; or "revise", and give the roadmap as it should now be, '
+                "under stories, in the form below. A revision answers what you accepted."
+            ),
+            *roadmap[len(context) + 1 :],
+        ]
+        return lines
+
+    def _problem_with_delivered(self, delivered: Any) -> str | None:
+        if not isinstance(delivered, dict):
+            return "what is delivered is an object"
+        if delivered.get("then") == "revise":
+            if "stories" not in delivered:
+                return "a revision gives the roadmap as it should now be, under stories"
+            return super()._problem_with_delivered(delivered)
+        if delivered.get("stories"):
+            return "a proposal that stands as it is gives no stories"
+        return None
+
+    def _deliver(self, invocation: Mapping[str, Any]) -> list[Effect]:
+        return [Effect("respond", _nothing, self._respond)]
+
+    async def _respond(self, connection: Connection, run: EffectRun) -> None:
+        work = await work_of(connection, run)
+        read = run.invocation["evidence"]
+        delivered = run.invocation["reply"]["delivered"]
+        round_id = uuid.UUID(work["issued_on"]["round_id"])
+        await complete(connection, work["assignment_id"])
+        response = {"findings": delivered["findings"], "requests": delivered["requests"]}
+        restate = delivered["then"] == "restate"
+        if not restate:
+            now = await _revisions_of(connection, work["project_id"], work["feature_id"])
+            if now != (read["revises"], read["replaces"]):
+                raise ActionRefused("the roadmap moved on while this response was being written")
+        await analyst_responded(connection, round_id, response, restate=restate)
+        if not restate:
+            await publish_roadmap_in(
+                connection,
+                caller_of(run.invocation),
+                work["project_id"],
+                work["feature_id"],
+                _entries(delivered, read["stories"]),
+                basis=run.invocation["expects"]["basis"],
+                revises=read["revises"],
+                replaces=read["replaces"],
+                submitted_for=work["assignment_id"],
+            )

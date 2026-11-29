@@ -618,6 +618,12 @@ async def require_still_due(connection: Connection, assignment: dict[str, Any]) 
     that undid either, they wait for it to be so again. And nothing is built for a
     behaviour whose replacement of something on trunk is not settled."""
     project_id, kind = assignment["project_id"], assignment["kind"]
+    if kind in ("counterpart", "respond"):
+        from relay.application.exchanges import still_owed  # it imports this module
+
+        if (why := await still_owed(connection, assignment)) is not None:
+            raise ActionRefused(why)
+        return
     if kind in (BUILD, REMEDIATE):
         from relay.application.owed import replacement_undecided  # it imports this module
 

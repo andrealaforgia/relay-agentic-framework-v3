@@ -40,6 +40,7 @@ from relay.application.closure import (
     require_startable,
     story_basis,
 )
+from relay.application.exchanges import release_slot, reserve_slot
 from relay.application.inbox import parked_basis, parked_evidence
 from relay.application.leadership import current_term, require_term, term, term_is_over
 from relay.application.stories import _record as record_receipt
@@ -279,6 +280,23 @@ class Invocations:
                     "refused",
                     reason="the bounds of this run have not been shown to hold on this host",
                 )
+            exchange_id = None
+            if assignment["kind"] == "counterpart":
+                # A counterpart's call is one of the exchange's allowance: a slot is taken
+                # here, in the transaction that admits it, or nothing is (S4-3.6).
+                exchange_id = uuid.UUID(assignment["issued_on"]["exchange_id"])
+                left = await (
+                    await connection.execute(
+                        "SELECT used, allowance FROM exchanges WHERE exchange_id = %s FOR UPDATE",
+                        (exchange_id,),
+                    )
+                ).fetchone()
+                assert left is not None
+                if left["used"] >= left["allowance"]:
+                    return Admission(
+                        "refused",
+                        reason=f"the review's allowance of {left['allowance']} call(s) is used",
+                    )
             invocation_id = uuid.uuid7()
             attempt = (latest["attempt"] if latest is not None else 0) + 1
             admitted_on = {**stands, "grant_id": str(grant_id), "attempt": attempt}
@@ -325,6 +343,8 @@ class Invocations:
                 "WHERE assignment_id = %s",
                 (assignment_id,),
             )
+            if exchange_id is not None:
+                assert await reserve_slot(connection, exchange_id, invocation_id)
             await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             return Admission("admitted", invocation_id, attempt)
 
@@ -400,8 +420,9 @@ class Invocations:
             if state == "not_started":
                 # Known now: nothing was launched and nothing was paid. That is what it
                 # is on record as, whatever was admitted in its place meanwhile: a call
-                # that never happened is not counted among those that ended.
-                pass
+                # that never happened is not counted among those that ended. A slot of an
+                # exchange's allowance it held is given back, once (S4-3.6).
+                await release_slot(connection, invocation_id)
             elif succeeded:
                 # Another call was admitted in its place. What this one returned is kept
                 # as evidence, with what it used, and applied to nothing.

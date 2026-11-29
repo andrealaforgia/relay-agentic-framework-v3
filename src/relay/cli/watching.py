@@ -26,7 +26,7 @@ from relay.application.workers import is_alive
 from relay.cli import reading
 from relay.cli.terminal import visible
 from relay.persistence.database import Pool
-from relay.runtime import ROLES
+from relay.runtime import WORKER_ROLES
 
 EVERY = 2.0
 _CLEAR = "\x1b[2J\x1b[H"
@@ -82,7 +82,7 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
         "project": project_id,
         "processes": {
             "control_plane": "running" if led and led["led"] else "not running",
-            "workers": {role: alive.count(role) for role in ROLES},
+            "workers": {role: alive.count(role) for role in WORKER_ROLES},
         },
         # Every worker there is a record of, with whether its lock is held now.
         "workers": [

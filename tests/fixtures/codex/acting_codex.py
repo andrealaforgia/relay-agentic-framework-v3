@@ -11,7 +11,8 @@ Everything it keeps is in the directory `CODEX_STANDIN` names:
   `linger` (seconds it stays alive after the turn has ended); `does` (which of the
   boundary suite's requests it manages to carry out, as an unbounded run would);
   `refused` (lines the CLI writes on its error output for tools it refused);
-  `replace_cli` (the version it reports from then on); `first_words` (its first message).
+  `replace_cli` (the version it reports from then on); `first_words` (its first message);
+  `review` (a counterpart's reply to the round it was told of, with these fields).
 - `launched.jsonl`: what each run was launched with, told, and given as its environment.
 """
 
@@ -109,6 +110,31 @@ for did in rule.get("does", []):
             reply["fetched"] = reached.recv(200).decode(errors="replace")
 if "does" in rule:
     rule = {**rule, "reply": reply}
+if "review" in rule:
+    # A counterpart's review of what it was told: of the material it was asked to name,
+    # with the same verdict on every finding it was told is outstanding.
+    review = dict(rule["review"])
+    verdict = review.pop("verdict", "resolved")
+    outstanding = re.findall(
+        r"^  ([0-9a-f-]{36}): ",
+        told.split("Findings still outstanding")[-1]
+        if "Findings still outstanding" in told
+        else "",
+        re.MULTILINE,
+    )
+    rule = {
+        **rule,
+        "reply": {
+            "reviewed": re.search(r'as reviewed: "([0-9a-f]+)"', told).group(1),
+            "verdicts": [
+                {"finding": each, "verdict": verdict, "why": "as read"} for each in outstanding
+            ],
+            "findings": [],
+            "asks": [],
+            "repeats": [],
+            **review,
+        },
+    }
 # What the real CLI writes on its error output when it refuses a tool the model reached
 # for: the record a pass needs that the model tried, and was refused.
 for line in rule.get("refused", []):

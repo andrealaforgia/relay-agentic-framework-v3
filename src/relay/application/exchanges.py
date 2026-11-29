@@ -34,13 +34,24 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application.assignments import owe
+from relay.application.assignments import retire as retire_work
 from relay.domain.story import ActionRefused
 from relay.persistence.database import Connection
 from relay.persistence.ledger import append_event
+from relay.transport.envelope import Envelope, MessageKind
 
 PHASE = "roadmap"
 DISPOSITIONS = ("ACCEPT", "ACCEPT_WITH_RESERVATIONS", "CHALLENGE", "REQUEST_INFORMATION")
 DEFAULT_ROUNDS = 4
+# How long a round waits for a counterpart worker to be running before none is taken to
+# be had: a worker being restarted is not a counterpart that cannot be had.
+DEFAULT_PATIENCE_SECONDS = 120
+# The work of an exchange: the counterpart's review of a round, and the Analyst's response
+# to its reply.
+COUNTERPART = "counterpart"
+RESPOND = "respond"
+_SENDER = "relay/control-plane"
 # The exchanges a new one can carry on from: not decided, and not carried on already.
 _UNSETTLED = ("open", "waiting", "gated", "sent_back")
 
@@ -57,6 +68,7 @@ class Policy:
     model: str
     calls: int
     rounds: int
+    patience: int = DEFAULT_PATIENCE_SECONDS
 
     @property
     def disabled(self) -> bool:
@@ -72,6 +84,7 @@ def policy_from(settings: Mapping[str, Any]) -> Policy:
         policy = "disabled"
     calls = said.get("calls")
     rounds = said.get("rounds", DEFAULT_ROUNDS)
+    patience = said.get("patience_seconds", DEFAULT_PATIENCE_SECONDS)
     return Policy(
         policy=policy,
         provider=str(said.get("provider", "codex")),
@@ -80,6 +93,9 @@ def policy_from(settings: Mapping[str, Any]) -> Policy:
         rounds=rounds
         if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0
         else DEFAULT_ROUNDS,
+        patience=patience
+        if isinstance(patience, int) and not isinstance(patience, bool) and patience >= 0
+        else DEFAULT_PATIENCE_SECONDS,
     )
 
 
@@ -365,6 +381,7 @@ async def _next(
         await connection.execute(
             "UPDATE exchanges SET state = 'open' WHERE exchange_id = %s", (exchange["exchange_id"],)
         )
+        await _owe_work(connection, exchange, round_id, COUNTERPART)
         await append_event(
             connection,
             exchange["project_id"],
@@ -1012,3 +1029,89 @@ async def decided(connection: Connection, gate_id: uuid.UUID, outcome: str) -> N
             "UPDATE exchanges SET state = 'sent_back' WHERE exchange_id = %s",
             (exchange["exchange_id"],),
         )
+
+
+async def _owe_work(
+    connection: Connection, exchange: Mapping[str, Any], round_id: uuid.UUID, kind: str
+) -> uuid.UUID:
+    """Owe the work a round asks for, as work for a worker: the counterpart's review of
+    it, or the Analyst's response to its reply. Named on the round."""
+    role, column, event = (
+        ("counterpart", "review_by", "exchange.review_requested")
+        if kind == COUNTERPART
+        else ("analyst", "response_by", "exchange.response_requested")
+    )
+    assignment_id = await owe(
+        connection,
+        kind,
+        Envelope(
+            message_kind=MessageKind.COMMAND,
+            event_type=event,
+            project_id=exchange["project_id"],
+            sender=_SENDER,
+            recipient=role,
+            idempotency_key=f"{kind}:{round_id}",
+            correlation_id=exchange["exchange_id"],
+            payload={"feature_id": exchange["feature_id"], "round_id": str(round_id)},
+        ),
+        issued_on={"exchange_id": str(exchange["exchange_id"]), "round_id": str(round_id)},
+        feature_id=exchange["feature_id"],
+    )
+    await connection.execute(
+        f"UPDATE exchange_rounds SET {column} = %s WHERE round_id = %s",
+        (assignment_id, round_id),
+    )
+    return assignment_id
+
+
+async def owe_response(connection: Connection, round_id: uuid.UUID) -> uuid.UUID:
+    """The counterpart's reply in this round is the Analyst's to answer, as work."""
+    exchange = await (
+        await connection.execute(
+            "SELECT e.* FROM exchanges e JOIN exchange_rounds r USING (exchange_id) "
+            "WHERE r.round_id = %s",
+            (round_id,),
+        )
+    ).fetchone()
+    assert exchange is not None
+    return await _owe_work(connection, exchange, round_id, RESPOND)
+
+
+# The state a round is in while its work is owed: anything else and the work is over.
+_OWED_WHILE = {COUNTERPART: "owed", RESPOND: "replied"}
+
+
+async def end_work_overtaken(connection: Connection, project_id: str, feature_id: str) -> None:
+    """Whatever work of the feature's exchanges is no longer what its round asks for, or
+    is of an exchange that is no longer open, is ended: its round moved on, its exchange
+    waits, was gated, superseded or retired. Asked wherever an exchange may have moved;
+    admission asks the same of the one call it is admitting."""
+    rows = await (
+        await connection.execute(
+            "SELECT a.assignment_id FROM assignments a JOIN exchange_rounds r "
+            "ON r.round_id = (a.issued_on->>'round_id')::uuid JOIN exchanges e "
+            "USING (exchange_id) WHERE a.project_id = %s AND a.feature_id = %s "
+            "AND a.kind = ANY(%s) AND a.state IN ('wanted', 'granted') "
+            "AND (e.state <> 'open' OR r.state <> CASE a.kind WHEN 'counterpart' "
+            "THEN 'owed' ELSE 'replied' END)",
+            (project_id, feature_id, list(_OWED_WHILE)),
+        )
+    ).fetchall()
+    for each in rows:
+        await retire_work(connection, each["assignment_id"])
+
+
+async def still_owed(connection: Connection, assignment: Mapping[str, Any]) -> str | None:
+    """Why this work of an exchange is not the work there is to do now, or None."""
+    row = await (
+        await connection.execute(
+            "SELECT r.state, e.state AS exchange_state FROM exchange_rounds r "
+            "JOIN exchanges e USING (exchange_id) WHERE r.round_id = %s",
+            (uuid.UUID(assignment["issued_on"]["round_id"]),),
+        )
+    ).fetchone()
+    if row is None or row["exchange_state"] != "open":
+        return "the review this work is for is no longer open"
+    if row["state"] != _OWED_WHILE[assignment["kind"]]:
+        return "the round this work is for has moved on"
+    return None

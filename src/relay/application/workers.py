@@ -31,7 +31,9 @@ class WorkerSession:
     running: dict[tuple[uuid.UUID, str], object] = field(default_factory=dict)
 
     @classmethod
-    async def start(cls, pool: Pool, role: str) -> WorkerSession:
+    async def start(cls, pool: Pool, role: str, host: str | None = None) -> WorkerSession:
+        """`host`: what the worker's host is known as where passes of its bounds are
+        recorded; its name, unless the role's passes name hosts otherwise (Codex's do)."""
         worker_id = uuid.uuid7()
         # A connection of this worker's own, kept out of the pool until it stops.
         held = await pool.getconn()
@@ -39,7 +41,7 @@ class WorkerSession:
         key = _lock_key(worker_id)
         await held.execute(
             "INSERT INTO workers (worker_id, role, host, pid, lock_key) VALUES (%s, %s, %s, %s, %s)",
-            (worker_id, role, socket.gethostname(), os.getpid(), key),
+            (worker_id, role, host or socket.gethostname(), os.getpid(), key),
         )
         await held.execute("SELECT pg_advisory_lock(%s)", (key,))
         return cls(worker_id, role, pool, held)

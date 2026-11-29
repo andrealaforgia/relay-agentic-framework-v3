@@ -169,6 +169,25 @@ async def codex_runtime_now(
     )
 
 
+def codex_runtime_for(
+    adapter: CodexAdapter, host: str, remote_policy: str | None, model: str
+) -> dict[str, str]:
+    """`codex_runtime_now`, asked without an event loop: what a worker asks at the moment
+    it would launch a call asking for this model."""
+    try:
+        version = adapter.version_now()
+    except ProviderUnavailable:
+        version = "unavailable"
+    return codex_runtime_of(
+        version or "unavailable",
+        host,
+        remote_policy,
+        adapter.executable,
+        model,
+        adapter.environment_names,
+    )
+
+
 def codex_boundary_digest(runtime: Mapping[str, str]) -> str:
     """What a pass is a pass of: the whole runtime, the host among it."""
     return hashlib.sha256(
