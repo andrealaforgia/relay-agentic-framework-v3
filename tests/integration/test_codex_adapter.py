@@ -326,3 +326,53 @@ async def test_a_group_whose_leader_was_reaped_is_never_signalled(
     slow = await codex.adapter.invoke(codex.request("slow"))
     assert slow.outcome is Outcome.RETURNED and len(signalled) == 1
     assert time.monotonic() - started < 15
+
+
+async def test_a_tool_first_seen_as_an_update_ends_the_run(codex: Codex) -> None:
+    """S4-S1-2.2: the reader and the suite use one rule for what is a tool at work."""
+    codex.script({"when": "plan", "updated": "todo_list", "reply": REPLY})
+
+    result = await codex.adapter.invoke(codex.request("make a plan"))
+
+    assert result.outcome is Outcome.UNCERTAIN and result.terminal is None
+    assert "a tool was at work in it (todo_list)" in result.reason
+    read = read_codex(
+        [
+            json.dumps({"type": "item.updated", "item": {"type": "todo_list"}}),
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}}),
+            json.dumps({"type": "turn.completed", "usage": {}}),
+        ]
+    )
+    assert [each["type"] for each in read.tools] == ["todo_list"]
+
+
+async def test_the_clis_whole_error_output_is_kept_with_a_completed_turn(codex: Codex) -> None:
+    """S4-S1-2.3: through the end of the process, not a sample taken before it."""
+    codex.script(
+        {"when": "late", "reply": REPLY, "stderr_after": "said after the turn\n", "linger": 1}
+    )
+
+    result = await codex.adapter.invoke(codex.request("late"))
+
+    assert result.terminal is not None
+    assert "said after the turn" in result.terminal.envelope["complaints"]
+
+
+async def test_a_relative_working_directory_is_one_place_to_the_process_and_the_cli(
+    codex: Codex, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S1-2.6, at the adapter itself: the process is started in it and the CLI is told
+    it, and both are the same absolute place."""
+    import dataclasses
+
+    codex.script({"when": "here", "reply": REPLY})
+    monkeypatch.chdir(codex.home)
+    request = dataclasses.replace(codex.request("here"), workdir=Path("relative-work"))
+
+    result = await codex.adapter.invoke(request)
+
+    assert result.outcome is Outcome.RETURNED
+    [launched] = codex.launched()
+    told = Path(launched["argv"][launched["argv"].index("-C") + 1])
+    assert told.is_absolute() and told == (codex.home / "relative-work").resolve()
+    assert Path(launched["cwd"]).resolve() == told

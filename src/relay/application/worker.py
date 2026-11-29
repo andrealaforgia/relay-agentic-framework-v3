@@ -25,7 +25,7 @@ from relay.application.workers import WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
 from relay.persistence.database import Connection
-from relay.providers.boundary_suite import UNATTESTED
+from relay.providers.boundary_suite import policy_stated
 from relay.providers.claude import (
     Confinement,
     Outcome,
@@ -243,7 +243,7 @@ class Worker:
                     # worker that will do nothing under it.
                     await self._claims.give_back(assignment_id, grant)
                     return f"refused: what bounds a run on this host cannot be read: {unreadable}"
-                if runtime.get("remote_policy", UNATTESTED) == UNATTESTED:
+                if not policy_stated(runtime.get("remote_policy")):
                     # Part of what bounds a run is policy this host may be given from
                     # elsewhere, which Relay cannot read. Until the operator has stated
                     # what it is, nothing is launched.

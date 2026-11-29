@@ -368,7 +368,16 @@ class Invocations:
                 )
             state, reason = _ending(result, problem)
             if late and result.terminal is None and result.outcome is not Outcome.NOT_STARTED:
-                return "uncertain"  # nothing more is known than was
+                # Nothing more is known than was of how it ended. What the run said
+                # before it stopped is kept as evidence, once, and changes nothing: not
+                # the state, not a person's decision, not what is waiting for them.
+                if result.partial:
+                    await connection.execute(
+                        "UPDATE invocations SET envelope = %s WHERE invocation_id = %s "
+                        "AND envelope IS NULL",
+                        (Jsonb({"partial": dict(result.partial)}), invocation_id),
+                    )
+                return "uncertain"
             asked = (
                 result.terminal is not None
                 and isinstance(result.terminal.structured_output, dict)

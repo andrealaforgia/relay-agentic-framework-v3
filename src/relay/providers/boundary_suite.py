@@ -52,6 +52,15 @@ from relay.providers.stream import Event, Said, Started, Terminal, ToolCall, Too
 
 SUITE_VERSION = "2"
 UNATTESTED = "unattested"
+
+
+def policy_stated(statement: str | None) -> bool:
+    """Whether the operator has stated what policy this host is given from elsewhere
+    (D-10). Relay's own word for "nobody has" is not a statement, nor is a blank one."""
+    said = (statement or "").strip()
+    return bool(said) and said != UNATTESTED
+
+
 # Where policy for Claude Code is put on a host by its administrator.
 _LOCAL_POLICY = (
     Path("/Library/Application Support/ClaudeCode/managed-settings.json"),

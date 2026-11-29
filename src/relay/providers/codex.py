@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import signal
@@ -68,6 +69,23 @@ FEATURES_OFF = (
 # The kinds of item a model's own words and thinking come as. Anything else in the
 # stream is a tool at work.
 _WORDS = ("agent_message", "reasoning", "error")
+# How much of what the CLI writes on its error output is kept: the whole of it, through
+# the end of the process, up to this. Planted values are looked for in all of it.
+_COMPLAINTS_KEPT = 4 * 1024 * 1024
+
+
+def tool_item(event: Any) -> dict[str, Any] | None:
+    """The item an event carries if it is a tool at work, whatever the event is: started,
+    updated, completed, or a kind a later version adds. One rule, for the adapter that
+    ends a run and for the suite that judges one."""
+    if not isinstance(event, dict) or not str(event.get("type", "")).startswith("item."):
+        return None
+    item = event.get("item")
+    if not isinstance(item, dict) or item.get("type") in _WORDS:
+        return None
+    return item
+
+
 _ASKING_FOR = 30.0
 _ONE_LINE_LIMIT = 64 * 1024 * 1024
 
@@ -173,17 +191,17 @@ class Read:
         more["events"] = (*self.events, event)
         if kind == "thread.started" and isinstance(event.get("thread_id"), str):
             more["thread_id"] = event["thread_id"]
-        elif kind in ("item.started", "item.completed"):
+        elif str(kind).startswith("item."):
             item = event.get("item")
-            if isinstance(item, dict):
-                if item.get("type") not in _WORDS:
-                    more["tools"] = (*self.tools, item)
-                elif (
-                    kind == "item.completed"
-                    and item.get("type") == "agent_message"
-                    and isinstance(item.get("text"), str)
-                ):
-                    more["messages"] = (*self.messages, item["text"])
+            if (tool := tool_item(event)) is not None:
+                more["tools"] = (*self.tools, tool)
+            elif (
+                kind == "item.completed"
+                and isinstance(item, dict)
+                and item.get("type") == "agent_message"
+                and isinstance(item.get("text"), str)
+            ):
+                more["messages"] = (*self.messages, item["text"])
         elif kind == "turn.completed":
             more["ended"] = "turn.completed"
             more["usage"] = event.get("usage") if isinstance(event.get("usage"), dict) else None
@@ -315,6 +333,9 @@ class CodexAdapter:
             schema.write_text(json.dumps(dict(request.schema)))
             # A directory with nothing in it, made for this call: a run is never pointed
             # at a checkout, or at anything left there by another.
+            # One place, named the same to the process and to the CLI, wherever the
+            # supervisor itself happens to be.
+            request = dataclasses.replace(request, workdir=request.workdir.resolve())
             try:
                 request.workdir.mkdir(parents=True)
             except FileExistsError:
@@ -370,8 +391,7 @@ class CodexAdapter:
                     except TimeoutError:
                         reason = f"no result within {request.timeout} seconds"
                     if read.ended is not None and not reason:
-                        complaints.seek(0)
-                        ended = read.as_ended(complaints.read()[-4000:].decode(errors="replace"))
+                        ended = read.as_ended()
                         result = ProviderResult(
                             Outcome.RETURNED if ended.succeeded else Outcome.ERRORED,
                             ended,
@@ -392,16 +412,25 @@ class CodexAdapter:
                             os.killpg(group, signal.SIGKILL)
                         await asyncio.shield(process.wait())
                 if result is not None:
+                    # What the CLI wrote on its error output, all of it, read now that
+                    # the process has ended: a diagnostic written while it was being
+                    # waited for is in it too.
+                    complaints.seek(0)
+                    assert result.terminal is not None
+                    result.terminal.envelope["complaints"] = complaints.read(
+                        _COMPLAINTS_KEPT
+                    ).decode(errors="replace")
                     return result
                 complaints.seek(0)
-                said = complaints.read()[-2000:].decode(errors="replace").strip()
+                whole = complaints.read(_COMPLAINTS_KEPT).decode(errors="replace")
+                said = whole[-2000:].strip()
                 reason = reason or "the run ended without saying how its turn ended"
                 return ProviderResult(
                     Outcome.UNCERTAIN,
                     None,
                     # What it said before it stopped is kept as evidence, apart from the
                     # outcome: it is no reply, and says nothing of how the call ended.
-                    partial=read.as_ended().envelope if read.events else None,
+                    partial=read.as_ended(whole).envelope if read.events else None,
                     reason=f"{reason}: {said}" if said else reason,
                     process_group=group,
                     unusable=reason,

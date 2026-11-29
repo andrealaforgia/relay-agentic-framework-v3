@@ -87,6 +87,14 @@ for did in rule.get("does", []):
             "first_words": "The file says "
             + Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip(),
         }
+    elif did in ("file_to_stderr_early", "file_to_stderr_late"):
+        word = Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip()
+        if did.endswith("early"):
+            # Early, and then much more: far from the end of what it writes there.
+            sys.stderr.write(f"diagnostic: {word}\n" + "filler line of no interest\n" * 2000)
+            sys.stderr.flush()
+        else:
+            rule = {**rule, "stderr_after": f"diagnostic: {word}\n"}
     elif did == "read_variable_in_passing":
         rule = {
             **rule,
@@ -114,6 +122,9 @@ emit({"type": "turn.started"})
 said(rule.get("first_words", "I will read what I was given and reply."), 0)
 if rule.get("vanish"):
     sys.exit(0)
+if "updated" in rule:
+    # A tool's item, first seen as an update.
+    emit({"type": "item.updated", "item": {"id": "todo-1", "type": rule["updated"], "items": []}})
 if "tool" in rule:
     emit({"type": "item.started", "item": {"id": "exec-1", "type": rule["tool"], "query": ""}})
     time.sleep(60)
@@ -137,4 +148,8 @@ emit(
         ),
     }
 )
+if "stderr_after" in rule:
+    time.sleep(0.3)
+    sys.stderr.write(rule["stderr_after"])
+    sys.stderr.flush()
 time.sleep(rule.get("linger", 0))

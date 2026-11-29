@@ -1853,7 +1853,15 @@ async def test_a_late_partial_report_leaves_a_persons_retry_and_the_unknown_end_
     )
 
     assert await calling.invocations.record(invocation, prefix) == "uncertain"
+    # S4-S1-2.4: and its evidence is kept, once: the same report again changes nothing.
+    assert await calling.invocations.record(invocation, prefix) == "uncertain"
+    other = ProviderResult(Outcome.UNCERTAIN, None, reason="again", partial={"messages": ["x"]})
+    assert await calling.invocations.record(invocation, other) == "uncertain"
 
+    [envelope] = await calling.world.column("SELECT envelope FROM invocations")
+    assert envelope == {
+        "partial": {"provider": "codex", "ended": None, "messages": ["I will look."]}
+    }
     assert await calling.states() == ["uncertain"]
     [authorised] = await calling.world.column("SELECT retry_authorised_by FROM invocations")
     assert authorised is not None
