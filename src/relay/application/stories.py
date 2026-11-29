@@ -1032,6 +1032,8 @@ async def counterpart_replied(
     _, proposed = await _revisions_of(connection, project_id, feature_id)
     if proposed is None:
         return {**done, "next": "nothing: the proposal is no longer waiting"}
+    if await _awaiting_its_author(connection, project_id, feature_id, proposed):
+        return {**done, "next": "nothing yet: the proposal waits for its author to reconfirm it"}
     feature = await _locked_feature(connection, project_id, feature_id)
     basis = await feature_basis(connection, project_id, feature_id)
     material = await _roadmap_material(connection, project_id, feature, proposed)
@@ -1081,29 +1083,78 @@ async def analyst_responded(
     return {"responded": round_id}
 
 
-async def counterpart_unavailable(connection: Connection, exchange_id: uuid.UUID) -> dict[str, Any]:
-    """The counterpart cannot be had (S4-1.1): waiting under `required`; the gate, as not
-    agreed or not reviewed, under `best_effort`."""
+async def counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+    """The counterpart could not be had for the work owed in this round (S4-1.1): waiting
+    under `required`; the gate, as not agreed or not reviewed, under `best_effort`."""
     exchange = await (
-        await connection.execute("SELECT * FROM exchanges WHERE exchange_id = %s", (exchange_id,))
+        await connection.execute(
+            "SELECT e.* FROM exchanges e JOIN exchange_rounds r USING (exchange_id) "
+            "WHERE r.round_id = %s",
+            (round_id,),
+        )
     ).fetchone()
     if exchange is None:
-        raise ActionRefused(f"there is no exchange {exchange_id}")
+        raise ActionRefused(f"there is no round {round_id}")
     await lock_gate(connection, exchange["project_id"], exclusive=True)
-    done = await exchanges.unavailable(connection, exchange_id)
+    done = await exchanges.unavailable(connection, round_id)
     if done["next"] != "gate":
         return done
     _, proposed = await _revisions_of(connection, exchange["project_id"], exchange["feature_id"])
     if proposed is None:
         return {"next": "nothing: the proposal is no longer waiting"}
+    if await _awaiting_its_author(
+        connection, exchange["project_id"], exchange["feature_id"], proposed
+    ):
+        return {"next": "nothing yet: the proposal waits for its author to reconfirm it"}
     feature = await _locked_feature(connection, exchange["project_id"], exchange["feature_id"])
     basis = await feature_basis(connection, exchange["project_id"], exchange["feature_id"])
     material = await _roadmap_material(connection, exchange["project_id"], feature, proposed)
-    review = await exchanges._review(connection, exchange, exchanges.digest_of(material))
+    review = await exchanges._review(
+        connection, exchange, exchanges.digest_of(material), material=material
+    )
     gate_id = await _gate_with_review(
         connection, exchange["project_id"], feature, proposed, basis, material, review
     )
     return {"next": "gate", "gate": gate_id, "outcome": review["outcome"]}
+
+
+async def _require_commission(
+    connection: Connection, project_id: str, feature_id: str, work: uuid.UUID
+) -> None:
+    """The work a proposal is published for is this feature's own roadmap work, or the
+    response owed in this feature's review; nothing else (S4-S2-1.5)."""
+    row = await (
+        await connection.execute(
+            "SELECT 1 FROM assignments a WHERE a.assignment_id = %s AND a.project_id = %s "
+            "AND a.feature_id = %s AND (a.kind = ANY(%s) OR EXISTS (SELECT 1 FROM "
+            "exchange_rounds r JOIN exchanges e USING (exchange_id) WHERE r.response_by = "
+            "a.assignment_id AND e.project_id = a.project_id AND e.feature_id = a.feature_id))",
+            (work, project_id, feature_id, [PLAN, REVISE, CORRECT]),
+        )
+    ).fetchone()
+    if row is None:
+        raise ActionRefused(
+            f"{work} is not work of {feature_id} that a roadmap is published for: its own "
+            "plan, revision or correction, or the response owed in its review"
+        )
+
+
+async def _awaiting_its_author(
+    connection: Connection, project_id: str, feature_id: str, revision: int
+) -> bool:
+    """A proposal written on a decision basis that has moved since, and not reconfirmed:
+    it is presented to nobody on the new basis until its author says it stands, or
+    replaces it (S4-S2-1.2)."""
+    row = await (
+        await connection.execute(
+            "SELECT current_on FROM roadmaps WHERE project_id = %s AND feature_id = %s "
+            "AND revision = %s",
+            (project_id, feature_id, revision),
+        )
+    ).fetchone()
+    return row is not None and row["current_on"] != await feature_basis(
+        connection, project_id, feature_id
+    )
 
 
 async def _roadmap_material(
@@ -1404,6 +1455,9 @@ async def _release_next(connection: Connection, project_id: str) -> None:
 
 async def _cancel(connection: Connection, project_id: str, feature_id: str) -> None:
     """Free the project's place and withdraw everything still waiting for a person."""
+    # Nothing of a review is owed for a cancelled feature, and nothing a counterpart
+    # says afterwards opens a gate (S4-S2-1.1).
+    await exchanges.retire(connection, project_id, feature_id)
     await connection.execute(
         "UPDATE stories SET state = 'cancelled' WHERE project_id = %s AND feature_id = %s "
         "AND state NOT IN ('approved', 'rejected', 'withdrawn')",
@@ -2071,6 +2125,8 @@ async def publish_roadmap_in(
             "until that is decided"
         )
     require_basis(basis, await feature_basis(connection, project_id, feature_id))
+    if submitted_for is not None:
+        await _require_commission(connection, project_id, feature_id, submitted_for)
     if submitted_for is None and await exchanges.needs_a_commission(
         connection, project_id, feature_id
     ):

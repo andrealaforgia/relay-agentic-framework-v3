@@ -123,19 +123,58 @@ async def exchange_of(
 async def _predecessor(
     connection: Connection, project_id: str, feature_id: str, commission: uuid.UUID | None
 ) -> dict[str, Any] | None:
-    """The unsettled exchange of another commission whose findings or requests are still
-    open: what a new exchange of this feature carries on (S4-3.4)."""
+    """The exchange a new one of this feature descends from (S4-S2-1.6): the latest that
+    is not settled, of another commission, whether or not it left anything open. Its
+    proposal was replaced or sent back; it was reviewed, and that is part of the new one's
+    history even when nothing is carried on."""
     return await (
         await connection.execute(
             "SELECT * FROM exchanges e WHERE e.project_id = %s AND e.feature_id = %s "
-            "AND e.state = ANY(%s) AND e.commission IS DISTINCT FROM %s AND (EXISTS "
-            "(SELECT 1 FROM exchange_findings f WHERE f.exchange_id = e.exchange_id "
-            "AND f.state = 'outstanding') OR EXISTS (SELECT 1 FROM exchange_requests q "
-            "WHERE q.exchange_id = e.exchange_id AND q.state IN ('unanswered', 'answered'))) "
+            "AND e.state = ANY(%s) AND e.commission IS DISTINCT FROM %s "
             "ORDER BY e.started_at DESC LIMIT 1 FOR UPDATE",
             (project_id, feature_id, list(_UNSETTLED), commission),
         )
     ).fetchone()
+
+
+async def _supersede_others(
+    connection: Connection, project_id: str, feature_id: str, keep: uuid.UUID | None
+) -> list[uuid.UUID]:
+    """Every other unsettled exchange of the feature is over: another commission's
+    proposal took its place. Whatever was owed in them is abandoned (S4-S2-1.3)."""
+    rows = await (
+        await connection.execute(
+            "UPDATE exchanges SET state = 'superseded' WHERE project_id = %s AND feature_id = %s "
+            "AND state = ANY(%s) AND exchange_id IS DISTINCT FROM %s RETURNING exchange_id",
+            (project_id, feature_id, list(_UNSETTLED), keep),
+        )
+    ).fetchall()
+    gone = [each["exchange_id"] for each in rows]
+    if gone:
+        await connection.execute(
+            "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = ANY(%s) "
+            "AND state IN ('owed', 'replied')",
+            (gone,),
+        )
+    return gone
+
+
+async def retire(connection: Connection, project_id: str, feature_id: str) -> None:
+    """The feature is cancelled: its exchanges are retired with it, and nothing of them is
+    owed. A reply that arrives afterwards is evidence and nothing more (S4-S2-1.1)."""
+    rows = await (
+        await connection.execute(
+            "UPDATE exchanges SET state = 'retired' WHERE project_id = %s AND feature_id = %s "
+            "AND state IN ('open', 'waiting', 'gated', 'sent_back') RETURNING exchange_id",
+            (project_id, feature_id),
+        )
+    ).fetchall()
+    if rows:
+        await connection.execute(
+            "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = ANY(%s) "
+            "AND state IN ('owed', 'replied')",
+            ([each["exchange_id"] for each in rows],),
+        )
 
 
 async def _start(
@@ -165,22 +204,15 @@ async def _start(
     )
     # Every other unsettled exchange of the feature is over: its proposal was replaced
     # or sent back. What it left open is carried into this one, from the latest of them.
-    others = await (
-        await connection.execute(
-            "UPDATE exchanges SET state = 'superseded' WHERE project_id = %s AND feature_id = %s "
-            "AND state = ANY(%s) AND exchange_id <> %s RETURNING exchange_id",
-            (project_id, feature_id, list(_UNSETTLED), exchange_id),
-        )
-    ).fetchall()
     if predecessor is not None:
         await _carry_on(connection, predecessor["exchange_id"], exchange_id)
-    for each in others:
+    for each in await _supersede_others(connection, project_id, feature_id, exchange_id):
         await append_event(
             connection,
             project_id,
             "exchange.superseded",
             subject_id=feature_id,
-            payload={"exchange_id": str(each["exchange_id"]), "by": str(exchange_id)},
+            payload={"exchange_id": str(each), "by": str(exchange_id)},
         )
     await append_event(
         connection,
@@ -277,6 +309,9 @@ async def present(
         policy = await policy_in(connection)
         predecessor = await _predecessor(connection, project_id, feature_id, commission)
         if policy.disabled and predecessor is None:
+            # No review, and no exchange of the feature it could descend from: an
+            # exchange of another proposal, if there is one, is its predecessor, and a
+            # new exchange takes over from it below (S4-S2-1.3).
             return None
         exchange = await _start(connection, project_id, feature_id, commission, policy, predecessor)
     return await _next(connection, dict(exchange), revision, material)
@@ -287,6 +322,11 @@ async def _next(
 ) -> dict[str, Any]:
     """The next thing for an exchange whose proposal is now this material."""
     digest = digest_of(material)
+    if exchange["state"] == "waiting":
+        # A required counterpart that cannot be had: the exchange waits for one, or for
+        # the Product Owner to go on without, and presenting it again changes neither
+        # (S4-S2-1.4).
+        return {"held": exchange["exchange_id"]}
     rounds = await _rounds(connection, exchange["exchange_id"])
     owed = [each for each in rounds if each["state"] in ("owed", "replied")]
     for each in owed:
@@ -323,11 +363,16 @@ async def _next(
         )
         return {"held": round_id}
     # No round left, or none to have: the gate opens, as what it is.
-    return {"gate": await _review(connection, exchange, digest)}
+    return {"gate": await _review(connection, exchange, digest, material=material)}
 
 
 async def _review(
-    connection: Connection, exchange: Mapping[str, Any], digest: str, *, agreed: bool = False
+    connection: Connection,
+    exchange: Mapping[str, Any],
+    digest: str,
+    *,
+    agreed: bool = False,
+    material: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """What the gate shows of the exchange beside the material, and how it opened."""
     findings = [dict(each) for each in await (
@@ -340,15 +385,15 @@ async def _review(
     ).fetchall()]  # fmt: skip
     requests = [dict(each) for each in await (
         await connection.execute(
-            "SELECT request_id, asked, state, answer FROM exchange_requests WHERE exchange_id = %s "
-            "AND state IN ('unanswered', 'answered') ORDER BY request_id",
+            "SELECT request_id, asked, state, answer, history FROM exchange_requests "
+            "WHERE exchange_id = %s AND state IN ('unanswered', 'answered') ORDER BY request_id",
             (exchange["exchange_id"],),
         )
     ).fetchall()]  # fmt: skip
     replied = await _ever_replied(connection, exchange)
     last = await (
         await connection.execute(
-            "SELECT digest, disposition FROM exchange_rounds WHERE exchange_id = %s "
+            "SELECT digest, disposition, material FROM exchange_rounds WHERE exchange_id = %s "
             "AND disposition IS NOT NULL ORDER BY number DESC LIMIT 1",
             (exchange["exchange_id"],),
         )
@@ -395,6 +440,12 @@ async def _review(
                     if each["state"] == "answered"
                     else {"note": "unanswered"}
                 ),
+                # Answered before, seen by the counterpart, and asked again.
+                **(
+                    {"answered_before_and_asked_again": list(each["history"])}
+                    if each["history"]
+                    else {}
+                ),
             }
             for each in requests
         ],
@@ -404,10 +455,20 @@ async def _review(
         and last["disposition"] in ("ACCEPT", "ACCEPT_WITH_RESERVATIONS")
         and (last["digest"] != digest)
     ):
-        review["accepted_other_material"] = (
-            "the counterpart's last acceptance was of other material than is shown here"
-        )
+        review["accepted_other_material"] = {
+            "said": "the counterpart's last acceptance was of other material than is shown here",
+            "what_differs": _difference(last["material"], material or {}),
+        }
     return review
+
+
+def _difference(accepted: Mapping[str, Any], shown: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What differs between what was accepted and what is shown, part by part (S4-3.2)."""
+    return [
+        {"part": key, "accepted": accepted.get(key), "shown": shown.get(key)}
+        for key in sorted(set(accepted) | set(shown))
+        if accepted.get(key) != shown.get(key)
+    ]
 
 
 async def _ever_replied(connection: Connection, exchange: Mapping[str, Any]) -> bool:
@@ -437,44 +498,63 @@ async def gated(
     )
 
 
-def _reply_problem(reply: Mapping[str, Any], digest: str, outstanding: Sequence[str]) -> str | None:
-    """Why a counterpart's reply cannot be read one way, or None (D-13)."""
+def _reply_problem(
+    reply: Mapping[str, Any],
+    digest: str,
+    outstanding: Sequence[str],
+    answered: Sequence[str] = (),
+) -> str | None:
+    """Why a counterpart's reply cannot be read one way, or None (D-13). Its shape is
+    checked before anything in it is read for meaning."""
     if reply.get("reviewed") != digest:
         return "the reply is of other material than the round it was asked for"
     disposition = reply.get("disposition")
     if disposition not in DISPOSITIONS:
         return f"the disposition is one of {', '.join(DISPOSITIONS)}"
-    findings = reply.get("findings") or []
-    asks = reply.get("asks") or []
-    verdicts = reply.get("verdicts") or []
+    findings, asks = reply.get("findings", []), reply.get("asks", [])
+    verdicts, repeats = reply.get("verdicts", []), reply.get("repeats", [])
+    for name, value in (
+        ("findings", findings),
+        ("asks", asks),
+        ("verdicts", verdicts),
+        ("repeats", repeats),
+    ):
+        if not isinstance(value, list):
+            return f"{name} is a list"
     if not all(
         isinstance(each, Mapping)
-        and all(isinstance(each.get(key), str) and each[key].strip()
-                for key in ("claim", "evidence", "resolution"))
+        and all(
+            isinstance(each.get(key), str) and each[key].strip()
+            for key in ("claim", "evidence", "resolution")
+        )
         and isinstance(each.get("blocking"), bool)
         for each in findings
-    ):  # fmt: skip
+    ):
         return "each finding has a claim, evidence, a proposed resolution and whether it blocks"
-    blocking = [each for each in findings if each["blocking"]]
-    if disposition == "CHALLENGE" and not blocking:
-        return "a challenge has a blocking finding"
-    if disposition == "ACCEPT" and findings:
-        return "an acceptance with findings is an acceptance with reservations"
-    if disposition == "ACCEPT_WITH_RESERVATIONS" and (blocking or not findings):
-        return "an acceptance with reservations has findings, and none of them blocks"
-    if disposition == "REQUEST_INFORMATION" and (findings or not asks):
-        return "a request for information asks something, and gives no verdict of its own"
     if not all(isinstance(each, str) and each.strip() for each in asks):
         return "what is asked is said"
-    given = [str(each.get("finding")) for each in verdicts if isinstance(each, Mapping)]
+    if not all(isinstance(each, Mapping) for each in verdicts):
+        return "each verdict names a finding and says resolved or stands"
+    given = [str(each.get("finding")) for each in verdicts]
     if sorted(given) != sorted(outstanding) or len(set(given)) != len(given):
         return "the reply gives exactly one verdict on each finding that was outstanding"
     if not all(each.get("verdict") in ("resolved", "stands") for each in verdicts):
         return "a verdict on a finding is resolved or stands"
-    if disposition in ("ACCEPT", "ACCEPT_WITH_RESERVATIONS") and any(
-        each["verdict"] == "stands" for each in verdicts
-    ):
-        return "an acceptance cannot leave a blocking finding standing"
+    if not all(isinstance(each, str) for each in repeats) or not set(repeats) <= set(answered):
+        return "what is asked again is a request that was answered, named by its identity"
+    stands = any(each["verdict"] == "stands" for each in verdicts)
+    blocking = [each for each in findings if each["blocking"]]
+    # A finding that stands is an objection maintained: a challenge of its own (S4-S2-1.7).
+    if disposition == "CHALLENGE" and not (blocking or stands):
+        return "a challenge has a blocking finding, new or standing"
+    if disposition == "ACCEPT" and findings:
+        return "an acceptance with findings is an acceptance with reservations"
+    if disposition == "ACCEPT_WITH_RESERVATIONS" and (blocking or not findings):
+        return "an acceptance with reservations has findings, and none of them blocks"
+    if disposition in ("ACCEPT", "ACCEPT_WITH_RESERVATIONS") and (asks or repeats or stands):
+        return "an acceptance asks nothing and leaves no blocking finding standing"
+    if disposition == "REQUEST_INFORMATION" and (findings or not (asks or repeats)):
+        return "a request for information asks something, and gives no verdict of its own"
     return None
 
 
@@ -522,17 +602,27 @@ async def record_reply(
             )
         ).fetchall()
     ]
-    problem = _reply_problem(reply, turn["digest"], outstanding)
+    answered = [
+        str(each["request_id"])
+        for each in await (
+            await connection.execute(
+                "SELECT request_id FROM exchange_requests WHERE exchange_id = %s "
+                "AND state = 'answered'",
+                (exchange["exchange_id"],),
+            )
+        ).fetchall()
+    ]
+    problem = _reply_problem(reply, turn["digest"], outstanding, answered)
     if problem is not None:
         raise ReplyRefused(problem)
-    for each in reply.get("verdicts") or []:
+    for each in reply.get("verdicts", []):
         if each["verdict"] == "resolved":
             await connection.execute(
                 "UPDATE exchange_findings SET state = 'resolved', resolved_in = %s "
                 "WHERE finding_id = %s",
                 (round_id, uuid.UUID(each["finding"])),
             )
-    for each in reply.get("findings") or []:
+    for each in reply.get("findings", []):
         await connection.execute(
             "INSERT INTO exchange_findings (finding_id, exchange_id, raised_in, claim, evidence, "
             "resolution, blocking, state) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
@@ -540,12 +630,21 @@ async def record_reply(
              each["resolution"], each["blocking"],
              "outstanding" if each["blocking"] else "reservation"),
         )  # fmt: skip
-    # Any later reply closes what it was answered and does not ask again.
+    # What it asks again keeps its answer as history, seen in this round, and is open
+    # again (S4-S2-1.8). Anything else it was answered and does not ask again is closed.
+    for repeated in reply.get("repeats", []):
+        await connection.execute(
+            "UPDATE exchange_requests SET history = history || jsonb_build_array("
+            "jsonb_build_object('answer', answer, 'seen_in_round', %s::int)), answer = NULL, "
+            "state = 'unanswered' WHERE request_id = %s",
+            (turn["number"], uuid.UUID(repeated)),
+        )
     await connection.execute(
-        "UPDATE exchange_requests SET state = 'closed' WHERE exchange_id = %s AND state = 'answered'",
+        "UPDATE exchange_requests SET state = 'closed' WHERE exchange_id = %s "
+        "AND state = 'answered'",
         (exchange["exchange_id"],),
     )
-    for asked in reply.get("asks") or []:
+    for asked in reply.get("asks", []):
         await connection.execute(
             "INSERT INTO exchange_requests (request_id, exchange_id, raised_in, asked, state) "
             "VALUES (%s, %s, %s, %s, 'unanswered')",
@@ -593,13 +692,18 @@ async def _agreed(
             "SELECT EXISTS (SELECT 1 FROM exchange_findings WHERE exchange_id = %s "
             "AND state = 'outstanding') AS blocked, EXISTS (SELECT 1 FROM exchange_requests "
             "WHERE exchange_id = %s AND state IN ('unanswered', 'answered')) AS asked, "
+            # Only a question that is the exchange's own (S4-S2-1.10): one the Analyst put
+            # to the Product Owner about the whole feature while the exchange went on. A
+            # question about a story being delivered is no part of it.
             "EXISTS (SELECT 1 FROM questions WHERE project_id = %s AND feature_id = %s "
-            "AND state = 'open') AS questioned",
+            "AND state = 'open' AND scope_story = '' AND asked_by LIKE 'analyst@%%' "
+            "AND asked_at >= %s) AS questioned",
             (
                 exchange["exchange_id"],
                 exchange["exchange_id"],
                 exchange["project_id"],
                 exchange["feature_id"],
+                exchange["started_at"],
             ),
         )
     ).fetchone()
@@ -610,8 +714,12 @@ async def _agreed(
 def _response_problem(
     response: Mapping[str, Any], outstanding: Sequence[str], unanswered: Sequence[str]
 ) -> str | None:
-    answers = response.get("findings") or []
-    given = [str(each.get("finding")) for each in answers if isinstance(each, Mapping)]
+    answers, replies = response.get("findings", []), response.get("requests", [])
+    if not isinstance(answers, list) or not all(isinstance(each, Mapping) for each in answers):
+        return "the answers to findings are a list, each naming a finding"
+    if not isinstance(replies, list) or not all(isinstance(each, Mapping) for each in replies):
+        return "the answers to requests are a list, each naming a request"
+    given = [str(each.get("finding")) for each in answers]
     if sorted(given) != sorted(outstanding) or len(set(given)) != len(given):
         return "the response answers each outstanding finding once, by its identity"
     for each in answers:
@@ -619,8 +727,7 @@ def _response_problem(
             return "a finding is accepted or rebutted"
         if not isinstance(each.get("why"), str) or not each["why"].strip():
             return "an answer to a finding says why"
-    replies = response.get("requests") or []
-    answered = [str(each.get("request")) for each in replies if isinstance(each, Mapping)]
+    answered = [str(each.get("request")) for each in replies]
     if sorted(answered) != sorted(unanswered) or len(set(answered)) != len(answered):
         return "the response answers each request that is unanswered, once"
     if not all(isinstance(each.get("answer"), str) and each["answer"].strip() for each in replies):
@@ -681,17 +788,27 @@ async def record_response(
     return {"exchange_id": turn["exchange_id"]}
 
 
-async def unavailable(connection: Connection, exchange_id: uuid.UUID) -> dict[str, Any]:
-    """The counterpart cannot be had for this exchange. Required: it waits, with an item
-    of its own (step 3). Best effort: its gate opens, as not agreed if anything is
-    outstanding or anything was ever said, and as not reviewed if nothing was (S4-1.1)."""
+async def unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+    """The counterpart could not be had for the work owed in this round. Required: the
+    exchange waits, with an item of its own (step 3). Best effort: its gate opens, as not
+    agreed if anything was ever said in it or in one it descends from, and as not
+    reviewed if nothing was (S4-1.1). About this round's work and nothing else: once that
+    has been replied to, or the exchange has moved on, it says nothing (S4-S2-1.4)."""
+    turn = await (
+        await connection.execute(
+            "SELECT * FROM exchange_rounds WHERE round_id = %s FOR UPDATE", (round_id,)
+        )
+    ).fetchone()
+    if turn is None:
+        raise ActionRefused(f"there is no round {round_id}")
+    exchange_id = turn["exchange_id"]
     exchange = await (
         await connection.execute(
             "SELECT * FROM exchanges WHERE exchange_id = %s FOR UPDATE", (exchange_id,)
         )
     ).fetchone()
     assert exchange is not None
-    if exchange["state"] != "open":
+    if exchange["state"] != "open" or turn["state"] != "owed":
         return {"next": "nothing"}
     await connection.execute(
         "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = %s AND state = 'owed'",
@@ -761,6 +878,19 @@ async def decided(connection: Connection, gate_id: uuid.UUID, outcome: str) -> N
     if exchange is None:
         return
     if outcome == "approved":
+        # The audit of it: which material, reviewed how, the Product Owner approved.
+        await append_event(
+            connection,
+            exchange["project_id"],
+            "exchange.approved",
+            subject_id=exchange["feature_id"],
+            payload={
+                "exchange_id": str(exchange["exchange_id"]),
+                "gate_id": str(gate_id),
+                "material_digest": exchange["gate_material"],
+                "outcome": exchange["outcome"],
+            },
+        )
         await connection.execute(
             "UPDATE exchange_findings SET state = 'disposed' WHERE exchange_id = %s "
             "AND state = 'outstanding'",

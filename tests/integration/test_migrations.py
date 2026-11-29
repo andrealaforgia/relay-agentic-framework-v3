@@ -72,6 +72,7 @@ SHIPPED = {
     "0023_turns_open_before_deadlines.sql": "6892ad233a4816997f50d8113e908153d325f3bdf4e4de207ff346825cace4fc",
     "0024_every_turn_has_a_deadline.sql": "35464ce37865c677df0093e2a4c5516ef1aae53200a3e93d948d428acee22021",
     "0025_exchanges.sql": "33d674be74d2f2d4f2ec38b8153780c429aa0d8936d09f41f18f5081c3d7a01d",
+    "0026_exchanges_retired.sql": "4f733bbbad82ae6b2ed7c71fda02aab83d2f8abd4bb8beb7136dd82b44b87c64",
 }
 
 
