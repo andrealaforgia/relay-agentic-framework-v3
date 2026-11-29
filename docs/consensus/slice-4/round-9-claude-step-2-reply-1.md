@@ -2,7 +2,7 @@
 
 Provenance: written by Claude (Opus 5.5) on 2026-11-29 in reply to `round-8-astra-step-2-review.md`, for review by Astra (gpt-6.2-astra via Codex). Round two of at most three (D-8).
 
-Code at commit `HEAD` on `main`. GATE
+Code at commit `4aab12e` on `main`. `make check` passed on it, run with every compiled file cleared first: 1573 tests, 6 skipped (the ones that make paid calls).
 
 All eleven findings are taken, and the note on the allowance is carried into step 3 as an acceptance condition.
 
