@@ -17,6 +17,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application import exchanges
 from relay.application.assignments import (
     CORRECT,
     PLAN,
@@ -231,9 +232,12 @@ class Stories:
         basis: int,
         revises: int | None = None,
         replaces: int | None = None,
+        submitted_for: uuid.UUID | None = None,
     ) -> uuid.UUID:
         """The Analyst's proposal for a feature's roadmap: its first, or a revision of
-        the one in force. It names the decision basis it was written on, the revision
+        the one in force. `submitted_for` is the work that asked for it: with a
+        counterpart reviewing roadmaps, a proposal is published for that work or not at
+        all, and what is returned is the round owed until its gate opens. It names the decision basis it was written on, the revision
         it revises and the waiting proposal it replaces, each `None` if there is none;
         all three are compared under the lock. It is stored whole and changes nothing
         until a person approves it at the gate this opens."""
@@ -247,6 +251,7 @@ class Stories:
                 basis=basis,
                 revises=revises,
                 replaces=replaces,
+                submitted_for=submitted_for,
             )
 
     async def seal(
@@ -381,6 +386,17 @@ class Stories:
                     # What this gate showed is no longer what there is to decide on.
                     await _close_gate(connection, gate, "superseded", "superseded")
                 receipt = Receipt("stale", "nothing changed: this gate is no longer open")
+                await _record(connection, action, receipt)
+                return receipt
+            if gate["kind"] == "roadmap" and await _reviewed_material_moved(connection, gate):
+                # S4-3.2: what the gate was opened on is not what would be shown now: a
+                # model's assumption, say, recorded while it waited. Approving it would
+                # approve something nobody reviewed. It is put again, as it now is.
+                await _close_gate(connection, gate, "superseded", "superseded")
+                await reopen_roadmap_gate(connection, project_id, gate["feature_id"])
+                receipt = Receipt(
+                    "stale", "nothing changed: what this gate showed has changed since it opened"
+                )
                 await _record(connection, action, receipt)
                 return receipt
             if gate["kind"] != "story" and action.action == "reject":
@@ -918,8 +934,184 @@ async def _open_roadmap_gate(
     revision: int,
     basis: int,
 ) -> uuid.UUID:
-    """Open the gate on a stored proposal. The review is made from what is stored: the
-    resulting stories in order, and what changes against the roadmap in force."""
+    """The one place a roadmap's gate opens, whoever asks: a first proposal, a revision,
+    a correction, a reconfirmation. With a counterpart to review it, or anything carried
+    on from an earlier review, the proposal goes to the exchange first (slice 4): the
+    identity returned is then the round that is owed, until the gate opens."""
+    material = await _roadmap_material(connection, project_id, feature, revision)
+    row = await (
+        await connection.execute(
+            "SELECT submitted_for FROM roadmaps WHERE project_id = %s AND feature_id = %s "
+            "AND revision = %s",
+            (project_id, feature["feature_id"], revision),
+        )
+    ).fetchone()
+    commission = row["submitted_for"] if row else None
+    held = await exchanges.present(
+        connection, project_id, feature["feature_id"], revision, material, commission
+    )
+    if held is None:
+        return await _open_gate(
+            connection,
+            project_id,
+            feature["feature_id"],
+            kind="roadmap",
+            story_id=None,
+            basis={"roadmap_revision": revision, "decisions": basis},
+            manifest=material,
+        )
+    if "held" in held:
+        return uuid.UUID(str(held["held"]))
+    return await _gate_with_review(
+        connection, project_id, feature, revision, basis, material, held["gate"]
+    )
+
+
+async def _gate_with_review(
+    connection: Connection,
+    project_id: str,
+    feature: Mapping[str, Any],
+    revision: int,
+    basis: int,
+    material: Mapping[str, Any],
+    review: Mapping[str, Any],
+) -> uuid.UUID:
+    """The gate on a reviewed proposal: the material as it was reviewed, and beside it
+    what the review was and how it ended."""
+    gate_id = await _open_gate(
+        connection,
+        project_id,
+        feature["feature_id"],
+        kind="roadmap",
+        story_id=None,
+        basis={"roadmap_revision": revision, "decisions": basis},
+        manifest={**material, "review": dict(review)},
+    )
+    await exchanges.gated(
+        connection,
+        uuid.UUID(str(review["exchange_id"])),
+        gate_id,
+        str(review["outcome"]),
+        exchanges.digest_of(material),
+    )
+    return gate_id
+
+
+async def _reviewed_material_moved(connection: Connection, gate: Mapping[str, Any]) -> bool:
+    """Whether a reviewed roadmap's gate shows other material than would be shown now.
+    A gate with no review is held to its basis alone, as it always was."""
+    exchange = await exchanges.of_gate(connection, gate["gate_id"])
+    if exchange is None or exchange["gate_material"] is None:
+        return False
+    feature = await _locked_feature(connection, gate["project_id"], gate["feature_id"])
+    now = await _roadmap_material(
+        connection, gate["project_id"], feature, gate["basis"]["roadmap_revision"]
+    )
+    return bool(exchanges.digest_of(now) != exchange["gate_material"])
+
+
+async def counterpart_replied(
+    connection: Connection, round_id: uuid.UUID, reply: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A counterpart's reply to a round, and what follows from it in this transaction:
+    an Analyst's response owed, the next round, or the gate, as what it is."""
+    located = await (
+        await connection.execute(
+            "SELECT e.project_id, e.feature_id, r.roadmap_revision FROM exchange_rounds r "
+            "JOIN exchanges e USING (exchange_id) WHERE r.round_id = %s",
+            (round_id,),
+        )
+    ).fetchone()
+    if located is None:
+        raise ActionRefused(f"there is no round {round_id}")
+    project_id, feature_id = located["project_id"], located["feature_id"]
+    await lock_gate(connection, project_id, exclusive=True)
+    done = await exchanges.record_reply(connection, round_id, reply)
+    if not done.get("applied") or done["next"] == "analyst":
+        return done
+    _, proposed = await _revisions_of(connection, project_id, feature_id)
+    if proposed is None:
+        return {**done, "next": "nothing: the proposal is no longer waiting"}
+    feature = await _locked_feature(connection, project_id, feature_id)
+    basis = await feature_basis(connection, project_id, feature_id)
+    material = await _roadmap_material(connection, project_id, feature, proposed)
+    exchange = await (
+        await connection.execute(
+            "SELECT e.* FROM exchanges e JOIN exchange_rounds r USING (exchange_id) "
+            "WHERE r.round_id = %s FOR UPDATE OF e",
+            (round_id,),
+        )
+    ).fetchone()
+    assert exchange is not None
+    if done["next"] == "compare" and exchanges.digest_of(material) == done["accepted"]:
+        review = await exchanges._review(connection, exchange, done["accepted"], agreed=True)
+        gate_id = await _gate_with_review(
+            connection, project_id, feature, proposed, basis, material, review
+        )
+        return {**done, "gate": gate_id, "outcome": "agreed"}
+    # Accepted other material than would be shown now, or no round left: the next
+    # round of the material as it is, if there is one; otherwise the gate, not agreed.
+    held = await exchanges._next(connection, dict(exchange), proposed, material)
+    if "held" in held:
+        return {**done, "held": held["held"]}
+    gate_id = await _gate_with_review(
+        connection, project_id, feature, proposed, basis, material, held["gate"]
+    )
+    return {**done, "gate": gate_id, "outcome": held["gate"]["outcome"]}
+
+
+async def analyst_responded(
+    connection: Connection, round_id: uuid.UUID, response: Mapping[str, Any], *, restate: bool
+) -> dict[str, Any]:
+    """The Analyst's response. With `restate`, the proposal is put to the counterpart
+    again as it now stands; otherwise a revised proposal follows, and is the next round."""
+    located = await (
+        await connection.execute(
+            "SELECT e.project_id, e.feature_id FROM exchange_rounds r JOIN exchanges e "
+            "USING (exchange_id) WHERE r.round_id = %s",
+            (round_id,),
+        )
+    ).fetchone()
+    if located is None:
+        raise ActionRefused(f"there is no round {round_id}")
+    await lock_gate(connection, located["project_id"], exclusive=True)
+    await exchanges.record_response(connection, round_id, response)
+    if restate:
+        await reopen_roadmap_gate(connection, located["project_id"], located["feature_id"])
+    return {"responded": round_id}
+
+
+async def counterpart_unavailable(connection: Connection, exchange_id: uuid.UUID) -> dict[str, Any]:
+    """The counterpart cannot be had (S4-1.1): waiting under `required`; the gate, as not
+    agreed or not reviewed, under `best_effort`."""
+    exchange = await (
+        await connection.execute("SELECT * FROM exchanges WHERE exchange_id = %s", (exchange_id,))
+    ).fetchone()
+    if exchange is None:
+        raise ActionRefused(f"there is no exchange {exchange_id}")
+    await lock_gate(connection, exchange["project_id"], exclusive=True)
+    done = await exchanges.unavailable(connection, exchange_id)
+    if done["next"] != "gate":
+        return done
+    _, proposed = await _revisions_of(connection, exchange["project_id"], exchange["feature_id"])
+    if proposed is None:
+        return {"next": "nothing: the proposal is no longer waiting"}
+    feature = await _locked_feature(connection, exchange["project_id"], exchange["feature_id"])
+    basis = await feature_basis(connection, exchange["project_id"], exchange["feature_id"])
+    material = await _roadmap_material(connection, exchange["project_id"], feature, proposed)
+    review = await exchanges._review(connection, exchange, exchanges.digest_of(material))
+    gate_id = await _gate_with_review(
+        connection, exchange["project_id"], feature, proposed, basis, material, review
+    )
+    return {"next": "gate", "gate": gate_id, "outcome": review["outcome"]}
+
+
+async def _roadmap_material(
+    connection: Connection, project_id: str, feature: Mapping[str, Any], revision: int
+) -> dict[str, Any]:
+    """What a person is shown of a stored proposal at its gate, and a counterpart in its
+    review: the resulting stories in order, what changes against the roadmap in force,
+    and every decision in force, a model's assumptions among them."""
     feature_id = feature["feature_id"]
     entries = await _entries(connection, project_id, feature_id, revision)
     live = {
@@ -985,15 +1177,7 @@ async def _open_roadmap_gate(
             ],
         },
     }
-    return await _open_gate(
-        connection,
-        project_id,
-        feature_id,
-        kind="roadmap",
-        story_id=None,
-        basis={"roadmap_revision": revision, "decisions": basis},
-        manifest=manifest,
-    )
+    return manifest
 
 
 async def _revisions_of(
@@ -1631,6 +1815,11 @@ async def _close_gate(
         "UPDATE gates SET state = %s, outcome = %s WHERE gate_id = %s",
         (state, outcome, gate["gate_id"]),
     )
+    if gate["kind"] == "roadmap" and state == "decided":
+        # S4-1.1: approved, what was outstanding is disposed of as shown; sent back, it is
+        # carried into the proposal that answers. Closed with no decision, the exchange is
+        # the proposal's still, and the next presentation of it carries it on (S4-3.1).
+        await exchanges.decided(connection, gate["gate_id"], outcome)
     await connection.execute(
         "UPDATE inbox_items SET state = 'closed' WHERE gate_id = %s", (gate["gate_id"],)
     )
@@ -1882,6 +2071,15 @@ async def publish_roadmap_in(
             "until that is decided"
         )
     require_basis(basis, await feature_basis(connection, project_id, feature_id))
+    if submitted_for is None and await exchanges.needs_a_commission(
+        connection, project_id, feature_id
+    ):
+        # S4-3.5: refused before anything is written. A review belongs to the work that
+        # asked for the proposal, and so does what an earlier review left open.
+        raise ActionRefused(
+            "a roadmap of this feature is published for the work that asked for it: a "
+            "counterpart reviews roadmaps here, or an earlier review left something open"
+        )
     effective, proposed = await _revisions_of(connection, project_id, feature_id)
     if revises != effective:
         raise ActionRefused(

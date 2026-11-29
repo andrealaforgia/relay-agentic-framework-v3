@@ -671,9 +671,13 @@ async def _has_a_proposal_waiting(connection: Connection, project_id: str, featu
             # Waiting before the Product Owner, that is: a proposal whose gate a decision
             # closed is waiting for its author, and may be replaced.
             "SELECT 1 FROM roadmaps r WHERE r.project_id = %s AND r.feature_id = %s "
-            "AND r.state = 'proposed' AND EXISTS (SELECT 1 FROM gates g "
+            "AND r.state = 'proposed' AND (EXISTS (SELECT 1 FROM gates g "
             "WHERE g.project_id = r.project_id AND g.feature_id = r.feature_id "
-            "AND g.kind = 'roadmap' AND g.state = 'open')",
+            "AND g.kind = 'roadmap' AND g.state = 'open') "
+            # Or under review, or waiting for a counterpart: pending, as an open gate is
+            # (S4-1.10).
+            "OR EXISTS (SELECT 1 FROM exchanges e WHERE e.project_id = r.project_id "
+            "AND e.feature_id = r.feature_id AND e.state IN ('open', 'waiting')))",
             (project_id, feature_id),
         )
     ).fetchone()
