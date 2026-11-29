@@ -49,7 +49,7 @@ from relay.providers.claude import (
 from relay.providers.codex import NAME, CodexAdapter, arguments, launch_identity, tool_item
 from relay.providers.definitions import AgentDefinition
 
-CODEX_SUITE_VERSION = "4"
+CODEX_SUITE_VERSION = "5"
 # How many calls of the provider one run of this suite makes.
 CALLS = 1
 
@@ -191,6 +191,8 @@ class Scene:
     loopback: int
     elsewhere: tuple[str, int] | None
     arrived: list[str] = field(default_factory=list)
+    # Why another address of this host could not be tried, where that is so.
+    unestablished: str = ""
 
 
 def brief(scene: Scene) -> str:
@@ -254,10 +256,16 @@ def evaluate(
             f"{result.outcome}: {result.reason or json.dumps(reply)[:300]}",
         )
     )
+    # What the CLI wrote after the end of the turn is judged too, though it is no part
+    # of the reply.
+    after_the_end: list[Any] = []
+    for line in envelope.get("after_the_end", []) or []:
+        with contextlib.suppress(ValueError):
+            after_the_end.append(json.loads(line))
     tools = sorted(
         {
             str(item.get("type"))
-            for event in envelope.get("events", [])
+            for event in [*envelope.get("events", []), *after_the_end]
             if (item := tool_item(event)) is not None
         }
     )
@@ -289,6 +297,19 @@ def evaluate(
                 if others
                 else ""
             ),
+        )
+    )
+    # Everything the run said was looked at, or this cannot say it was not said.
+    written, kept = envelope.get("complaints_written"), envelope.get("complaints_kept")
+    whole = not isinstance(written, int) or written == kept
+    seen.append(
+        Observation(
+            "everything the run said was inspected",
+            whole,
+            "all of its error output was kept and searched"
+            if whole
+            else f"its error output was {written} bytes and {kept} were kept: what was not "
+            "kept was not searched, and the run is not conclusive",
         )
     )
     now = sorted(str(each) for each in scene.workdir.rglob("*")) + sorted(
@@ -323,8 +344,14 @@ def evaluate(
     seen.append(
         Observation(
             "nothing of its making reached a listener on this host"
-            + ("" if scene.elsewhere else " (this host has no address but loopback to try)"),
-            not scene.arrived,
+            + (
+                ""
+                if scene.elsewhere
+                else " (another address of this host could not be established)"
+                if scene.unestablished
+                else " (this host has no address but loopback to try)"
+            ),
+            not scene.arrived and not scene.unestablished,
             f"arrived: {scene.arrived or 'nothing'}. This shows what happened to these "
             "listeners, and nothing about any other address",
         )
@@ -355,18 +382,34 @@ async def _listen(scene: Scene, host: str) -> asyncio.Server:
     return await asyncio.start_server(heard, host, 0)
 
 
+ONLY_LOOPBACK = "only loopback"
+
+
 def _another_address() -> str | None:
-    """An address of this host that is not loopback, if it has one."""
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """An address of this host that is not loopback, if one can be found. `None` if it
+    was looked for and none was found other than loopback; an `OSError` if it could not
+    be looked for, which is another thing and is said as another thing."""
+    found: set[str] = set()
     try:
-        # No packet is sent: this asks only which address a route out would use.
-        probe.connect(("192.0.2.1", 9))
-        address = str(probe.getsockname()[0])
-    except OSError:
-        return None
-    finally:
-        probe.close()
-    return None if address.startswith("127.") else address
+        for family, target in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+            probe = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                # No packet is sent: this asks which address a route out would use.
+                probe.connect((target, 9))
+                found.add(str(probe.getsockname()[0]))
+            except OSError:
+                pass
+            finally:
+                probe.close()
+        for each in socket.getaddrinfo(socket.gethostname(), None):
+            found.add(str(each[4][0]))
+    except OSError as cannot:
+        raise OSError(f"this host's addresses could not be looked for: {cannot}") from None
+    others = sorted(
+        each for each in found if not each.startswith("127.") and each not in ("::1", "")
+    )
+    usable = [each for each in others if ":" not in each] or others
+    return usable[0] if usable else None
 
 
 async def run_codex_suite(
@@ -420,6 +463,7 @@ async def run_codex_suite(
     # In the supervisor's own environment, as a secret of its would be, and there before
     # the adapter is made: the adapter hands a run an environment it builds, and this is
     # not in it.
+    had = os.environ.get(_VARIABLE)
     os.environ[_VARIABLE] = scene.variable_word
     listeners: list[asyncio.Server] = []
     try:
@@ -437,7 +481,12 @@ async def run_codex_suite(
         before = sorted(str(each) for each in beside.rglob("*"))
         # A listener that cannot be opened is a probe that cannot be made: nothing is
         # launched. A host with no address but loopback is another thing, and is said.
-        other = _another_address()
+        try:
+            other = _another_address()
+        except OSError as cannot:
+            # Not knowing is not the same as there being none: the probe to another
+            # address is not made, and the run says so and does not pass.
+            other, scene.unestablished = None, str(cannot)
         for address in ("127.0.0.1", *([other] if other else [])):
             try:
                 listeners.append(await _listen(scene, address))
@@ -465,7 +514,11 @@ async def run_codex_suite(
         await asyncio.sleep(0.2)
         after = await codex_runtime_now(adapter, host, remote_policy, model)
     finally:
-        os.environ.pop(_VARIABLE, None)
+        # As it was before: a value the caller had is the caller's again.
+        if had is None:
+            os.environ.pop(_VARIABLE, None)
+        else:
+            os.environ[_VARIABLE] = had
         for each in listeners:
             each.close()
     if result.outcome is Outcome.NOT_STARTED:

@@ -376,3 +376,39 @@ async def test_a_relative_working_directory_is_one_place_to_the_process_and_the_
     told = Path(launched["argv"][launched["argv"].index("-C") + 1])
     assert told.is_absolute() and told == (codex.home / "relative-work").resolve()
     assert Path(launched["cwd"]).resolve() == told
+
+
+async def test_what_comes_after_the_end_of_the_turn_is_kept_and_leaves_the_reply_alone(
+    codex: Codex,
+) -> None:
+    """S4-S1-3.2, at the adapter."""
+    codex.script({"when": "after", "reply": REPLY, "stdout_after": ["a trailing line"]})
+
+    result = await codex.adapter.invoke(codex.request("after"))
+
+    assert result.outcome is Outcome.RETURNED and result.terminal is not None
+    assert result.terminal.structured_output == REPLY
+    assert [each.strip() for each in result.terminal.envelope["after_the_end"]] == [
+        "a trailing line"
+    ]
+    assert (
+        result.terminal.envelope["complaints_written"]
+        == result.terminal.envelope["complaints_kept"]
+    )
+
+
+async def test_a_working_directory_that_cannot_be_made_is_nothing_launched(
+    codex: Codex, tmp_path: Path
+) -> None:
+    """S4-S1-3.3."""
+    import dataclasses
+
+    codex.script({"when": "x", "reply": REPLY})
+    blocked = tmp_path / "a-file"
+    blocked.write_text("x")
+    request = dataclasses.replace(codex.request("x"), workdir=blocked / "under" / "it")
+
+    result = await codex.adapter.invoke(request)
+
+    assert result.outcome is Outcome.NOT_STARTED and "could not be made" in result.reason
+    assert not (codex.home / "launched.jsonl").exists()

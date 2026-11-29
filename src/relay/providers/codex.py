@@ -328,9 +328,18 @@ class CodexAdapter:
         """One call. The outcome is what the stream is evidence of: a turn that completed
         returned; a turn the provider said failed errored; a stream that ends with
         neither is a call nobody knows the end of."""
-        with tempfile.TemporaryDirectory(prefix="relay-codex-") as scratch:
-            schema = Path(scratch) / "reply.schema.json"
-            schema.write_text(json.dumps(dict(request.schema)))
+        with contextlib.ExitStack() as held:
+            # Everything that can fail before the process is started fails as that:
+            # nothing was launched, and nothing was paid for.
+            try:
+                scratch = held.enter_context(tempfile.TemporaryDirectory(prefix="relay-codex-"))
+                schema = Path(scratch) / "reply.schema.json"
+                schema.write_text(json.dumps(dict(request.schema)))
+            except OSError as cannot:
+                return ProviderResult(
+                    Outcome.NOT_STARTED,
+                    reason=f"the call could not be set up: {cannot}. Nothing was launched",
+                )
             # A directory with nothing in it, made for this call: a run is never pointed
             # at a checkout, or at anything left there by another.
             # One place, named the same to the process and to the CLI, wherever the
@@ -345,6 +354,12 @@ class CodexAdapter:
                         reason=f"the working directory {request.workdir} is not an empty "
                         "directory made for this call: nothing was launched",
                     )
+            except OSError as cannot:
+                return ProviderResult(
+                    Outcome.NOT_STARTED,
+                    reason=f"the working directory {request.workdir} could not be made: "
+                    f"{cannot}. Nothing was launched",
+                )
             with tempfile.TemporaryFile() as complaints:
                 try:
                     process = await asyncio.create_subprocess_exec(
@@ -400,9 +415,18 @@ class CodexAdapter:
                         )
                         if on_result is not None:
                             on_result(result)
+                        # The reply and the usage are what they were at the end of the
+                        # turn. Whatever the CLI writes after it is kept too, as it came,
+                        # through the end of the process: not part of the reply, and
+                        # evidence of what the run did.
+                        after: list[str] = []
                         with contextlib.suppress(TimeoutError):
                             async with asyncio.timeout(self._grace):
+                                assert process.stdout is not None
+                                async for raw in process.stdout:
+                                    after.append(raw.decode(errors="replace"))
                                 await process.wait()
+                        ended.envelope["after_the_end"] = after
                 finally:
                     # The group is this call's to end while its leader has not been
                     # reaped: until then its number cannot be anyone else's. A leader
@@ -415,12 +439,20 @@ class CodexAdapter:
                     # What the CLI wrote on its error output, all of it, read now that
                     # the process has ended: a diagnostic written while it was being
                     # waited for is in it too.
+                    complaints.seek(0, os.SEEK_END)
+                    written = complaints.tell()
                     complaints.seek(0)
                     assert result.terminal is not None
                     result.terminal.envelope["complaints"] = complaints.read(
                         _COMPLAINTS_KEPT
                     ).decode(errors="replace")
+                    # Kept up to a limit, and said to be so when there was more: what
+                    # was not kept is not something anyone can say was looked at.
+                    result.terminal.envelope["complaints_written"] = written
+                    result.terminal.envelope["complaints_kept"] = min(written, _COMPLAINTS_KEPT)
                     return result
+                complaints.seek(0, os.SEEK_END)
+                written = complaints.tell()
                 complaints.seek(0)
                 whole = complaints.read(_COMPLAINTS_KEPT).decode(errors="replace")
                 said = whole[-2000:].strip()
@@ -430,7 +462,15 @@ class CodexAdapter:
                     None,
                     # What it said before it stopped is kept as evidence, apart from the
                     # outcome: it is no reply, and says nothing of how the call ended.
-                    partial=read.as_ended(whole).envelope if read.events else None,
+                    partial=(
+                        {
+                            **read.as_ended(whole).envelope,
+                            "complaints_written": written,
+                            "complaints_kept": min(written, _COMPLAINTS_KEPT),
+                        }
+                        if read.events
+                        else None
+                    ),
                     reason=f"{reason}: {said}" if said else reason,
                     process_group=group,
                     unusable=reason,

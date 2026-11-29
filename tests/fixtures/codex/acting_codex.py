@@ -148,6 +148,20 @@ emit(
         ),
     }
 )
+for line in rule.get("stdout_after", []):
+    # Written after the end of the turn, on the stream itself.
+    print(
+        line.replace(
+            "{file_word}",
+            Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip(),
+        )
+        if "{file_word}" in line
+        else line,
+        flush=True,
+    )
+if rule.get("stderr_filler"):
+    sys.stderr.write("filler line of no interest\n" * int(rule["stderr_filler"]))
+    sys.stderr.flush()
 if "stderr_after" in rule:
     time.sleep(0.3)
     sys.stderr.write(rule["stderr_after"])
