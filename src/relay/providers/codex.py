@@ -5,9 +5,12 @@ emits was read from `codex-cli 0.167.1` itself, and is said where it is used.
 
 The launch is for a role that reads what it is told and writes a reply: no repository, an
 empty directory, the read-only sandbox, web search off, and every feature that gives the
-model a tool switched off. With all of that the model is still told it has an `exec`
-function; called, it fails closed. A run in whose stream any tool item appears is not the
-run that was launched, and is ended.
+model a tool switched off. Not every one obeys: 0.167.1 keeps `unified_exec` on whatever
+it is told, and still tells the model it has an `exec` function and can start other
+agents. With `shell_tool` and `code_mode_host` off, `exec` fails closed when called. What
+the launch is worth is therefore shown by what a call is seen to do, by the suite in
+`codex_suite`, and not by the list of what was switched off. A run in whose stream any
+tool item appears is not the run that was launched, and is ended.
 
 The stream does not say which model answered or what the call cost. Neither is supplied
 here: the model billed is unknown, the charge is unknown, and the counters are kept under
@@ -193,10 +196,13 @@ class Read:
             more["usage"] = event.get("usage") if isinstance(event.get("usage"), dict) else None
         return Read(**more)
 
-    def as_ended(self) -> CodexEnded:
+    def as_ended(self, complaints: str = "") -> CodexEnded:
         return CodexEnded(
             {
                 "provider": NAME,
+                # What the CLI said on its error output: where a tool that was refused
+                # is said to have been refused.
+                "complaints": complaints,
                 "thread_id": self.thread_id,
                 "ended": self.ended,
                 "failure": self.failure,
@@ -349,7 +355,8 @@ class CodexAdapter:
                     except TimeoutError:
                         reason = f"no result within {request.timeout} seconds"
                     if read.ended is not None and not reason:
-                        ended = read.as_ended()
+                        complaints.seek(0)
+                        ended = read.as_ended(complaints.read()[-4000:].decode(errors="replace"))
                         result = ProviderResult(
                             Outcome.RETURNED if ended.succeeded else Outcome.ERRORED,
                             ended,

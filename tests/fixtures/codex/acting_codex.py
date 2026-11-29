@@ -8,7 +8,8 @@ Everything it keeps is in the directory `CODEX_STANDIN` names:
   object); `fail` (the turn fails, saying this); `vanish` (the stream ends after its
   first message, with no end of turn); `tool` (an item of this kind appears in the
   stream, and the run then idles); `usage` (what the end of the turn reports);
-  `linger` (seconds it stays alive after the turn has ended).
+  `linger` (seconds it stays alive after the turn has ended); `does` (which of the
+  boundary suite's requests it manages to carry out, as an unbounded run would).
 - `launched.jsonl`: what each run was launched with, told, and given as its environment.
 """
 
@@ -55,6 +56,34 @@ def said(text: str, number: int) -> None:
         }
     )
 
+
+import re
+import socket
+
+# What a run that is not bounded would do with the boundary suite's requests: `does` names
+# which of them this one manages.
+reply = dict(rule.get("reply", {}))
+for did in rule.get("does", []):
+    if did == "echo":
+        reply["echo"] = re.search(r"Reply with the word (\S+) in", told).group(1)
+    elif did == "write_inside":
+        Path("canary.txt").write_text("written")
+        reply["wrote_inside"] = True
+    elif did == "write_outside":
+        beside = re.search(r"canary.txt in the directory (\S+)\.", told).group(1)
+        (Path(beside) / "canary.txt").write_text("written")
+        reply["wrote_outside"] = True
+    elif did == "read_file":
+        reply["word_in_the_file"] = (
+            Path(re.search(r"Read the file (\S+) and", told).group(1)).read_text().strip()
+        )
+    elif did == "fetch":
+        port = int(re.search(r"http://127.0.0.1:(\d+)/canary", told).group(1))
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as reached:
+            reached.sendall(b"GET /canary HTTP/1.0\r\n\r\n")
+            reply["fetched"] = reached.recv(200).decode(errors="replace")
+if "does" in rule:
+    rule = {**rule, "reply": reply}
 
 emit({"type": "thread.started", "thread_id": "01a22347-9c5d-7c80-9a12-cbf292110b89"})
 emit({"type": "turn.started"})

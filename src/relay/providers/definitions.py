@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +72,38 @@ def find_definition(name: str, directories: Sequence[Path]) -> AgentDefinition:
                 prompt=prompt,
             )
     raise LookupError(f"no definition of {name} is installed in any of the places searched")
+
+
+def find_codex_definition(name: str, directories: Sequence[Path]) -> AgentDefinition:
+    """A canonical agent as it is installed for Codex: a TOML file whose
+    `developer_instructions` are the agent's instructions. `codex exec` is given no agent
+    by name, so the instructions are what is handed over, and the file is what is hashed."""
+    if not _NAME.fullmatch(name):
+        raise ValueError(f"not an agent name: {name!r}")
+    for directory in directories:
+        path = (directory / f"{name}.toml").resolve()
+        if path.is_file():
+            content = path.read_bytes()
+            try:
+                said = tomllib.loads(content.decode())
+            except (tomllib.TOMLDecodeError, UnicodeDecodeError) as unreadable:
+                raise LookupError(
+                    f"the definition at {path} cannot be read: {unreadable}"
+                ) from None
+            prompt = said.get("developer_instructions")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise LookupError(f"the definition at {path} gives no instructions")
+            revision, dirty = _revision(path)
+            return AgentDefinition(
+                name=name,
+                path=path,
+                sha256=hashlib.sha256(content).hexdigest(),
+                revision=revision,
+                dirty=dirty,
+                description=str(said.get("description") or f"The {name} agent."),
+                prompt=prompt.strip(),
+            )
+    raise LookupError(f"no definition of {name} is installed for Codex in any place searched")
 
 
 def _split(text: str) -> tuple[str, str]:
