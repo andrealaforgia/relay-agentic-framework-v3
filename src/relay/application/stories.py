@@ -436,6 +436,11 @@ class Stories:
                 await _record(connection, action, receipt)
                 return receipt
             await _close_gate(connection, gate, "decided", outcome)
+            reviewed = (
+                await exchanges.of_gate(connection, gate["gate_id"])
+                if gate["kind"] == "roadmap" and outcome == "approved"
+                else None
+            )
             if gate["kind"] == "story":
                 assert story is not None
                 await _settle_story(connection, story, outcome)
@@ -460,7 +465,9 @@ class Stories:
             )
             await release_next(connection, project_id)
             await evaluate_completion(connection, project_id, located["feature_id"])
-            receipt = Receipt("effective", outcome)
+            # An approval of a reviewed roadmap names the material it approved, as the
+            # gate showed it; its replay names it too (S4-S2-2.9).
+            receipt = Receipt("effective", outcome, reviewed["gate_material"] if reviewed else None)
             await _record(connection, action, receipt)
             return receipt
 
@@ -947,6 +954,16 @@ async def _open_roadmap_gate(
         )
     ).fetchone()
     commission = row["submitted_for"] if row else None
+    if commission is not None and await _awaiting_its_author(
+        connection, project_id, feature["feature_id"], revision
+    ):
+        # S4-S2-2.3: a proposal whose basis moved is presented to nobody, counterpart or
+        # person, until its author has reconfirmed it, which moves it onto the basis.
+        under_review = await exchanges.exchange_of(
+            connection, project_id, feature["feature_id"], commission
+        )
+        if under_review is not None:
+            return uuid.UUID(str(under_review["exchange_id"]))
     held = await exchanges.present(
         connection, project_id, feature["feature_id"], revision, material, commission
     )
@@ -1026,14 +1043,24 @@ async def counterpart_replied(
         raise ActionRefused(f"there is no round {round_id}")
     project_id, feature_id = located["project_id"], located["feature_id"]
     await lock_gate(connection, project_id, exclusive=True)
+    _, waiting = await _revisions_of(connection, project_id, feature_id)
+    if waiting is not None and await _awaiting_its_author(
+        connection, project_id, feature_id, waiting
+    ):
+        # S4-S2-2.2: written about material on a basis that has moved since. What it
+        # says is kept, of what it reviewed, and none of it disposes of anything: not a
+        # finding, not a request. The round is spent.
+        await exchanges.keep_as_evidence(connection, round_id, reply)
+        return {
+            "applied": False,
+            "next": "nothing yet: the proposal waits for its author to reconfirm it",
+        }
     done = await exchanges.record_reply(connection, round_id, reply)
     if not done.get("applied") or done["next"] == "analyst":
         return done
     _, proposed = await _revisions_of(connection, project_id, feature_id)
     if proposed is None:
         return {**done, "next": "nothing: the proposal is no longer waiting"}
-    if await _awaiting_its_author(connection, project_id, feature_id, proposed):
-        return {**done, "next": "nothing yet: the proposal waits for its author to reconfirm it"}
     feature = await _locked_feature(connection, project_id, feature_id)
     basis = await feature_basis(connection, project_id, feature_id)
     material = await _roadmap_material(connection, project_id, feature, proposed)
@@ -1126,6 +1153,10 @@ async def _require_commission(
     row = await (
         await connection.execute(
             "SELECT 1 FROM assignments a WHERE a.assignment_id = %s AND a.project_id = %s "
+            # Not spent: no proposal it was published for has been approved or sent back.
+            # Sent back, what was open is the successor work's to answer (S4-S2-2.1).
+            "AND NOT EXISTS (SELECT 1 FROM roadmaps r WHERE r.submitted_for = a.assignment_id "
+            "AND r.state IN ('approved', 'sent_back')) "
             "AND a.feature_id = %s AND (a.kind = ANY(%s) OR EXISTS (SELECT 1 FROM "
             "exchange_rounds r JOIN exchanges e USING (exchange_id) WHERE r.response_by = "
             "a.assignment_id AND e.project_id = a.project_id AND e.feature_id = a.feature_id))",
@@ -1134,8 +1165,9 @@ async def _require_commission(
     ).fetchone()
     if row is None:
         raise ActionRefused(
-            f"{work} is not work of {feature_id} that a roadmap is published for: its own "
-            "plan, revision or correction, or the response owed in its review"
+            f"{work} is not work of {feature_id} that a roadmap is published for now: its own "
+            "plan, revision or correction, or the response owed in its review, and not work "
+            "whose proposal was already approved or sent back"
         )
 
 
@@ -1993,12 +2025,16 @@ def _digest(manifest: dict[str, Any]) -> str:
 async def _recorded(connection: Connection, action: HumanAction) -> tuple[str, Receipt] | None:
     row = await (
         await connection.execute(
-            "SELECT digest, disposition, outcome FROM human_actions "
+            "SELECT digest, disposition, outcome, material FROM human_actions "
             "WHERE principal = %s AND request_id = %s",
             (action.principal.identity, action.request_id),
         )
     ).fetchone()
-    return (row["digest"], Receipt(row["disposition"], row["outcome"])) if row else None
+    return (
+        (row["digest"], Receipt(row["disposition"], row["outcome"], row["material"]))
+        if row
+        else None
+    )
 
 
 async def _record(connection: Connection, action: HumanAction, receipt: Receipt) -> None:
@@ -2008,7 +2044,8 @@ async def _record(connection: Connection, action: HumanAction, receipt: Receipt)
     stored = await (
         await connection.execute(
             "INSERT INTO human_actions (principal, request_id, target, action, payload, digest, "
-            "disposition, outcome, confirmed) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "disposition, outcome, confirmed, material) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
             "ON CONFLICT (principal, request_id) DO NOTHING RETURNING request_id",
             (
                 action.principal.identity,
@@ -2022,6 +2059,7 @@ async def _record(connection: Connection, action: HumanAction, receipt: Receipt)
                 # How the person was known to be the Product Owner, read here, in the
                 # transaction that decides: it refuses a passphrase changed since.
                 Jsonb(confirmed) if (confirmed := await confirmation_in(connection)) else None,
+                receipt.material,
             ),
         )
     ).fetchone()

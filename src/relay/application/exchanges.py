@@ -257,9 +257,9 @@ async def _carry_on(connection: Connection, old: uuid.UUID, new: uuid.UUID) -> N
     )
     await connection.execute(
         "INSERT INTO exchange_requests (request_id, exchange_id, raised_in, inherited_of, "
-        "asked, state, answer) SELECT gen_random_uuid(), %s, %s, coalesce(inherited_of, "
-        "request_id), asked, state, answer FROM exchange_requests WHERE exchange_id = %s "
-        "AND state IN ('unanswered', 'answered')",
+        "asked, state, answer, history) SELECT gen_random_uuid(), %s, %s, "
+        "coalesce(inherited_of, request_id), asked, state, answer, history "
+        "FROM exchange_requests WHERE exchange_id = %s AND state IN ('unanswered', 'answered')",
         (new, anchor, old),
     )
     await connection.execute(
@@ -304,6 +304,11 @@ async def present(
     None: open the gate as it always opened, with nothing of an exchange. Otherwise what
     to do: `{"held": round_id}`, the counterpart owes a round; or `{"gate": review}`,
     open the gate with this review beside the material."""
+    if commission is None:
+        # Published for no work, which is allowed only while no counterpart reviews
+        # roadmaps and nothing is carried on: it was not reviewed then, and is not taken
+        # into a review later by being presented again (S4-S2-2.6).
+        return None
     exchange = await exchange_of(connection, project_id, feature_id, commission)
     if exchange is None:
         policy = await policy_in(connection)
@@ -362,7 +367,15 @@ async def _next(
             },
         )
         return {"held": round_id}
-    # No round left, or none to have: the gate opens, as what it is.
+    # No round left, or none to have: the gate opens, as what it is. Except that a
+    # required review never reaches a gate unreviewed: with no reply on record, it waits
+    # for a counterpart or for the Product Owner to go on without (S4-S2-2.4).
+    if exchange["policy"] == "required" and not await _ever_replied(connection, exchange):
+        await connection.execute(
+            "UPDATE exchanges SET state = 'waiting' WHERE exchange_id = %s",
+            (exchange["exchange_id"],),
+        )
+        return {"held": exchange["exchange_id"]}
     return {"gate": await _review(connection, exchange, digest, material=material)}
 
 
@@ -540,7 +553,11 @@ def _reply_problem(
         return "the reply gives exactly one verdict on each finding that was outstanding"
     if not all(each.get("verdict") in ("resolved", "stands") for each in verdicts):
         return "a verdict on a finding is resolved or stands"
-    if not all(isinstance(each, str) for each in repeats) or not set(repeats) <= set(answered):
+    if (
+        not all(isinstance(each, str) for each in repeats)
+        or not set(repeats) <= set(answered)
+        or len(set(repeats)) != len(repeats)
+    ):
         return "what is asked again is a request that was answered, named by its identity"
     stands = any(each["verdict"] == "stands" for each in verdicts)
     blocking = [each for each in findings if each["blocking"]]
@@ -556,6 +573,36 @@ def _reply_problem(
     if disposition == "REQUEST_INFORMATION" and (findings or not (asks or repeats)):
         return "a request for information asks something, and gives no verdict of its own"
     return None
+
+
+async def keep_as_evidence(
+    connection: Connection, round_id: uuid.UUID, reply: Mapping[str, Any]
+) -> None:
+    """A reply about material that is no longer what would be shown: what the counterpart
+    said is kept on its round, with the digest it is of, and none of its verdicts disposes
+    of anything (S4-S2-2.2). The round has been spent."""
+    turn = await (
+        await connection.execute(
+            "SELECT state, digest FROM exchange_rounds WHERE round_id = %s FOR UPDATE",
+            (round_id,),
+        )
+    ).fetchone()
+    if turn is None:
+        raise ActionRefused(f"there is no round {round_id}")
+    # A disposition of the material it was asked about, said plainly, is on record as
+    # what the counterpart said of that material: the exchange was reviewed. Nothing of
+    # it is applied.
+    said = reply.get("disposition")
+    of_it = (
+        turn["state"] == "owed" and said in DISPOSITIONS and reply.get("reviewed") == turn["digest"]
+    )
+    await connection.execute(
+        "UPDATE exchange_rounds SET late_reply = coalesce(late_reply, %s), "
+        "reply = CASE WHEN %s THEN %s ELSE reply END, "
+        "disposition = CASE WHEN %s THEN %s ELSE disposition END, "
+        "state = CASE WHEN state = 'owed' THEN 'abandoned' ELSE state END WHERE round_id = %s",
+        (Jsonb(dict(reply)), of_it, Jsonb(dict(reply)), of_it, said if of_it else None, round_id),
+    )
 
 
 async def record_reply(
@@ -692,18 +739,16 @@ async def _agreed(
             "SELECT EXISTS (SELECT 1 FROM exchange_findings WHERE exchange_id = %s "
             "AND state = 'outstanding') AS blocked, EXISTS (SELECT 1 FROM exchange_requests "
             "WHERE exchange_id = %s AND state IN ('unanswered', 'answered')) AS asked, "
-            # Only a question that is the exchange's own (S4-S2-1.10): one the Analyst put
-            # to the Product Owner about the whole feature while the exchange went on. A
-            # question about a story being delivered is no part of it.
-            "EXISTS (SELECT 1 FROM questions WHERE project_id = %s AND feature_id = %s "
-            "AND state = 'open' AND scope_story = '' AND asked_by LIKE 'analyst@%%' "
-            "AND asked_at >= %s) AS questioned",
+            # Only a question that is the exchange's own (S4-S2-2.8): one asked for the
+            # work that commissioned the proposal or that owes a response in its review.
+            "EXISTS (SELECT 1 FROM questions q WHERE q.state = 'open' AND (q.asked_for = %s "
+            "OR q.asked_for IN (SELECT response_by FROM exchange_rounds "
+            "WHERE exchange_id = %s AND response_by IS NOT NULL))) AS questioned",
             (
                 exchange["exchange_id"],
                 exchange["exchange_id"],
-                exchange["project_id"],
-                exchange["feature_id"],
-                exchange["started_at"],
+                exchange["commission"],
+                exchange["exchange_id"],
             ),
         )
     ).fetchone()

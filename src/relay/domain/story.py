@@ -232,6 +232,9 @@ def next_story_to_release(
 class Receipt:
     disposition: str
     outcome: str
+    # For an approval of a reviewed roadmap: the digest of the material approved, as the
+    # gate showed it. None for everything else.
+    material: str | None = None
 
 
 @dataclass(frozen=True)

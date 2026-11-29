@@ -73,6 +73,7 @@ SHIPPED = {
     "0024_every_turn_has_a_deadline.sql": "35464ce37865c677df0093e2a4c5516ef1aae53200a3e93d948d428acee22021",
     "0025_exchanges.sql": "33d674be74d2f2d4f2ec38b8153780c429aa0d8936d09f41f18f5081c3d7a01d",
     "0026_exchanges_retired.sql": "4f733bbbad82ae6b2ed7c71fda02aab83d2f8abd4bb8beb7136dd82b44b87c64",
+    "0027_exchanges_of_cancelled_features.sql": "e3bf01fa978bf959b32898f048837dba40c1d9cee8e193c42d64f134d6c0b505",
 }
 
 
@@ -439,6 +440,78 @@ async def test_a_turn_left_open_by_the_build_before_deadlines_is_recovered_after
                 )
             after = (await live_usage(pool, "vat"))["by_role"]["interpreter"]
             assert after["calls_whose_end_is_not_known"] == 2  # and it is given up on in turn
+    finally:
+        async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+            await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')
+
+
+async def test_an_exchange_of_a_feature_cancelled_before_upgrade_is_retired(
+    namespace: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S2-2.5: cancelled under the build with `0026`, whose cancellation did not
+    retire exchanges, with a round still owed. After upgrade the exchange is retired and
+    the round abandoned, and the feature's other exchange, of a feature still open, is not."""
+    from importlib import resources
+
+    from relay.persistence import database as database_module
+    from relay.persistence.database import open_pool
+    from tests.integration.conftest import DATABASE_URL
+
+    real = resources.files("relay.persistence") / "migrations"
+    then = tmp_path / "persistence" / "migrations"
+    then.mkdir(parents=True)
+    for script in real.iterdir():
+        if script.name.endswith(".sql") and script.name < "0027":
+            (then / script.name).write_bytes(script.read_bytes())
+
+    class ThatBuild:
+        @staticmethod
+        def files(_: str) -> Path:
+            return tmp_path / "persistence"
+
+    async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
+        await connection.execute(f'CREATE SCHEMA "{namespace}"')
+    try:
+        async with open_pool(DATABASE_URL, schema=namespace) as pool:
+            with monkeypatch.context() as that:
+                that.setattr(database_module, "resources", ThatBuild)
+                await migrate(pool)
+            async with pool.connection() as connection:
+                await connection.execute(
+                    "INSERT INTO projects (project_id, repository, trunk) VALUES ('vat', 'r', 'main')"
+                )
+                for feature, closed in (("F1", "cancelled"), ("F2", None)):
+                    await connection.execute(
+                        "INSERT INTO features (project_id, feature_id, problem, state, closed_by) "
+                        "VALUES ('vat', %s, 'p', 'planning', %s)",
+                        (feature, closed),
+                    )
+                    await connection.execute(
+                        "INSERT INTO exchanges (exchange_id, project_id, feature_id, policy, "
+                        "provider, model, cap, allowance) VALUES (gen_random_uuid(), 'vat', %s, "
+                        "'best_effort', 'codex', 'm', 4, 4)",
+                        (feature,),
+                    )
+                    await connection.execute(
+                        "INSERT INTO exchange_rounds (round_id, exchange_id, number, "
+                        "roadmap_revision, material, digest) SELECT gen_random_uuid(), "
+                        "exchange_id, 1, 1, '{}'::jsonb, 'd' FROM exchanges WHERE feature_id = %s",
+                        (feature,),
+                    )
+
+            assert "0027_exchanges_of_cancelled_features.sql" in await migrate(pool)
+
+            async with pool.connection() as connection:
+                rows = await (
+                    await connection.execute(
+                        "SELECT e.feature_id, e.state, r.state AS round FROM exchanges e "
+                        "JOIN exchange_rounds r USING (exchange_id) ORDER BY e.feature_id"
+                    )
+                ).fetchall()
+            assert [(each["feature_id"], each["state"], each["round"]) for each in rows] == [
+                ("F1", "retired", "abandoned"),
+                ("F2", "open", "owed"),
+            ]
     finally:
         async with open_pool(DATABASE_URL) as admin, admin.connection() as connection:
             await connection.execute(f'DROP SCHEMA "{namespace}" CASCADE')
