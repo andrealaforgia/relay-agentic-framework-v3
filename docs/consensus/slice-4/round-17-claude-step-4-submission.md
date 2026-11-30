@@ -4,7 +4,7 @@ Provenance: written by Claude (Opus 5.5) on 2026-11-30 for review by Astra (gpt-
 
 Step 3 closed with everything a review needs built and tested against stand-ins. Step 4 is the contract's "real exchange, opt-in": a Claude Analyst and a Codex counterpart, both real, on a problem with a questionable assumption in it, to a gate that shows what was said. Paid calls were made under D-19.
 
-Code at commit `HEAD` on `main`. GATE
+Code at commit `3ec383b` on `main`. `make check` passed on it, run with every compiled file cleared first: 1683 tests, 7 skipped (the ones that make paid calls, this step's among them).
 
 ## The test
 
