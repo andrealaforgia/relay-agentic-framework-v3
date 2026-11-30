@@ -115,6 +115,7 @@ class CounterpartTask:
         self._definitions = definitions
         self._host = host
         self._timeout = timeout
+        self._worker_id: uuid.UUID | None = None
 
     async def prepare(
         self, assignment: Mapping[str, Any], grant: uuid.UUID, last_problem: str | None
@@ -175,13 +176,19 @@ class CounterpartTask:
             await self._unable(exchange_id, why)
             raise ActionRefused(why) from None
 
+    def serving_as(self, worker_id: uuid.UUID) -> None:
+        """The worker this task prepares calls for: what it cannot do is said of it."""
+        self._worker_id = worker_id
+
     async def _unable(self, exchange_id: uuid.UUID, why: str) -> None:
+        if self._worker_id is None:
+            return  # prepared by no worker: nobody to say it of
         async with self._pool.connection() as connection, connection.transaction():
             await connection.execute(
-                "INSERT INTO counterpart_unable (exchange_id, host, reason) VALUES "
-                "(%s, %s, %s) ON CONFLICT (exchange_id, host) DO UPDATE SET "
+                "INSERT INTO counterpart_unable (exchange_id, host, worker_id, reason) VALUES "
+                "(%s, %s, %s, %s) ON CONFLICT (exchange_id, worker_id) DO UPDATE SET "
                 "reason = excluded.reason, recorded_at = clock_timestamp()",
-                (exchange_id, self._host, why),
+                (exchange_id, self._host, self._worker_id, why),
             )
 
     async def cannot_serve(self, assignment: Mapping[str, Any], why: str) -> None:
@@ -380,8 +387,8 @@ class ResponseTask(RoadmapTask):
             ).fetchall(),
             "requests": await (
                 await connection.execute(
-                    "SELECT request_id, asked FROM exchange_requests WHERE exchange_id = %s "
-                    "AND state = 'unanswered' ORDER BY request_id",
+                    "SELECT request_id, asked, history FROM exchange_requests "
+                    "WHERE exchange_id = %s AND state = 'unanswered' ORDER BY request_id",
                     (turn["exchange_id"],),
                 )
             ).fetchall(),
@@ -430,7 +437,16 @@ class ResponseTask(RoadmapTask):
                 lines.append(f"      proposed resolution: {each['resolution']}")
         if turn["requests"]:
             lines += ["", "What the counterpart asks: answer each, by its identity."]
-            lines += [f"  {each['request_id']}: {each['asked']}" for each in turn["requests"]]
+            for each in turn["requests"]:
+                lines.append(f"  {each['request_id']}: {each['asked']}")
+                # Asked again: what was answered before, and that it did not answer
+                # (S4-S3A-3.7).
+                lines += [
+                    f"      you answered before: {earlier.get('answer')}; the counterpart saw "
+                    f"that in round {earlier.get('seen_in_round')} and asked again"
+                    for earlier in (each["history"] or [])
+                    if isinstance(earlier, dict)
+                ]
         lines += [
             "",
             (
@@ -503,11 +519,17 @@ class ResponseTask(RoadmapTask):
             ).fetchone()
             assert reviewed is not None and feature is not None and proposed is not None
             revised = await _roadmap_material(connection, work["project_id"], feature, proposed)
-            if accepted and revised["stories"] == reviewed["material"]["stories"]:
+            # What the counterpart will review: the stories and the decisions in force, an
+            # assumption the response records among them (S4-S3A-3.6).
+            if accepted and all(
+                revised.get(part) == reviewed["material"].get(part)
+                for part in ("stories", "decisions")
+            ):
                 # A finding accepted is answered by a proposal that changes: the same
                 # stories again answer nothing (S4-S3A-2.9). Refused, and nothing of it
                 # stays.
                 raise ActionRefused(
                     "a finding accepted is answered by a revision that changes the proposal, "
-                    "and this one proposes the same stories as the one reviewed"
+                    "and this one proposes the same stories, under the same decisions, as the "
+                    "one reviewed"
                 )

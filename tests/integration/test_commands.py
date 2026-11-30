@@ -164,3 +164,35 @@ async def test_an_address_given_and_then_given_again_leaves_no_secret_in_the_jou
     assert secret not in file.read_text() and str(tmp_path / "remote.git") in file.read_text()
     assert secret not in with_no_terminal(["requests"], shell, here).printed
     assert secret not in enrolled.printed + enrolled.shown
+
+
+async def test_a_counterpart_host_states_its_own_policy_and_its_request_is_replayed(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """S4-S3A-3.1: on a fresh installation, from that host, with the passphrase; read back
+    as its first revision; and the same request sent again asks for nothing."""
+    from relay.providers.codex_suite import host_identity
+
+    here = checkout_of(tmp_path / "remote.git", tmp_path / "vat")
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, here).code == 0
+    on_the_host = {**shell, "RELAY_STATE": str(tmp_path / "host-state")}
+
+    stated = at_a_terminal(
+        ["policy", "state", "none applies here", "--counterpart-host"], [PASSPHRASE],
+        on_the_host, here,
+    )  # fmt: skip
+
+    assert stated.code == 0, stated.printed + stated.shown
+    assert "revision 1" in stated.printed
+    host = host_identity(tmp_path / "host-state")
+    policy = await authority.policy_of(database, host)
+    assert policy is not None and (policy.revision, policy.statement) == (1, "none applies here")
+    assert await authority.policy_of(database) is None  # the installation's is not stated
+    handle = stated.printed.split()[1]
+    again = with_no_terminal(
+        ["policy", "state", "none applies here", "--counterpart-host", "--request-id", handle],
+        on_the_host, here,
+    )  # fmt: skip
+    assert again.code == 0 and "as on record" in again.printed, again.printed
+    shown = at_a_terminal(["policy", "show", "--counterpart-host"], [], on_the_host, here)
+    assert "none applies here" in shown.printed

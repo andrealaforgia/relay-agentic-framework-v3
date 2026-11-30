@@ -465,16 +465,18 @@ async def test_a_host_that_cannot_prepare_the_call_hands_it_back_and_says_why(
 async def test_a_host_that_prepares_the_call_is_cleared_of_having_been_unable(
     reviewing: Reviewing,
 ) -> None:
+    """What a worker said it could not do for an exchange is cleared where it is next
+    admitted a call of it, in that transaction."""
     await reviewing.with_counterpart()
     await reviewing.propose(STANDARD_RATE)
     [exchange] = await reviewing.world.column("SELECT exchange_id FROM exchanges")
+    worker = await reviewing.counterpart(Counterpart(accepting), "host-b")
     async with reviewing.db.connection() as connection:
         await connection.execute(
-            "INSERT INTO counterpart_unable (exchange_id, host, reason) VALUES (%s, 'host-b', "
-            "'its definition was gone')",
-            (exchange,),
+            "INSERT INTO counterpart_unable (exchange_id, host, worker_id, reason) VALUES "
+            "(%s, 'host-b', %s, 'its definition was gone')",
+            (exchange, reviewing.sessions[-1].worker_id),
         )
-    worker = await reviewing.counterpart(Counterpart(accepting), "host-b")
 
     assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
 
@@ -1152,3 +1154,180 @@ async def test_an_accepted_finding_is_not_answered_by_the_same_stories_again(
     assert await reviewing.world.column("SELECT state FROM exchange_rounds") == ["replied"]
     reasons = await reviewing.world.column("SELECT reason FROM invocations WHERE role = 'analyst'")
     assert reasons and all("the same stories" in str(each) for each in reasons)
+
+
+# Astra's third review of step 3a.
+
+
+async def test_a_host_statement_made_by_the_build_before_is_replayed_and_answers_nothing_else(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-3.2: the build before kept host H's statement S as the installation's
+    "H: S", in its handle and its receipt."""
+    from relay.application import authority
+    from relay.application.authority import _digest
+
+    secret = "a passphrase of length"
+    await authority.set_first(reviewing.db, secret)
+    made = await authority.state_policy(reviewing.db, secret, "S", "ops", host="H")
+    async with reviewing.db.connection() as connection:
+        await connection.execute(
+            "INSERT INTO request_handles (request_id, action, asked) VALUES ('old', 'policy', %s)",
+            (_digest("H: S"),),
+        )
+        await connection.execute(
+            "INSERT INTO installation_receipts (request_id, installation, action, asked, outcome) "
+            "SELECT 'old', installation_id, 'policy', %s, %s FROM installation",
+            (_digest("H: S"), Jsonb({"statement": "S", "stated_by": "ops", "revision": 1})),
+        )
+
+    await authority.take_handle(reviewing.db, "old", *authority.policy_of_host("H", "S"))
+    again = await authority.state_policy(reviewing.db, secret, "S", "ops", "old", host="H")
+    assert again.revision == made.revision == 1
+    with pytest.raises(authority.Refused, match="was for something else"):
+        await authority.state_policy(reviewing.db, secret, "H: S", "ops", "old")
+
+
+async def test_one_workers_missing_pass_is_not_another_workers_of_the_same_host(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-3.3: A and B share a host; A is refused first for want of a pass of its own
+    runtime; the control plane runs; B, which has one, serves the round."""
+    await reviewing.with_counterpart(patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    a = await reviewing.counterpart(Counterpart(accepting), "host-b")
+    a._boundaries = SeenToHold()
+    a._boundaries.holding = False
+    b = await reviewing.counterpart(Counterpart(accepting), "host-b")
+
+    assert (await a.carry_out(await reviewing.work("counterpart"))).startswith(
+        "refused: the bounds"
+    )
+    await reviewing.control_plane()
+
+    assert await reviewing.rows("SELECT * FROM gates") == []
+    assert await b.carry_out(await reviewing.work("counterpart")) == "applied"
+
+
+async def test_a_statement_not_yet_read_is_not_said_to_be_missing(reviewing: Reviewing) -> None:
+    """S4-S3A-3.4: the statement is on record and this worker has not read it (a failed
+    read, say): refused, and nothing is said of the host."""
+    from relay.application import authority
+    from relay.runtime import stated_policy
+
+    secret = "a passphrase of length"
+    await authority.set_first(reviewing.db, secret)
+    await authority.state_policy(reviewing.db, secret, "none on B", "ops", host="host-b")
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+
+    async def stated(connection: Any) -> str | None:
+        return await stated_policy(connection, "host-b")
+
+    worker = Worker(
+        await reviewing.session("counterpart", "host-b"), reviewing.world.claims,
+        reviewing.invocations, Counterpart(accepting),
+        {"counterpart": reviewing.counterpart_task("host-b")}, SeenToHold(), lambda: RUNTIME,
+        stated=stated, runtime_for=lambda call: {**RUNTIME, "remote_policy": ""},
+    )  # fmt: skip
+
+    left = await worker.carry_out(await reviewing.work("counterpart"))
+
+    assert left == "refused: the statement of policy has not been read here yet"
+    assert await reviewing.rows("SELECT * FROM counterpart_unable") == []
+
+
+async def test_a_call_that_cannot_be_started_here_is_said_of_its_worker(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-3.5: admitted, and the CLI's own setup fails, every time. The worker is said
+    unable, so the review reaches the policy's outcome, with nothing launched."""
+    await reviewing.with_counterpart("required", patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    full = ProviderResult(Outcome.NOT_STARTED, reason="the call could not be set up: disk full")
+    worker = await reviewing.counterpart(Counterpart(full), "host-b")
+
+    await worker.carry_out(await reviewing.work("counterpart"))
+    await reviewing.control_plane()
+
+    [said] = await reviewing.rows(
+        "SELECT payload FROM events WHERE event_type = 'exchange.counterpart_unavailable'"
+    )
+    assert "disk full" in said["payload"]["why"]
+    assert await reviewing.world.column("SELECT state FROM exchanges") == ["waiting"]
+
+
+async def test_an_accepted_finding_answered_by_an_assumption_the_proposal_rests_on_is_a_change(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-3.6: the stories stay as they were; the response records the assumption the
+    finding asked for, and the next round shows it."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.rows("SELECT finding_id FROM exchange_findings")
+    assuming = {
+        "outcome": "delivered", "assumptions": ["every sale is a UK sale"],
+        "delivered": {
+            "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
+                          "why": "the assumption is now on record"}],
+            "requests": [], "then": "revise",
+            "stories": [{"change": "new", "story_id": "S1", "title": STANDARD_RATE.title,
+                         "outcome": STANDARD_RATE.outcome,
+                         "criteria": [{"id": k, "text": v}
+                                      for k, v in STANDARD_RATE.criteria.items()]}],
+        },
+    }  # fmt: skip
+
+    assert (
+        await (await reviewing.analyst(Reviewer(assuming))).carry_out(
+            await reviewing.work("respond")
+        )
+        == "applied"
+    )
+
+    second = await reviewing.owed()
+    assert "every sale is a UK sale" in json.dumps(second["material"]["decisions"])
+
+
+async def test_the_analyst_sees_what_it_answered_when_the_counterpart_asks_again(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-3.7."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+
+    def asking(request: Request) -> dict[str, Any]:
+        return {**_of(request), "disposition": "REQUEST_INFORMATION",
+                "asks": ["Is the price shown gross or net?"]}  # fmt: skip
+
+    await (await reviewing.counterpart(Counterpart(asking))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [request] = await reviewing.rows("SELECT request_id FROM exchange_requests")
+    answering = {
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {"findings": [], "then": "restate",
+                      "requests": [{"request": str(request["request_id"]),
+                                    "answer": "it is whatever the till says"}]},
+    }  # fmt: skip
+    await (await reviewing.analyst(Reviewer(answering))).carry_out(await reviewing.work("respond"))
+
+    def repeating(request_: Request) -> dict[str, Any]:
+        return {**_of(request_), "disposition": "REQUEST_INFORMATION",
+                "repeats": [str(request["request_id"])]}  # fmt: skip
+
+    await (await reviewing.counterpart(Counterpart(repeating))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    analyst = Reviewer(answering)
+
+    await (await reviewing.analyst(analyst)).carry_out(await reviewing.work("respond"))
+
+    told = analyst.asked[0].briefing
+    assert "you answered before: it is whatever the till says" in told
+    assert "asked again" in told

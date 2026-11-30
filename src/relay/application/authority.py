@@ -129,6 +129,8 @@ async def take_handle(pool: Pool, request_id: str, action: str, asked: str) -> b
             )
         ).fetchone()
     assert held is not None
+    if _legacy_host_policy(action, asked) == (held["action"], held["asked"]):
+        return False  # a host's statement, as the build before took its handle
     if held["action"] != action or held["asked"] != _digest(asked):
         raise Refused(
             f"request {request_id} is a request for something else"
@@ -185,12 +187,29 @@ async def _receipt(
     ).fetchone()
     if row is None:
         return None
-    if row["action"] != action or row["asked"] != _digest(asked):
+    if _legacy_host_policy(action, asked) == (row["action"], row["asked"]):
+        return dict(row["outcome"])  # a host's statement, as the build before kept it
+    if (
+        row["action"] != action
+        or row["asked"] != _digest(asked)
+        # The build before kept a host's statement S as the installation's "H: S": what it
+        # stated was S, and an installation request for "H: S" is not that (S4-S3A-3.2).
+        or (action == "policy" and row["outcome"].get("statement") != asked)
+    ):
         raise Refused(
             f"request {request_id} was for something else: a request's identity is used "
             "again only to ask for the same thing"
         )
     return dict(row["outcome"])
+
+
+def _legacy_host_policy(action: str, asked: str) -> tuple[str, str] | None:
+    """How the build before step 3a's second review kept a request for one host's
+    statement: as the installation's action, asking "host: statement"."""
+    if action != "host-policy":
+        return None
+    host, statement = json.loads(asked)
+    return "policy", _digest(f"{host}: {statement}")
 
 
 async def _keep_receipt(

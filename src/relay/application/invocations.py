@@ -222,6 +222,10 @@ class Invocations:
         self._starting = asyncio.Lock()
         self._giving_up: set[asyncio.Task[None]] = set()
 
+    @property
+    def pool(self) -> Pool:
+        return self._pool
+
     async def admit(
         self,
         worker: WorkerSession,
@@ -307,8 +311,7 @@ class Invocations:
                 # being admitted a call of it: said in this transaction, or not at all
                 # (S4-S3A-2.2).
                 await connection.execute(
-                    "DELETE FROM counterpart_unable WHERE exchange_id = %s AND host = "
-                    "(SELECT host FROM workers WHERE worker_id = %s)",
+                    "DELETE FROM counterpart_unable WHERE exchange_id = %s AND worker_id = %s",
                     (exchange_id, worker.worker_id),
                 )
             attempt = (latest["attempt"] if latest is not None else 0) + 1

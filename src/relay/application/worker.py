@@ -140,6 +140,10 @@ class Worker:
         # pass, which publishes a candidate, observes a red, takes up an integration.
         self._then = then
         self._session = session
+        for task in tasks.values():
+            # A task that says what this worker cannot do is told which worker it is.
+            if (serving_as := getattr(task, "serving_as", None)) is not None:
+                serving_as(session.worker_id)
         self._claims = claims
         self._invocations = invocations
         self._provider = provider
@@ -260,6 +264,10 @@ class Worker:
                     # elsewhere, which Relay cannot read. Until the operator has stated
                     # what it is, nothing is launched.
                     await self._claims.give_back(assignment_id, grant)
+                    if self._stated is not None and policy_stated(await self._stated_now()):
+                        # Stated, and not yet read here: nothing is said of this host
+                        # (S4-S3A-3.4).
+                        return "refused: the statement of policy has not been read here yet"
                     why = "nobody has stated what policy this host is given from elsewhere"
                     await _cannot_serve(task, assignment, why)
                     return f"refused: {why}"
@@ -323,6 +331,12 @@ class Worker:
                 # to say, and the next briefing says what was wrong with this one.
         finally:
             self._let_go(task, prepared)
+
+    async def _stated_now(self) -> str | None:
+        """The statement of policy as the database has it now, asked afresh."""
+        assert self._stated is not None
+        async with self._invocations.pool.connection() as connection:
+            return await self._stated(connection)
 
     def _let_go(self, task: Task, calls: list[Call]) -> None:
         """Discard what was set up for these calls, once nothing is still being kept
@@ -406,7 +420,16 @@ class Worker:
                 )
             await self._recorded(invocation_id, task, assignment, call, known)
             raise
-        return await self._recorded(invocation_id, task, assignment, call, result)
+        # The call is on record first: what is said of this worker after it cannot lose it.
+        state = await self._recorded(invocation_id, task, assignment, call, result)
+        if result.outcome is Outcome.NOT_STARTED:
+            # Admitted, and it could not even be started here: the CLI, the place it runs,
+            # the files it is handed. Said of this worker, which the control plane then does
+            # not count for this work (S4-S3A-3.5).
+            await _cannot_serve(
+                task, assignment, f"the call could not be started here: {result.reason}"
+            )
+        return state
 
     async def _recorded(
         self,

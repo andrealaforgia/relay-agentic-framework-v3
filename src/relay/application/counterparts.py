@@ -51,8 +51,8 @@ async def _eligible_hosts(
             continue
         said = await (
             await connection.execute(
-                "SELECT reason FROM counterpart_unable WHERE exchange_id = %s AND host = %s",
-                (exchange["exchange_id"], worker["host"]),
+                "SELECT reason FROM counterpart_unable WHERE exchange_id = %s AND worker_id = %s",
+                (exchange["exchange_id"], worker["worker_id"]),
             )
         ).fetchone()
         if said is not None:

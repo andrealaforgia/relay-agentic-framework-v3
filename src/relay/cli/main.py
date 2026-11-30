@@ -111,11 +111,12 @@ async def _worker(role: str) -> int:
             installation has it now: read again and again, since it can be stated or
             restated while this worker runs."""
             while True:
-                try:
+                # Not read is not the same as not stated: the statement last read stands
+                # until it is read again, and the call is admitted only on the statement
+                # as the admitting transaction reads it (S4-S3A-3.4).
+                with contextlib.suppress(Exception):
                     async with pool.connection() as connection:
                         stated["policy"] = await stated_policy(connection)
-                except Exception:  # noqa: BLE001 - nothing is launched on a statement not read
-                    stated["policy"] = None
                 await asyncio.sleep(1.0)
 
         reading = asyncio.create_task(reading_the_statement())
@@ -158,11 +159,12 @@ async def _counterpart_worker() -> int:
 
         async def reading_the_statement() -> None:
             while True:
-                try:
+                # Not read is not the same as not stated: the statement last read stands
+                # until it is read again, and the call is admitted only on the statement
+                # as the admitting transaction reads it (S4-S3A-3.4).
+                with contextlib.suppress(Exception):
                     async with pool.connection() as connection:
                         stated["policy"] = await stated_policy(connection, host)
-                except Exception:  # noqa: BLE001 - nothing is launched on a statement not read
-                    stated["policy"] = None
                 await asyncio.sleep(1.0)
 
         async def stated_for_this_host(connection: Any) -> str | None:
@@ -225,7 +227,10 @@ async def _handle(
             f"request {request.request_id} was made of installation {request.installation}, "
             f"and this is {installation}: nothing is done"
         )
-    if (request.command[0] if request.command else "") != action.split()[0]:
+    # The command an action is asked by: a host's statement is `relay policy` (S4-S3A-3.1).
+    if (request.command[0] if request.command else "") != _COMMAND_OF.get(
+        action.split()[0], action.split()[0]
+    ):
         raise authority.Refused(
             f"request {request.request_id} was `relay {' '.join(request.command[:2])}`: a "
             "request's identity is used again only to ask for the same thing. Nothing is done"
@@ -282,6 +287,10 @@ async def _init(asked: argparse.Namespace, command: Sequence[str]) -> int:
     for line in said:
         print(line)
     return 0
+
+
+# Actions taken in the database under another name than the command that asks for them.
+_COMMAND_OF = {"host-policy": "policy"}
 
 
 async def _noted(
