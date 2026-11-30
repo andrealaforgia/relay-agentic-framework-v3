@@ -150,4 +150,4 @@ Reservations:
 
 Step 3a's 29 findings and step 3b's 39 were all fixed; neither part was accepted. Each part's last round of fixes is unreviewed. Step 4, the real exchange, is next.
 
-GATE
+`make check` on the commit that closes the part, run with compiled files cleared first: 1681 tests, 6 skipped (the ones that make paid calls).
