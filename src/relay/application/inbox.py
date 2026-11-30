@@ -7,6 +7,8 @@ Five kinds of thing, each with what there is to see and what can be done about i
     question       something a role asked before going on
     parked_call    work stopped on a call a person has to say something about
     refused_push   an integration the repository refused
+    counterpart_needed
+                   a roadmap's review that requires a counterpart, and none can be had
 
 Each item has an identity, which is the identity of the record it is about, and a
 `basis`: what the person was shown of it. A decision names the item and, where the
@@ -24,12 +26,13 @@ from typing import Any
 
 from relay.persistence.database import Connection, Pool
 
-GATE, FINAL_CHECK, QUESTION, PARKED_CALL, REFUSED_PUSH = (
+GATE, FINAL_CHECK, QUESTION, PARKED_CALL, REFUSED_PUSH, COUNTERPART_NEEDED = (
     "gate",
     "final_check",
     "question",
     "parked_call",
     "refused_push",
+    "counterpart_needed",
 )
 
 # What can be done about each kind. `reject` is a story gate's alone.
@@ -39,6 +42,9 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     QUESTION: ("answer",),
     PARKED_CALL: ("retry", "set-aside"),
     REFUSED_PUSH: ("retry",),
+    # Want the counterpart's work again, or go on without it. More calls are allowed by
+    # `relay extend`, of the feature.
+    COUNTERPART_NEEDED: ("retry", "waive"),
 }
 
 
@@ -137,6 +143,47 @@ async def parked_evidence(connection: Connection, invocation_id: Any) -> dict[st
 def parked_basis(invocation_id: Any, evidence: dict[str, Any]) -> str:
     """What a decision about a parked call is held to: the call, and all that was shown."""
     return _basis({"call": str(invocation_id), **evidence})
+
+
+async def review_evidence(connection: Connection, exchange_id: Any) -> dict[str, Any] | None:
+    """What a person is shown of a review waiting for a counterpart that cannot be had:
+    what it is, how far it got, and why none can be had. None if it is not waiting."""
+    review = await (
+        await connection.execute(
+            "SELECT e.*, (SELECT count(*) FROM exchange_rounds r WHERE r.exchange_id = "
+            "e.exchange_id AND r.number >= 1) AS issued, (SELECT count(*) FROM "
+            "exchange_findings f WHERE f.exchange_id = e.exchange_id AND f.state = "
+            "'outstanding') AS outstanding, (SELECT v.payload->>'why' FROM events v WHERE "
+            "v.project_id = e.project_id AND v.event_type = 'exchange.counterpart_unavailable' "
+            "AND v.subject_id = e.exchange_id::text ORDER BY v.sequence DESC LIMIT 1) AS why "
+            "FROM exchanges e WHERE e.exchange_id = %s AND e.state = 'waiting'",
+            (exchange_id,),
+        )
+    ).fetchone()
+    if review is None:
+        return None
+    used_up = review["used"] >= review["allowance"]
+    return {
+        "feature": review["feature_id"],
+        "policy": review["policy"],
+        "provider": review["provider"],
+        "model_asked_for": review["model"],
+        "effort_asked_for": review["effort"],
+        "rounds_issued": int(review["issued"]),
+        "rounds_at_most": review["cap"],
+        "calls_used": review["used"],
+        "calls_allowed": review["allowance"],
+        "findings_outstanding": int(review["outstanding"]),
+        "why_no_counterpart": review["why"] or "none could be had",
+        "to_allow_more_calls": (
+            f"relay extend {review['feature_id']} <calls>, then retry" if used_up else None
+        ),
+    }
+
+
+def review_basis(exchange_id: Any, evidence: dict[str, Any]) -> str:
+    """What a decision about a waiting review is held to: the review, and all that was shown."""
+    return _basis({"review": str(exchange_id), **evidence})
 
 
 class Inbox:
@@ -317,6 +364,31 @@ async def items_in(connection: Connection, project_id: str) -> list[Item]:
                 ACTIONS[REFUSED_PUSH],
                 _basis({"intent": str(push["intent_id"]), **evidence}),
                 push["created_at"].isoformat(timespec="seconds"),
+            )
+        )
+    waiting = await (
+        await connection.execute(
+            "SELECT e.exchange_id, (SELECT max(v.recorded_at) FROM events v WHERE "
+            "v.project_id = e.project_id AND v.event_type = 'exchange.counterpart_unavailable' "
+            "AND v.subject_id = e.exchange_id::text) AS since, e.started_at "
+            "FROM exchanges e WHERE e.project_id = %s AND e.state = 'waiting'",
+            (project_id,),
+        )
+    ).fetchall()
+    for review in waiting:
+        shown = await review_evidence(connection, review["exchange_id"])
+        assert shown is not None
+        found.append(
+            Item(
+                str(review["exchange_id"]),
+                COUNTERPART_NEEDED,
+                f"the roadmap of {shown['feature']} needs a counterpart's review, and none "
+                "can be had",
+                shown["feature"],
+                shown,
+                ACTIONS[COUNTERPART_NEEDED],
+                review_basis(review["exchange_id"], shown),
+                (review["since"] or review["started_at"]).isoformat(timespec="seconds"),
             )
         )
     return [

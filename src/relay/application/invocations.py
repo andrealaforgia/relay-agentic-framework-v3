@@ -899,6 +899,13 @@ class Invocations:
                 receipt = Receipt(
                     "stale", "nothing changed: a person has already decided about this call"
                 )
+            elif action.action == "retry" and (
+                full := await _allowance_used(connection, assignment)
+            ):
+                # A retry of a counterpart's call needs a slot of its own beside the one the
+                # uncertain call still holds: with none, nothing is authorised, and the park
+                # is as it was (S4-3.6).
+                receipt = Receipt("stale", full)
             elif action.action == "retry":
                 await connection.execute(
                     "UPDATE invocations SET retry_authorised_by = %s WHERE invocation_id = %s",
@@ -1083,6 +1090,25 @@ class Invocations:
         if self._session is not None:
             await self._session.stop()
             self._session = None
+
+
+async def _allowance_used(connection: Connection, assignment: dict[str, Any]) -> str:
+    """Why a retry of this work would buy nothing, if it is a counterpart's whose review has
+    no slot left; empty otherwise."""
+    if assignment["kind"] != "counterpart":
+        return ""
+    row = await (
+        await connection.execute(
+            "SELECT used, allowance FROM exchanges WHERE exchange_id = %s FOR UPDATE",
+            (uuid.UUID(assignment["issued_on"]["exchange_id"]),),
+        )
+    ).fetchone()
+    if row is None or row["used"] < row["allowance"]:
+        return ""
+    return (
+        f"nothing changed: the review's allowance of {row['allowance']} call(s) is used. "
+        "Extend it (`relay counterpart extend`), then retry"
+    )
 
 
 async def _located(connection: Connection, invocation_id: uuid.UUID) -> dict[str, Any]:

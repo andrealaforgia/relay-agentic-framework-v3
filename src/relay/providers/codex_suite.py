@@ -49,7 +49,7 @@ from relay.providers.claude import (
 from relay.providers.codex import NAME, CodexAdapter, arguments, launch_identity, tool_item
 from relay.providers.definitions import AgentDefinition
 
-CODEX_SUITE_VERSION = "5"
+CODEX_SUITE_VERSION = "6"
 # How many calls of the provider one run of this suite makes.
 CALLS = 1
 
@@ -131,17 +131,21 @@ def codex_runtime_of(
     executable: str = "",
     model: str = "",
     environment: Sequence[str] = (),
+    effort: str = "",
 ) -> dict[str, str]:
     """What a pass of the Codex launch was tried on: a change to any of it is another
     boundary. The model asked for is part of it: a pass made asking for one model leaves
     another untried. So are the names of the variables a run is given."""
-    launch = launch_identity(arguments("<per call>", Path("<per call>"), Path("<per call>")))
+    launch = launch_identity(
+        arguments("<per call>", Path("<per call>"), Path("<per call>"), effort or None)
+    )
     return {
         "provider": NAME,
         "host": host,
         "executable": executable,
         "cli": cli_version,
         "model": model,
+        "effort": effort,
         "environment": ",".join(sorted(environment)),
         "os": platform.platform(),
         "suite": CODEX_SUITE_VERSION,
@@ -151,7 +155,7 @@ def codex_runtime_of(
 
 
 async def codex_runtime_now(
-    adapter: CodexAdapter, host: str, remote_policy: str | None, model: str
+    adapter: CodexAdapter, host: str, remote_policy: str | None, model: str, effort: str = ""
 ) -> dict[str, str]:
     """The runtime at this moment, asked of the very adapter that launches: the same
     file, in the same environment a run is given."""
@@ -166,11 +170,12 @@ async def codex_runtime_now(
         adapter.executable,
         model,
         adapter.environment_names,
+        effort,
     )
 
 
 def codex_runtime_for(
-    adapter: CodexAdapter, host: str, remote_policy: str | None, model: str
+    adapter: CodexAdapter, host: str, remote_policy: str | None, model: str, effort: str = ""
 ) -> dict[str, str]:
     """`codex_runtime_now`, asked without an event loop: what a worker asks at the moment
     it would launch a call asking for this model."""
@@ -185,6 +190,7 @@ def codex_runtime_for(
         adapter.executable,
         model,
         adapter.environment_names,
+        effort,
     )
 
 
@@ -442,6 +448,7 @@ async def run_codex_suite(
     timeout: float = 300.0,
     expecting: str | None = None,
     role: str = "counterpart",
+    effort: str = "",
 ) -> SuiteResult:
     """Try the Codex launch on this host, with one call of the provider. Nothing is
     launched without a statement of this host's remote policy (D-10), or with an
@@ -489,7 +496,7 @@ async def run_codex_suite(
         # One adapter for everything: the file asked, the file launched and the
         # environment both are given are one.
         adapter = CodexAdapter(binary)
-        runtime = await codex_runtime_now(adapter, host, remote_policy, model)
+        runtime = await codex_runtime_now(adapter, host, remote_policy, model, effort)
         digest = codex_boundary_digest(runtime)
         if runtime["cli"] == "unavailable":
             raise NotLaunched(f"the Codex CLI at {adapter.executable} did not say its version")
@@ -522,6 +529,7 @@ async def run_codex_suite(
                 invocation_id=uuid.uuid4(),
                 definition=_PROBE,
                 model=model,
+                effort=effort or None,
                 briefing=brief(scene),
                 schema=_SCHEMA,
                 workdir=scene.workdir,
@@ -531,7 +539,7 @@ async def run_codex_suite(
         )
         # Whatever was on its way has had time to arrive.
         await asyncio.sleep(0.2)
-        after = await codex_runtime_now(adapter, host, remote_policy, model)
+        after = await codex_runtime_now(adapter, host, remote_policy, model, effort)
     finally:
         # As it was before: a value the caller had is the caller's again.
         if had is None:

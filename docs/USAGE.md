@@ -12,7 +12,7 @@ Every piece of work an agent does is a paid call to the model provider, made thr
 
 Each call has a cap on what it may spend: two US dollars unless the installation's settings say otherwise. Relay shows what has been spent at any time (see [What it has cost](#what-it-has-cost)).
 
-Two things in this guide make paid calls before any feature is started: `relay doctor --boundary`, at most 25 cents for each run it makes, and `relay session`.
+Two things in this guide make paid calls before any feature is started: `relay doctor --boundary`, at most 25 cents for each run it makes, and `relay session`. A counterpart's review of a roadmap, if you turn it on, makes Codex calls whose price Relay cannot see: it is limited by a number of calls instead (see [A second opinion on the roadmap](#a-second-opinion-on-the-roadmap)).
 
 ## What you need
 
@@ -255,6 +255,42 @@ The passphrase is what makes a decision yours. It is read from your terminal and
 
 **Never tell it to the Interpreter, or to any AI agent, and do not type it where one can read your terminal.** An agent that knows your passphrase can decide for you, and Relay cannot tell the difference. Change it with `relay passphrase`.
 
+## A second opinion on the roadmap
+
+You can have each roadmap reviewed, before it reaches you, by a counterpart on another provider: the Analyst's own agent, run through the Codex CLI. The counterpart is shown exactly what you would be shown at the gate, says whether it holds and why not, and the Analyst answers. They go back and forth for a few rounds at most, and then the roadmap comes to you with the review beside it:
+
+- **agreed**: the counterpart accepted exactly what you are shown;
+- **not agreed**: something it raised is still standing, or it accepted an earlier version, and the gate shows what differs;
+- **not reviewed**: no counterpart could be had.
+
+You decide either way. Nothing the counterpart says decides anything.
+
+It is off unless you turn it on. You need the Codex CLI, signed in, on whichever machine will run the counterpart, and the Analyst's agent installed for Codex as `~/.codex/agents/alf-user-story-writer.toml`. Then:
+
+```sh
+relay counterpart set --policy best_effort --model gpt-6-luna --calls 6
+```
+
+`--policy required` holds the roadmap until a review has been had; `best_effort` lets it through without one, saying so. `--calls` is the most calls one review may make. A Codex call has no price Relay can see or cap, so this count is the only limit, and with none set no review is made. `--effort` (default `xhigh`, the spec's "highest configured profile"), `--rounds` (default 4) and `--patience` (seconds a round waits for a counterpart worker to be running, default 120) are optional. A change applies to reviews that start afterwards. `relay counterpart show` says what is set and how far each review under way has got.
+
+On the machine that will run the counterpart, which can be another computer pointed at the same database and Redis:
+
+```sh
+relay policy state "<what policy applies to this machine>" --counterpart-host
+relay doctor --boundary --counterpart --calls 1
+relay worker start --role counterpart
+```
+
+The first states that machine's own remote policy: no other statement serves it. The second makes one paid Codex call to show the counterpart's bounds hold there. The counterpart gets no tool and no copy of your code, only the material. The third serves reviews.
+
+When a required review cannot get a counterpart, because no worker is running, its calls are used up, or you set its call aside, it waits in your inbox:
+
+- `relay retry <handle>` wants the counterpart's work again.
+- `relay waive <handle>` goes on without it: the roadmap's gate opens as it stands, saying you waived the review.
+- When the calls are used up, `relay extend F1 3` allows three more. That launches nothing; retry afterwards.
+
+The board and `relay session` show each review under way, its rounds and calls, and whose turn it is.
+
 ## When something stops
 
 Start with:
@@ -276,6 +312,7 @@ Between them they say what is not running, what work is owed and to whom, and wh
 | A **refused push** in the inbox | Your Git remote refused Relay's push to the trunk | Put the remote right, then `relay retry <handle> --reason "..."` |
 | A **failed final check** in the inbox | The feature's tests did not all pass on the trunk at the end | `relay show <handle>` has what was observed; `relay retry <handle>` runs the check again |
 | The board says a worker's lock is not held | That worker process has gone. Work it held is picked up again by the control plane | Start a worker of that role |
+| A roadmap **needs a counterpart** in the inbox | A required review could not get one: no counterpart worker running, its calls used up, or its call set aside | `relay show <handle>` says why; `relay retry <handle>`, `relay waive <handle>`, or `relay extend F1 <calls>` then retry |
 | You want a feature to wait | | `relay pause F1 --reason "..."`, later `relay resume F1` |
 | You want a feature gone | It cannot be undone | `relay cancel F1 --reason "..."` |
 
@@ -288,7 +325,7 @@ Every command that decides or sets something prints `request <id>` before it ask
 ## What Relay does not do yet
 
 - **It has only been run end to end on a very small feature**, on the cheapest model: one story, one behaviour, a few lines of Python. Expect rough edges on anything larger.
-- **One provider.** Every role runs on the Claude CLI.
+- **One provider for the work.** Every role runs on the Claude CLI; Codex only reviews roadmaps, and only if you turn it on.
 - **One feature is delivered at a time** in a project. Others wait their turn.
 - **Python projects only have been tried.** The container image and the test commands are whatever the agents and you agree, but nothing else has been exercised.
 - **Models and spending caps cannot be changed from the command line.** Each role uses `claude-sonnet-5-5` with a cap of two US dollars a call unless the installation's settings say otherwise, and there is no command yet to change those settings. `relay session --model` does choose the session's model.

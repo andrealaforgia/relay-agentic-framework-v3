@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from relay.application.inbox import (
+    COUNTERPART_NEEDED,
     FINAL_CHECK,
     GATE,
     PARKED_CALL,
@@ -23,7 +24,7 @@ from relay.application.inbox import (
     Inbox,
     Item,
 )
-from relay.application.stories import closure_in, standings_in
+from relay.application.stories import closure_in, live_review, standings_in
 from relay.cli.terminal import visible
 from relay.domain.story import (
     HumanAction,
@@ -38,7 +39,7 @@ from relay.runtime import Relay
 PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 
 # The verbs that carry words of the person's own, and which.
-TAKES_TEXT = ("answer", "replace-decision", "start")
+TAKES_TEXT = ("answer", "replace-decision", "start", "extend")
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
 VERBS = (
@@ -53,6 +54,8 @@ VERBS = (
     "resume",
     "cancel",
     "start",
+    "waive",
+    "extend",
 )
 
 
@@ -142,6 +145,8 @@ async def resolve(
         return await _on_a_feature(relay, project_id, verb, target, reason)
     if verb == "replace-decision":
         return await _on_a_decision(relay, project_id, target, text)
+    if verb == "extend":
+        return await _on_a_review(relay, project_id, target, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if item is None:
         if verb == "reject":
@@ -189,6 +194,9 @@ async def resolve(
             return await relay.features.decide(by(action, **({"reason": said} if said else {})))
         if item.kind == QUESTION:
             return await relay.decisions.answer(by("answer", text=said))
+        if item.kind == COUNTERPART_NEEDED:
+            # Held to all the person was shown of the review.
+            return await relay.stories.decide_review(project_id, by(verb, as_seen=item.basis))
         if item.kind == PARKED_CALL:
             # Held, where the retry is authorised, to all the person was shown of the
             # work: a bill that arrives late for an earlier call changes what they saw.
@@ -210,6 +218,42 @@ async def resolve(
     return Decision(
         verb, shown, f"{project_id}:{verb}:{item.item_id}:{said}", item.basis, carry_out,
         item.item_id, f"{verb} {item.kind.replace('_', ' ')} {item.handle} in {project_id}",
+    )  # fmt: skip
+
+
+async def _on_a_review(
+    relay: Relay, project_id: str, feature_id: str, calls: str | None
+) -> Decision:
+    """More counterpart calls for the review of a feature's roadmap that is under way."""
+    try:
+        more = int((calls or "").strip())
+    except ValueError:
+        raise CannotDecide("say how many more calls, as a whole number") from None
+    async with relay.pool.connection() as connection:
+        review = await live_review(connection, project_id, feature_id)
+    if review is None:
+        raise CannotDecide(f"no review of the roadmap of {feature_id} is under way in {project_id}")
+    shown = (
+        f"In {project_id}, you are about to allow the review of the roadmap of {feature_id} "
+        f"{more} more counterpart call(s).\n\n  allowed now: {review['allowance']}, used: "
+        f"{review['used']}, through {review['provider']} {review['model']}\n\n"
+        "This launches nothing and retries nothing: what is waiting stays waiting until it "
+        "is retried. A call of this provider has no price Relay knows (D-16).\n"
+    )
+
+    async def carry_out(request_id: str) -> Receipt:
+        return await relay.stories.extend_review(
+            project_id,
+            HumanAction(
+                PRODUCT_OWNER, request_id, feature_id, "extend",
+                {"calls": str(more), "allowance": str(review["allowance"])},
+            ),
+        )  # fmt: skip
+
+    return Decision(
+        "extend", shown, f"{project_id}:extend:{feature_id}:{more}",
+        f"review:{review['exchange_id']}:{review['allowance']}", carry_out, feature_id,
+        f"extend the review of {feature_id} in {project_id} by {more} call(s)",
     )  # fmt: skip
 
 
@@ -396,6 +440,8 @@ _ACTION = {
     "resume": "lift",
     "cancel": "cancel",
     "start": "start",
+    "waive": "waive",
+    "extend": "extend",
 }
 
 

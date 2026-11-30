@@ -39,12 +39,19 @@ async def _eligible_hosts(
             await connection.execute(
                 "SELECT 1 FROM boundary_passes p WHERE p.role = 'counterpart' "
                 "AND p.runtime->>'provider' = %s AND p.runtime->>'host' = %s "
-                "AND p.runtime->>'model' = %s AND p.passed "
+                "AND p.runtime->>'model' = %s AND coalesce(p.runtime->>'effort', '') = %s "
+                "AND p.passed "
                 "AND p.observed_at > clock_timestamp() - %s "
                 # The latest run on that boundary: a later failure takes a pass away.
                 "AND NOT EXISTS (SELECT 1 FROM boundary_passes q WHERE q.digest = p.digest "
                 "AND (q.observed_at, q.pass_id) > (p.observed_at, p.pass_id))",
-                (exchange["provider"], worker["host"], exchange["model"], good_for),
+                (
+                    exchange["provider"],
+                    worker["host"],
+                    exchange["model"],
+                    exchange["effort"] or "",
+                    good_for,
+                ),
             )
         ).fetchone()
         if passed is None:
@@ -77,7 +84,8 @@ async def counterparts_wanted(
             await connection.execute(
                 "SELECT a.assignment_id, (a.issued_on->>'round_id')::uuid AS round_id, "
                 "r.issued_at < clock_timestamp() - make_interval(secs => %s) AS waited, "
-                "e.exchange_id, e.provider, e.model, e.used, e.allowance FROM assignments a "
+                "e.exchange_id, e.provider, e.model, e.effort, e.used, e.allowance "
+                "FROM assignments a "
                 "JOIN exchange_rounds r ON r.round_id = (a.issued_on->>'round_id')::uuid "
                 "JOIN exchanges e USING (exchange_id) WHERE a.project_id = %s "
                 "AND a.kind = 'counterpart' AND a.state IN ('wanted', 'granted') "
@@ -87,6 +95,36 @@ async def counterparts_wanted(
                 (policy.patience, project_id),
             )
         ).fetchall()
+    async with pool.connection() as connection:
+        set_aside = await (
+            await connection.execute(
+                # A counterpart's call the Product Owner set aside: the work is parked and
+                # nobody is asked about it any more. The review goes on without it.
+                "SELECT (a.issued_on->>'round_id')::uuid AS round_id, e.exchange_id "
+                "FROM assignments a JOIN exchange_rounds r ON r.round_id = "
+                "(a.issued_on->>'round_id')::uuid JOIN exchanges e USING (exchange_id) "
+                "WHERE a.project_id = %s AND a.kind = 'counterpart' AND a.state IN "
+                "('wanted', 'granted') AND a.parked IS NOT NULL AND r.state = 'owed' "
+                "AND e.state = 'open' AND NOT EXISTS (SELECT 1 FROM inbox_items i JOIN "
+                "invocations v USING (invocation_id) WHERE v.assignment_id = a.assignment_id "
+                "AND i.state = 'open')",
+                (project_id,),
+            )
+        ).fetchall()
+    for each in set_aside:
+        async with pool.connection() as connection, connection.transaction():
+            await lock_gate(connection, project_id, exclusive=True)
+            await append_event(
+                connection,
+                project_id,
+                "exchange.counterpart_unavailable",
+                subject_id=str(each["exchange_id"]),
+                payload={
+                    "round_id": str(each["round_id"]),
+                    "why": "the Product Owner set the counterpart's call aside",
+                },
+            )
+            await counterpart_unavailable(connection, each["round_id"])
     for each in owed:
         async with pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id, exclusive=True)

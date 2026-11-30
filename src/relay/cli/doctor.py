@@ -185,6 +185,7 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
                 f"start one: `relay worker start --role {role}`",
             )
         )
+    found += await counterpart_findings(pool, alive)
 
     # What the installation has been told.
     missing = [name for name in NEEDED if not settings.get(name)]
@@ -434,3 +435,75 @@ async def run_boundaries(
         except RunRefused as refused:
             made.append(refused)
     return made
+
+
+async def counterpart_findings(pool: Pool, alive: list[str]) -> list[Finding]:
+    """What would stop the counterpart's review of roadmaps, where one is set: nothing if
+    none is. What can be seen from here is this host's side of it: whether it has its own
+    statement of policy and a fresh pass, as a counterpart host."""
+    from relay.application.exchanges import policy_in
+    from relay.providers.codex_suite import HostIdentityDamaged, host_identity
+    from relay.runtime import COUNTERPART, state_directory
+
+    async with pool.connection() as connection:
+        review = await policy_in(connection)
+    if review.disabled:
+        return []
+    found = [
+        Finding(
+            "a worker for the counterpart",
+            COUNTERPART in alive,
+            f"{alive.count(COUNTERPART)} running" if COUNTERPART in alive else "none running",
+            "start one on a host with Codex: `relay worker start --role counterpart`"
+            + ("; meanwhile a required review waits" if review.policy == "required" else ""),
+        ),
+        Finding(
+            "the calls a review may make",
+            review.calls > 0,
+            f"{review.calls} each" if review.calls else "none set: no review is made (D-16)",
+            "`relay counterpart set --calls N`",
+        ),
+        Finding(
+            "the model the counterpart is asked for",
+            bool(review.model),
+            f"{review.provider} {review.model} at effort {review.effort}"
+            if review.model
+            else "none set",
+            "`relay counterpart set --model <model>`",
+        ),
+    ]
+    try:
+        host = host_identity(state_directory())
+    except (HostIdentityDamaged, OSError) as cannot:
+        found.append(Finding("this host's identity", False, str(cannot), "see what it says"))
+        return found
+    statement = await authority.policy_of(pool, host)
+    found.append(
+        Finding(
+            "this host's statement of remote policy, as a counterpart",
+            statement is not None,
+            f"revision {statement.revision}, by {statement.stated_by}" if statement else "not made",
+            'only if this host is to serve as one: `relay policy state "<statement>" '
+            "--counterpart-host`",
+        )
+    )
+    async with pool.connection() as connection:
+        passed = await (
+            await connection.execute(
+                "SELECT now() - observed_at AS age FROM boundary_passes WHERE role = "
+                "'counterpart' AND passed AND runtime->>'host' = %s AND runtime->>'model' = %s "
+                "AND coalesce(runtime->>'effort', '') = %s AND observed_at > now() - "
+                "interval '24 hours' ORDER BY observed_at DESC LIMIT 1",
+                (host, review.model, review.effort),
+            )
+        ).fetchone()
+    found.append(
+        Finding(
+            "the counterpart's bounds on this host",
+            passed is not None,
+            f"held {_ago(passed['age'])} ago" if passed else "no fresh pass for this model",
+            "only if this host is to serve as one: `relay doctor --boundary --counterpart "
+            "--calls 1`, which makes a paid call",
+        )
+    )
+    return found

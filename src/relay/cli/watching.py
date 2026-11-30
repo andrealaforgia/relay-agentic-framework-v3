@@ -20,6 +20,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
+from relay.application.exchanges import reviews_under_way
 from relay.application.leadership import installation_of, lock_key
 from relay.application.usage import account_text, live_usage
 from relay.application.workers import is_alive
@@ -72,6 +73,7 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
         workers = await (
             await connection.execute("SELECT worker_id, role FROM workers ORDER BY role")
         ).fetchall()
+        reviews = await reviews_under_way(connection, project_id)
         living = {
             str(each["worker_id"])
             for each in workers
@@ -127,6 +129,8 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
         ],
         "waiting_for_the_product_owner": standing["waiting_for_the_product_owner"],
         "waiting": standing["waiting"],
+        # Each roadmap review under way: its round, its calls, whose turn (slice 4).
+        "reviews": reviews,
     }
 
 
@@ -159,6 +163,12 @@ def board_text(facts: dict[str, Any]) -> str:
                 lines.append(
                     f"    {each['behaviour']}  {each['state']:<16} {visible(each['summary'])}"
                 )
+    for each in facts.get("reviews", []):
+        lines.append(
+            f"  review of {each['feature']}'s roadmap: {each['state']}, round {each['rounds']}, "
+            f"calls {each['calls']} ({visible(each['by'])}), {each['findings_outstanding']} "
+            f"finding(s) outstanding, {each['whose_turn']} turn"
+        )
     lines.append("")
     lines.append("in flight:" if facts["calls_in_flight"] else "in flight: no call")
     for each in facts["calls_in_flight"]:

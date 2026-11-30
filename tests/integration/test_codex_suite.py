@@ -92,7 +92,7 @@ async def test_a_run_that_can_only_reply_passes_and_the_pass_is_of_this_host(hos
     assert (result.role, result.call, result.cost_usd) == ("counterpart", "returned", None)
     assert result.runtime["host"] == host.identity and result.runtime["provider"] == "codex"
     assert result.runtime["cli"] == "codex-cli 9.9.9"
-    assert result.runtime["model"] == "gpt-6-luna" and result.runtime["suite"] == "5"
+    assert result.runtime["model"] == "gpt-6-luna" and result.runtime["suite"] == "6"
     # The names of what a run is given: what starting a process needs, and nothing else.
     given = result.runtime["environment"].split(",")
     assert "RELAY_BOUNDARY_CANARY" not in given and set(given) <= {

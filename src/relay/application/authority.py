@@ -311,6 +311,36 @@ async def state_policy(
     return _policy(row["policy"])
 
 
+async def set_counterpart(
+    pool: Pool, passphrase: str, said: Mapping[str, Any], request_id: str | None = None
+) -> dict[str, Any]:
+    """The Product Owner's policy for the counterpart's review of roadmaps, merged into
+    what it was: whether it is required, by which provider and model, with how many rounds
+    and calls. It is the Product Owner's, so the passphrase is asked for. Reviews already
+    under way keep what they started with; it is what later reviews start with."""
+    asked = json.dumps(dict(said), sort_keys=True)
+    async with pool.connection() as connection, connection.transaction():
+        installation = await _locked_installation(connection)
+        done = await _receipt(connection, request_id, "counterpart", asked)
+        if done is not None:
+            return done
+        _require_matches(passphrase, installation["passphrase"])
+        row = await (
+            await connection.execute(
+                "UPDATE installation SET settings = settings || jsonb_build_object('counterpart', "
+                "coalesce(settings->'counterpart', '{}'::jsonb) || jsonb_build_object('roadmap', "
+                "coalesce(settings->'counterpart'->'roadmap', '{}'::jsonb) || %s)) "
+                "RETURNING settings->'counterpart'->'roadmap' AS roadmap",
+                (Jsonb(dict(said)),),
+            )
+        ).fetchone()
+        assert row is not None
+        await _keep_receipt(
+            connection, installation, request_id, "counterpart", asked, row["roadmap"]
+        )
+    return dict(row["roadmap"])
+
+
 def policy_of_host(host: str, statement: str) -> tuple[str, str]:
     """What a request for one host's statement is, for its receipt: its own action, and
     the host and the statement, each whole."""
@@ -348,6 +378,7 @@ __all__ = [
     "receipt_of",
     "require",
     "require_usable",
+    "set_counterpart",
     "set_first",
     "state_policy",
     "take_handle",

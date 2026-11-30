@@ -78,6 +78,7 @@ SHIPPED = {
     "0029_counterpart_work.sql": "4d3e6f9e310647259627c4dbd09ef02501f2b28e90c114fa34174a9b1a2ef747",
     "0030_workers_serving.sql": "01736a5a6423a0a19fde28cfcc06f72cef7e44c136a9084dab366288d0df35fb",
     "0031_counterpart_unable_by_worker.sql": "21546d22b00cdc1160fda320d0bd66bc9c56188026eb36fcc5ea6a2c255bac3d",
+    "0032_exchange_effort.sql": "1677a98ed3bfdfb040c65ed5e6aeb45433a03c5b7c2e26f640363063824436c8",
 }
 
 

@@ -194,6 +194,7 @@ async def test_an_acceptance_of_exactly_what_is_shown_opens_the_gate_as_agreed(
     assert gate["manifest"]["review"]["requested"] == {
         "provider": "codex",
         "model_asked_for": "gpt-6-luna",
+        "effort_asked_for": "xhigh",
     }
     [reviewed] = gate["manifest"]["review"]["reviewed_by"]
     assert (reviewed["provider"], reviewed["said"], reviewed["of_this_proposal"]) == (
@@ -1202,7 +1203,11 @@ async def test_a_gate_says_who_reviewed_which_revision_and_who_was_asked_now(
     await review.unavailable()
 
     shown = (await review.gate())["manifest"]["review"]
-    assert shown["requested"] == {"provider": "provider-b", "model_asked_for": "b-1"}
+    assert shown["requested"] == {
+        "provider": "provider-b",
+        "model_asked_for": "b-1",
+        "effort_asked_for": "xhigh",
+    }
     [reviewed] = shown["reviewed_by"]
     assert (reviewed["provider"], reviewed["model_asked_for"]) == ("provider-a", "a-1")
     assert (reviewed["roadmap_revision"], reviewed["of_this_proposal"]) == (1, False)

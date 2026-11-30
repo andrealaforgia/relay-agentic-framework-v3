@@ -239,9 +239,10 @@ def read_codex(lines: Iterable[str]) -> Read:
     return read
 
 
-def arguments(model: str, schema: Path, workdir: Path) -> list[str]:
+def arguments(model: str, schema: Path, workdir: Path, effort: str | None = None) -> list[str]:
     """What `codex exec` is launched with, after the binary: every one of them is part of
-    what a pass of the bounds is a pass of."""
+    what a pass of the bounds is a pass of. The reasoning effort, where one is asked for,
+    is named apart in the runtime, as the model is."""
     return [
         "exec",
         "--json",
@@ -256,6 +257,7 @@ def arguments(model: str, schema: Path, workdir: Path) -> list[str]:
         # no sandbox of this host reaches: off.
         "-c", 'web_search="disabled"',
         *(part for feature in FEATURES_OFF for part in ("--disable", feature)),
+        *(("-c", f'model_reasoning_effort="{effort}"') if effort else ()),
         "-m", model,
         "-C", str(workdir),
         "-",
@@ -385,7 +387,7 @@ class CodexAdapter:
                 try:
                     process = await asyncio.create_subprocess_exec(
                         self._binary,
-                        *arguments(request.model, schema, request.workdir),
+                        *arguments(request.model, schema, request.workdir, request.effort),
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=complaints,
@@ -507,6 +509,10 @@ def launch_identity(arguments_: Sequence[str]) -> list[str]:
         if skip:
             kept.append("<per call>")
             skip = False
+            continue
+        if each.startswith("model_reasoning_effort="):
+            # Named apart in the runtime, as the model is.
+            kept.append("model_reasoning_effort=<per call>")
             continue
         kept.append(each)
         skip = each in ("--output-schema", "-C", "-m")

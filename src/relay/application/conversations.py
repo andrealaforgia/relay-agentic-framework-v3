@@ -19,6 +19,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application.exchanges import reviews_under_way
 from relay.application.inbox import items_in
 from relay.persistence.database import Pool
 
@@ -397,6 +398,7 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
             )
         ).fetchall()
         waiting = await items_in(connection, project_id)
+        reviews = await reviews_under_way(connection, project_id)
         prepared = await (
             await connection.execute(
                 "SELECT code, verb, target, said, reason, why, prepared_by, prepared_at, "
@@ -434,6 +436,8 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
         ).fetchall()
     return {
         "project": project_id,
+        # Each roadmap review under way, with whose turn it is (slice 4).
+        "reviews": reviews,
         "features": [
             {
                 "feature": each["feature_id"],

@@ -47,6 +47,10 @@ DEFAULT_ROUNDS = 4
 # How long a round waits for a counterpart worker to be running before none is taken to
 # be had: a worker being restarted is not a counterpart that cannot be had.
 DEFAULT_PATIENCE_SECONDS = 120
+# How hard the counterpart is asked to reason (specification 5.2: its highest configured
+# reasoning profile). What the Codex CLI takes as `model_reasoning_effort`.
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+DEFAULT_EFFORT = "xhigh"
 # The work of an exchange: the counterpart's review of a round, and the Analyst's response
 # to its reply.
 COUNTERPART = "counterpart"
@@ -69,6 +73,7 @@ class Policy:
     calls: int
     rounds: int
     patience: int = DEFAULT_PATIENCE_SECONDS
+    effort: str = DEFAULT_EFFORT
 
     @property
     def disabled(self) -> bool:
@@ -85,7 +90,9 @@ def policy_from(settings: Mapping[str, Any]) -> Policy:
     calls = said.get("calls")
     rounds = said.get("rounds", DEFAULT_ROUNDS)
     patience = said.get("patience_seconds", DEFAULT_PATIENCE_SECONDS)
+    effort = said.get("effort", DEFAULT_EFFORT)
     return Policy(
+        effort=effort if effort in EFFORTS else DEFAULT_EFFORT,
         policy=policy,
         provider=str(said.get("provider", "codex")),
         model=str(said.get("model", "")),
@@ -204,7 +211,8 @@ async def _start(
     exchange_id = uuid.uuid7()
     await connection.execute(
         "INSERT INTO exchanges (exchange_id, project_id, feature_id, commission, inherits_from, "
-        "policy, provider, model, cap, allowance) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "policy, provider, model, cap, allowance, effort) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             exchange_id,
             project_id,
@@ -216,6 +224,7 @@ async def _start(
             policy.model,
             0 if policy.disabled else policy.rounds,
             0 if policy.disabled else policy.calls,
+            policy.effort,
         ),
     )
     # Every other unsettled exchange of the feature is over: its proposal was replaced
@@ -240,6 +249,7 @@ async def _start(
             "policy": policy.policy,
             "provider": policy.provider,
             "model_asked_for": policy.model,
+            "effort_asked_for": policy.effort,
             "rounds": 0 if policy.disabled else policy.rounds,
             "calls": 0 if policy.disabled else policy.calls,
             "carries_on": str(predecessor["exchange_id"]) if predecessor else None,
@@ -452,7 +462,11 @@ async def _review(
         "policy": exchange["policy"],
         # Who was asked to review this proposal, which is not who reviewed anything: a
         # review on record is shown with who gave it and of which revision (S4-S2-3.8).
-        "requested": {"provider": exchange["provider"], "model_asked_for": exchange["model"]},
+        "requested": {
+            "provider": exchange["provider"],
+            "model_asked_for": exchange["model"],
+            "effort_asked_for": exchange.get("effort"),
+        },
         "reviewed_by": await _reviews(connection, exchange),
         "rounds": len(_issued(await _rounds(connection, exchange["exchange_id"]))),
         "outstanding": [
@@ -1059,7 +1073,8 @@ async def _owe_work(
             project_id=exchange["project_id"],
             sender=_SENDER,
             recipient=role,
-            idempotency_key=f"{kind}:{round_id}",
+            # Once per occasion: the same round's work owed again is another command.
+            idempotency_key=f"{kind}:{round_id}:{uuid.uuid7()}",
             correlation_id=exchange["exchange_id"],
             payload={"feature_id": exchange["feature_id"], "round_id": str(round_id)},
         ),
@@ -1153,3 +1168,48 @@ async def owe_what_was_never_owed(connection: Connection, project_id: str) -> No
             each["round_id"],
             COUNTERPART if each["round_state"] == "owed" else RESPOND,
         )
+
+
+async def owe_review_again(
+    connection: Connection, exchange: Mapping[str, Any], round_id: uuid.UUID
+) -> uuid.UUID:
+    """The counterpart's review of a round, owed again after the Product Owner wanted it
+    again: new work, named on the round."""
+    return await _owe_work(connection, exchange, round_id, COUNTERPART)
+
+
+async def reviews_under_way(connection: Connection, project_id: str) -> list[dict[str, Any]]:
+    """Each roadmap review under way in a project, as the board and a session show it: how
+    far it has got, what it may still spend, and whose turn it is."""
+    rows = await (
+        await connection.execute(
+            "SELECT e.exchange_id, e.feature_id, e.state, e.policy, e.provider, e.model, "
+            "e.effort, e.cap, e.used, e.allowance, (SELECT count(*) FROM exchange_rounds r "
+            "WHERE r.exchange_id = e.exchange_id AND r.number >= 1) AS issued, (SELECT r.state "
+            "FROM exchange_rounds r WHERE r.exchange_id = e.exchange_id AND r.number >= 1 "
+            "ORDER BY r.number DESC LIMIT 1) AS last_round, (SELECT count(*) FROM "
+            "exchange_findings f WHERE f.exchange_id = e.exchange_id AND f.state = "
+            "'outstanding') AS outstanding FROM exchanges e WHERE e.project_id = %s "
+            "AND e.state IN ('open', 'waiting') ORDER BY e.started_at",
+            (project_id,),
+        )
+    ).fetchall()
+    turn = {"owed": "the counterpart", "replied": "the Analyst"}
+    return [
+        {
+            "feature": each["feature_id"],
+            "state": each["state"],
+            "policy": each["policy"],
+            "by": f"{each['provider']} {each['model']}",
+            "effort": each["effort"],
+            "rounds": f"{each['issued']} of {each['cap']}",
+            "calls": f"{each['used']} of {each['allowance']}",
+            "findings_outstanding": int(each["outstanding"]),
+            "whose_turn": (
+                "the Product Owner's"
+                if each["state"] == "waiting"
+                else turn.get(each["last_round"] or "", "nobody's yet")
+            ),
+        }
+        for each in rows
+    ]

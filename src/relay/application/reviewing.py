@@ -152,7 +152,8 @@ class CounterpartTask:
             Prepared(
                 provider=about["provider"],
                 model=about["model"],
-                effort=None,
+                # As the exchange fixed it when it started (specification 5.2).
+                effort=about["effort"],
                 definition=definition,
                 effective_agent_sha256=definition.sha256,
                 briefing="\n".join(lines) + "\n",
@@ -236,7 +237,7 @@ async def _round(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
     turn = await (
         await connection.execute(
             "SELECT r.round_id, r.number, r.material, r.digest, r.exchange_id, e.provider, "
-            "e.model, e.cap, e.feature_id FROM exchange_rounds r JOIN exchanges e "
+            "e.model, e.effort, e.cap, e.feature_id FROM exchange_rounds r JOIN exchanges e "
             "USING (exchange_id) WHERE r.round_id = %s",
             (round_id,),
         )
