@@ -430,6 +430,27 @@ async def _review(
             (exchange["exchange_id"],),
         )
     ).fetchall()]  # fmt: skip
+    # What was said and settled: each finding raised and resolved, and each request answered
+    # and closed, with the rounds they were raised and settled in. Shown so that the person
+    # sees what the review was, and not only how it ended (step 4: a real review's
+    # challenge was resolved, and the gate showed only that it had been one).
+    settled = [dict(each) for each in await (
+        await connection.execute(
+            "SELECT f.claim, f.resolution, f.answer, raised.number AS raised_in, "
+            "resolved.number AS resolved_in FROM exchange_findings f "
+            "LEFT JOIN exchange_rounds raised ON raised.round_id = f.raised_in "
+            "LEFT JOIN exchange_rounds resolved ON resolved.round_id = f.resolved_in "
+            "WHERE f.exchange_id = %s AND f.state = 'resolved' ORDER BY raised.number, f.finding_id",
+            (exchange["exchange_id"],),
+        )
+    ).fetchall()]  # fmt: skip
+    closed = [dict(each) for each in await (
+        await connection.execute(
+            "SELECT asked, answer FROM exchange_requests WHERE exchange_id = %s "
+            "AND state = 'closed' ORDER BY request_id",
+            (exchange["exchange_id"],),
+        )
+    ).fetchall()]  # fmt: skip
     replied = await _ever_replied(connection, exchange)
     last = await (
         await connection.execute(
@@ -476,6 +497,19 @@ async def _review(
             {"finding": str(each["finding_id"]), "claim": each["claim"]}
             for each in findings
             if each["state"] == "reservation"
+        ],
+        "resolved": [
+            {
+                "claim": each["claim"],
+                "proposed": each["resolution"],
+                "raised_in_round": each["raised_in"],
+                "the_analyst_answered": each["answer"],
+                "resolved_in_round": each["resolved_in"],
+            }
+            for each in settled
+        ],
+        "answered_and_closed": [
+            {"asked": each["asked"], "answer": each["answer"]} for each in closed
         ],
         "asked": [
             {

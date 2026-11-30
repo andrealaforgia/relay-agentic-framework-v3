@@ -289,7 +289,7 @@ When a required review cannot get a counterpart, because no worker is running, i
 - `relay waive <handle>` goes on without it: the roadmap's gate opens as it stands, saying you waived the review.
 - When the calls are used up, `relay extend F1 3` allows three more. That launches nothing; retry afterwards.
 
-The board and `relay session` show each review under way, its rounds and calls, and whose turn it is.
+The board and `relay session` show each review under way, its rounds and calls, and whose turn it is. At the gate, the review shows what the counterpart raised, how the Analyst answered, and in which round each was settled, beside how the review ended.
 
 ## When something stops
 

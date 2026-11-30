@@ -37,7 +37,7 @@ from relay.providers.definitions import AgentDefinition, find_codex_definition
 # (specification section 5.3: "a Codex Analyst independently reviews").
 ROADMAP_COUNTERPART = "alf-user-story-writer"
 
-_FINDING = {
+_FINDING: dict[str, Any] = {
     "type": "object",
     "properties": {
         "claim": {"type": "string"},
@@ -48,7 +48,7 @@ _FINDING = {
     "required": ["claim", "evidence", "resolution", "blocking"],
     "additionalProperties": False,
 }
-_VERDICT = {
+_VERDICT: dict[str, Any] = {
     "type": "object",
     "properties": {
         "finding": {"type": "string"},
@@ -60,7 +60,7 @@ _VERDICT = {
 }
 # Every property is required, and nothing else is allowed: the form a provider that
 # enforces a schema strictly accepts, and one reading of every reply.
-COUNTERPART_REPLY = {
+COUNTERPART_REPLY: dict[str, Any] = {
     "type": "object",
     "properties": {
         "disposition": {"enum": list(DISPOSITIONS)},
@@ -157,7 +157,7 @@ class CounterpartTask:
                 definition=definition,
                 effective_agent_sha256=definition.sha256,
                 briefing="\n".join(lines) + "\n",
-                schema=COUNTERPART_REPLY,
+                schema=_counterpart_schema(about),
                 read_on=read_on,
                 evidence={"round_id": str(round_id), "digest": about["digest"]},
             ),
@@ -234,6 +234,35 @@ class CounterpartTask:
             # verdict.
         }
         await counterpart_replied(connection, uuid.UUID(work["issued_on"]["round_id"]), reply)
+
+
+def _naming(identities: Sequence[str]) -> dict[str, Any]:
+    """A field that names one of these, and nothing else: a model is offered exactly the
+    identities it may name (step 4: a real model named findings by their claims)."""
+    return {"enum": list(identities)} if identities else {"type": "string"}
+
+
+def _counterpart_schema(about: Mapping[str, Any]) -> dict[str, Any]:
+    """The counterpart's reply, with the findings it gives verdicts on and the requests it
+    may ask again named by their identities."""
+    verdict = {
+        **_VERDICT,
+        "properties": {
+            **_VERDICT["properties"],
+            "finding": _naming([str(each["finding_id"]) for each in about["findings"]]),
+        },
+    }
+    return {
+        **COUNTERPART_REPLY,
+        "properties": {
+            **COUNTERPART_REPLY["properties"],
+            "verdicts": {"type": "array", "items": verdict},
+            "repeats": {
+                "type": "array",
+                "items": _naming([str(each["request_id"]) for each in about["answered"]]),
+            },
+        },
+    }
 
 
 async def _round(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
@@ -329,7 +358,7 @@ def _counterpart_briefing(about: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-_ANSWER = {
+_ANSWER: dict[str, Any] = {
     "type": "object",
     "properties": {
         "finding": {"type": "string"},
@@ -339,7 +368,7 @@ _ANSWER = {
     "required": ["finding", "verdict", "why"],
     "additionalProperties": False,
 }
-_REQUEST_ANSWER = {
+_REQUEST_ANSWER: dict[str, Any] = {
     "type": "object",
     "properties": {"request": {"type": "string"}, "answer": {"type": "string"}},
     "required": ["request", "answer"],
@@ -401,6 +430,26 @@ class ResponseTask(RoadmapTask):
 
     def _evidence(self, about: Mapping[str, Any]) -> dict[str, Any]:
         return {**super()._evidence(about), "round_id": str(about["issued_on"]["round_id"])}
+
+    def _asked_for(self, about: Mapping[str, Any]) -> Mapping[str, Any]:
+        """What this response is to deliver, with each finding and request it answers named
+        by its identity, and offered only those: a real Analyst named them otherwise."""
+        turn = about["round"]
+        findings = [str(each["finding_id"]) for each in turn["findings"]]
+        requests = [str(each["request_id"]) for each in turn["requests"]]
+        answer = {**_ANSWER, "properties": {**_ANSWER["properties"], "finding": _naming(findings)}}
+        replied = {
+            **_REQUEST_ANSWER,
+            "properties": {**_REQUEST_ANSWER["properties"], "request": _naming(requests)},
+        }
+        return {
+            **self.delivered,
+            "properties": {
+                **self.delivered["properties"],
+                "findings": {"type": "array", "items": answer},
+                "requests": {"type": "array", "items": replied},
+            },
+        }
 
     def _briefing(self, about: Mapping[str, Any]) -> list[str]:
         roadmap = super()._briefing(about)

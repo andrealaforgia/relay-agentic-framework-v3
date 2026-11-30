@@ -2295,3 +2295,59 @@ async def test_an_analyst_response_set_aside_is_nobodys_turn(reviewing: Reviewin
 
     assert before["whose_turn"].startswith("the Product Owner's")
     assert not after["whose_turn"].startswith("the Product Owner's")
+
+
+async def test_each_model_is_offered_exactly_the_identities_it_may_name(
+    reviewing: Reviewing,
+) -> None:
+    """Step 4: a real Analyst named the findings it answered otherwise than by their
+    identities, three times. The Analyst's response, and the counterpart's next round,
+    each offer exactly the identities there are to name."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+    analyst = Reviewer({
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {"findings": [{"finding": finding, "verdict": "rebutted", "why": "UK"}],
+                      "requests": [], "then": "restate"},
+    })  # fmt: skip
+    await (await reviewing.analyst(analyst)).carry_out(await reviewing.work("respond"))
+    asked = analyst.asked[0].schema["properties"]["delivered"]["properties"]["findings"]
+    assert asked["items"]["properties"]["finding"] == {"enum": [finding]}
+    provider = Counterpart(accepting)
+
+    await (await reviewing.counterpart(provider)).carry_out(await reviewing.work("counterpart"))
+
+    verdicts = provider.asked[0].schema["properties"]["verdicts"]
+    assert verdicts["items"]["properties"]["finding"] == {"enum": [finding]}
+
+
+async def test_the_gate_shows_what_was_said_and_settled_in_the_review(reviewing: Reviewing) -> None:
+    """Step 4: a challenge answered and resolved is shown at the gate, with the rounds it
+    was raised and resolved in and how the Analyst answered, beside how the review ended."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+    await (await reviewing.analyst(Reviewer({
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {"findings": [{"finding": finding, "verdict": "rebutted",
+                                    "why": "the shop sells in the UK only"}],
+                      "requests": [], "then": "restate"},
+    }))).carry_out(await reviewing.work("respond"))  # fmt: skip
+
+    await (await reviewing.counterpart(Counterpart(accepting))).carry_out(
+        await reviewing.work("counterpart")
+    )
+
+    review = (await reviewing.gate())["manifest"]["review"]
+    assert review["outcome"] == "agreed"
+    [resolved] = review["resolved"]
+    assert resolved["claim"] == "exports are zero-rated"
+    assert (resolved["raised_in_round"], resolved["resolved_in_round"]) == (1, 2)
+    assert resolved["the_analyst_answered"]["why"] == "the shop sells in the UK only"
