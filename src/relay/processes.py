@@ -35,6 +35,8 @@ from relay.runtime import Relay, channel, wake
 EVERY = 15.0
 # How often a worker that found nothing looks again.
 IDLE = 0.5
+# How often a worker says it can serve; the control plane counts a beat for six of these.
+HEARTBEAT = 5.0
 
 
 def _marker(installation: str) -> str:
@@ -285,6 +287,24 @@ async def worker(
             return "this worker is stopping"
         return trouble[0] or None
 
+    async def heartbeat() -> None:
+        """Say, every few seconds, that this worker can serve: its lock held, and its Redis
+        the control plane's. Said apart from the delivery loop, which a long call holds."""
+        while not stop.is_set():
+            # A beat missed, for whatever reason, is a worker not seen to serve.
+            with contextlib.suppress(Exception):
+                if await session.held() and not await transport_is_the_control_planes(
+                    relay, broker
+                ):
+                    async with relay.pool.connection() as connection:
+                        await connection.execute(
+                            "UPDATE workers SET serving_at = clock_timestamp() WHERE worker_id = %s",
+                            (session.worker_id,),
+                        )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), HEARTBEAT)
+
+    beating = asyncio.create_task(heartbeat())
     serving: Any = Worker(
         session, relay.claims, relay.invocations, provider, relay.tasks[role], relay.boundaries,
         runtime, then=then, may_launch=may_launch, stated=stated, stopping=stop.is_set,
@@ -322,4 +342,7 @@ async def worker(
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), idle)
     finally:
+        beating.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await beating
         await session.stop()

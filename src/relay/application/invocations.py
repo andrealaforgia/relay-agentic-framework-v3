@@ -229,7 +229,7 @@ class Invocations:
         grant_id: uuid.UUID,
         prepared: Prepared,
         *,
-        authorised: Callable[[Connection], Awaitable[uuid.UUID | None]] | None = None,
+        authorised: Callable[[Connection], Awaitable[uuid.UUID | str | None]] | None = None,
     ) -> Admission:
         """Decide, under the assignment's lock, whether a provider may be called now.
 
@@ -279,11 +279,11 @@ class Invocations:
             # that asks for what Relay does not check.
             require_checkable(dict(prepared.schema))
             assessment = await authorised(connection) if authorised is not None else None
+            if isinstance(assessment, str):
+                # Refused for a reason of its own, said as it is.
+                return Admission("refused", reason=assessment)
             if authorised is not None and assessment is None:
-                return Admission(
-                    "refused",
-                    reason=BOUNDS_NOT_SHOWN,
-                )
+                return Admission("refused", reason=BOUNDS_NOT_SHOWN)
             invocation_id = uuid.uuid7()
             if assignment["kind"] == "counterpart":
                 # A counterpart's call is one of the exchange's allowance: a slot is taken
@@ -303,6 +303,14 @@ class Invocations:
                         "refused",
                         reason=f"the review's allowance of {frozen['allowance']} call(s) is used",
                     )
+                # Whatever this worker's host said it could not do for this exchange, it is
+                # being admitted a call of it: said in this transaction, or not at all
+                # (S4-S3A-2.2).
+                await connection.execute(
+                    "DELETE FROM counterpart_unable WHERE exchange_id = %s AND host = "
+                    "(SELECT host FROM workers WHERE worker_id = %s)",
+                    (exchange_id, worker.worker_id),
+                )
             attempt = (latest["attempt"] if latest is not None else 0) + 1
             admitted_on = {**stands, "grant_id": str(grant_id), "attempt": attempt}
             if assessment is not None:
@@ -1242,6 +1250,11 @@ async def _ended_for_good(
     # effects said they changed, so a decision made between two of them is seen.
     now = await _as_it_stands(connection, assignment)
     expected = invocation["expects"]
+    if assignment["kind"] == "counterpart" and "round" not in expected:
+        # Admitted by the build before step 3a's first review, which expected the feature's
+        # basis. What it is about is its round, and the round still being owed, which the
+        # work being live says, is what lets its reply reach the exchange (S4-S3A-2.1).
+        expected = {"round": now["round"]}
     if any(expected.get(name) != value for name, value in now.items()):
         return "what it was about has changed since the call was admitted"
     return ""

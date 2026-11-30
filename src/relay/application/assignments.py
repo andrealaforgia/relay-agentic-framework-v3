@@ -145,6 +145,15 @@ async def owe_again(
         feature_id=earlier["feature_id"],
         succeeds=predecessor,
     )
+    # The work a review's round names is the successor now: its result is the one that
+    # can take effect there (S4-S3A-2.8).
+    await connection.execute(
+        "UPDATE exchange_rounds SET response_by = %s WHERE response_by = %s",
+        (successor, predecessor),
+    )
+    await connection.execute(
+        "UPDATE exchange_rounds SET review_by = %s WHERE review_by = %s", (successor, predecessor)
+    )
     # A review is of one task of one cycle, whoever is asked to make it: the task is the
     # successor's now, and its grant is the one a checkout is handed to.
     await connection.execute(

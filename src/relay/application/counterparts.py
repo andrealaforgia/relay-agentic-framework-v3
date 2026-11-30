@@ -24,7 +24,10 @@ async def _eligible_hosts(
     worker and a pass, each that has said so, with why (S4-2.8, S4-3.7)."""
     workers = await (
         await connection.execute(
-            "SELECT worker_id, host FROM workers WHERE role = 'counterpart' ORDER BY started_at"
+            # Seen to serve lately: its lock held and its Redis the control plane's
+            # (S4-S3A-2.6).
+            "SELECT worker_id, host FROM workers WHERE role = 'counterpart' "
+            "AND serving_at > clock_timestamp() - interval '30 seconds' ORDER BY started_at"
         )
     ).fetchall()
     eligible: list[str] = []

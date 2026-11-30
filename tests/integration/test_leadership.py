@@ -935,3 +935,45 @@ async def test_a_project_registered_while_the_control_plane_runs_is_served_witho
         stop.set()
         await running
         await broker.delete(processes._marker(relay.installation))
+
+
+async def test_a_worker_is_seen_to_serve_only_while_its_redis_is_the_control_planes(
+    database: AsyncConnectionPool, broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S3A-2.6: alive on a Redis the control plane is not using, a worker reads no
+    deliveries, and its beat does not say it serves; on the control plane's Redis it does."""
+    from types import SimpleNamespace
+
+    from relay import processes
+    from relay.application.leadership import installation_of
+    from relay.processes import _marker
+
+    monkeypatch.setattr(processes, "HEARTBEAT", 0.05)
+    async with database.connection() as connection:
+        installation = await installation_of(connection)
+    relay: Any = SimpleNamespace(
+        pool=database, installation=installation, claims=None, invocations=None,
+        tasks={"counterpart": {}}, boundaries=None, streams=None,
+    )  # fmt: skip
+
+    async def led() -> int:
+        mine = await Leadership.take(database)
+        await mine.release()
+        return mine.term
+
+    term = await as_a_process(led)
+    stop = asyncio.Event()
+    serving = asyncio.create_task(
+        processes.worker(relay, broker, "counterpart", None, dict, stop, idle=0.05)  # type: ignore[arg-type]
+    )
+    try:
+        await asyncio.sleep(0.5)
+        assert await column_of(database, "SELECT serving_at FROM workers") == [None]
+        await broker.set(_marker(installation), term)
+        async with asyncio.timeout(10):
+            while await column_of(database, "SELECT serving_at FROM workers") == [None]:
+                await asyncio.sleep(0.05)
+    finally:
+        stop.set()
+        await asyncio.gather(serving, return_exceptions=True)
+        await broker.delete(_marker(installation))

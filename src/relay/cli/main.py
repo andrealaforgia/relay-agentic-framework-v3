@@ -354,8 +354,11 @@ async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
                 pool,
                 command,
                 asked.request_id,
-                "policy",
-                asked.statement.strip() if host is None else f"{host}: {asked.statement.strip()}",
+                *(
+                    ("policy", asked.statement.strip())
+                    if host is None
+                    else authority.policy_of_host(host, asked.statement.strip())
+                ),
             )
             if done is not None:
                 # Answered from its receipt, which is of one statement: the same handle

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -245,10 +246,12 @@ async def state_policy(
         raise Refused("a statement of policy says something")
     # A statement for one counterpart host, by its identity, is that host's alone: one
     # made for another host or for the installation says nothing of it (S4-1.7).
-    asked = statement if host is None else f"{host}: {statement}"
+    # A request for one host's statement is another action, of that host and statement
+    # both: never answered by an installation statement's receipt (S4-S3A-2.4).
+    action, asked = ("policy", statement) if host is None else policy_of_host(host, statement)
     async with pool.connection() as connection, connection.transaction():
         installation = await _locked_installation(connection)
-        done = await _receipt(connection, request_id, "policy", asked)
+        done = await _receipt(connection, request_id, action, asked)
         if done is not None:
             return _policy(done)
         _require_matches(passphrase, installation["passphrase"])
@@ -265,9 +268,7 @@ async def state_policy(
                 )
             ).fetchone()
             assert row is not None
-            await _keep_receipt(
-                connection, installation, request_id, "policy", asked, row["policy"]
-            )
+            await _keep_receipt(connection, installation, request_id, action, asked, row["policy"])
             return _policy(row["policy"])
         row = await (
             await connection.execute(
@@ -275,8 +276,12 @@ async def state_policy(
                 "'statement', %s::text, 'stated_by', %s::text, 'stated_at', now(), "
                 "'revision', coalesce((policy->>'revision')::int, 0) + 1, "
                 "'earlier', coalesce(policy->'earlier', '[]'::jsonb) || CASE WHEN policy ? "
-                "'statement' THEN jsonb_build_array(policy - 'earlier') ELSE '[]'::jsonb END) "
-                "RETURNING policy - 'earlier' AS policy",
+                "'statement' THEN jsonb_build_array(policy - 'earlier' - 'hosts') "
+                "ELSE '[]'::jsonb END) "
+                # Each counterpart host's statement is its own, and stays (S4-S3A-2.3).
+                "|| CASE WHEN policy ? 'hosts' THEN jsonb_build_object('hosts', policy->'hosts') "
+                "ELSE '{}'::jsonb END "
+                "RETURNING policy - 'earlier' - 'hosts' AS policy",
                 (statement, stated_by),
             )
         ).fetchone()
@@ -285,6 +290,12 @@ async def state_policy(
             connection, installation, request_id, "policy", statement, row["policy"]
         )
     return _policy(row["policy"])
+
+
+def policy_of_host(host: str, statement: str) -> tuple[str, str]:
+    """What a request for one host's statement is, for its receipt: its own action, and
+    the host and the statement, each whole."""
+    return "host-policy", json.dumps([host, statement])
 
 
 async def policy_of(pool: Pool, host: str | None = None) -> Policy | None:
@@ -314,6 +325,7 @@ __all__ = [
     "is_set",
     "matches",
     "policy_of",
+    "policy_of_host",
     "receipt_of",
     "require",
     "require_usable",

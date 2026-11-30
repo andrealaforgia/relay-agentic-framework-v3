@@ -21,6 +21,7 @@ from relay.application.exchanges import DISPOSITIONS, ReplyRefused, still_owed
 from relay.application.invocations import Effect, EffectRun, Invocations, Prepared
 from relay.application.stories import (
     _revisions_of,
+    _roadmap_material,
     analyst_responded,
     counterpart_replied,
     publish_roadmap_in,
@@ -131,6 +132,15 @@ class CounterpartTask:
             await self._unable(about["exchange_id"], why)
             raise ActionRefused(why)
         definition = await self._definition(about["exchange_id"])
+        workdir = self._workspaces.fresh()
+        try:
+            # Where the call will run, made now: a host that cannot make it cannot serve,
+            # and says so, before anything is admitted (S4-S3A-2.7).
+            workdir.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as cannot:
+            why = f"this host cannot make a place for the counterpart's call: {cannot}"
+            await self._unable(about["exchange_id"], why)
+            raise ActionRefused(why) from None
         lines = _counterpart_briefing(about)
         if last_problem:
             lines += [
@@ -149,7 +159,7 @@ class CounterpartTask:
                 read_on=read_on,
                 evidence={"round_id": str(round_id), "digest": about["digest"]},
             ),
-            self._workspaces.fresh(),
+            workdir,
             Confinement((), {}),
             self._timeout,
         )
@@ -178,15 +188,6 @@ class CounterpartTask:
         """Said by the worker when this host cannot launch the call: no pass of the bounds
         of its exact runtime, no statement of its policy (S4-S3A-1.8)."""
         await self._unable(uuid.UUID(assignment["issued_on"]["exchange_id"]), why)
-
-    async def served(self, assignment: Mapping[str, Any]) -> None:
-        """A call of this exchange was admitted on this host: whatever it said it could
-        not do, it can now."""
-        async with self._pool.connection() as connection, connection.transaction():
-            await connection.execute(
-                "DELETE FROM counterpart_unable WHERE exchange_id = %s AND host = %s",
-                (uuid.UUID(assignment["issued_on"]["exchange_id"]), self._host),
-            )
 
     def problem_with(self, reply: Any) -> str | None:
         """Its form: what it means is read where it is applied, against the exchange."""
@@ -474,6 +475,11 @@ class ResponseTask(RoadmapTask):
             now = await _revisions_of(connection, work["project_id"], work["feature_id"])
             if now != (read["revises"], read["replaces"]):
                 raise ActionRefused("the roadmap moved on while this response was being written")
+        reviewed = await (
+            await connection.execute(
+                "SELECT material FROM exchange_rounds WHERE round_id = %s", (round_id,)
+            )
+        ).fetchone()
         await analyst_responded(connection, round_id, response, restate=restate)
         if not restate:
             await publish_roadmap_in(
@@ -487,3 +493,21 @@ class ResponseTask(RoadmapTask):
                 replaces=read["replaces"],
                 submitted_for=work["assignment_id"],
             )
+            accepted = any(each["verdict"] == "accepted" for each in delivered["findings"])
+            _, proposed = await _revisions_of(connection, work["project_id"], work["feature_id"])
+            feature = await (
+                await connection.execute(
+                    "SELECT * FROM features WHERE project_id = %s AND feature_id = %s",
+                    (work["project_id"], work["feature_id"]),
+                )
+            ).fetchone()
+            assert reviewed is not None and feature is not None and proposed is not None
+            revised = await _roadmap_material(connection, work["project_id"], feature, proposed)
+            if accepted and revised["stories"] == reviewed["material"]["stories"]:
+                # A finding accepted is answered by a proposal that changes: the same
+                # stories again answer nothing (S4-S3A-2.9). Refused, and nothing of it
+                # stays.
+                raise ActionRefused(
+                    "a finding accepted is answered by a revision that changes the proposal, "
+                    "and this one proposes the same stories as the one reviewed"
+                )

@@ -124,9 +124,18 @@ class Reviewing(Review):
         self.counterpart_tasks[host] = task
         return task
 
-    async def session(self, role: str, host: str | None = None) -> WorkerSession:
+    async def session(
+        self, role: str, host: str | None = None, *, serving: bool = True
+    ) -> WorkerSession:
+        """A worker's session; seen to serve, as its process's heartbeat says, unless not."""
         session = await WorkerSession.start(self.db, role, host)
         self.sessions.append(session)
+        if serving:
+            async with self.db.connection() as connection:
+                await connection.execute(
+                    "UPDATE workers SET serving_at = clock_timestamp() WHERE worker_id = %s",
+                    (session.worker_id,),
+                )
         return session
 
     async def counterpart(
@@ -718,6 +727,7 @@ async def test_a_counterpart_worker_makes_its_call_directories_on_its_own_host(
     under the host's own place, whatever the installation's workspaces are."""
     import redis.asyncio as redis
 
+    from relay.git.checkout import name_attempts_under
     from relay.runtime import assemble, configure
     from tests.integration.conftest import REDIS_URL
 
@@ -730,6 +740,7 @@ async def test_a_counterpart_worker_makes_its_call_directories_on_its_own_host(
         relay = await assemble(reviewing.db, broker, host="host-b", calls=tmp_path / "calls")
     finally:
         await broker.aclose()
+        name_attempts_under("")  # what assembling a process says, said for this test only
     task = relay.tasks["counterpart"]["counterpart"]
     task._definitions = [reviewing.codex_agents]
     work = await reviewing.work("counterpart")
@@ -948,3 +959,196 @@ async def test_a_counterpart_hosts_policy_is_its_own_statement_and_no_other(
     async with reviewing.db.connection() as connection:
         assert await stated_policy(connection, "host-b") == "none on B"
     assert (await authority.policy_of(reviewing.db, "host-b")).statement == "none on B"  # type: ignore[union-attr]
+
+
+# Astra's second review of step 3a.
+
+
+async def test_a_result_admitted_by_the_build_before_is_applied_by_its_round_after_upgrade(
+    reviewing: Reviewing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S3A-2.1: a returned acceptance, admitted when what a counterpart's call expected
+    was the feature's basis, is applied by recovery to its round: one agreed gate, one slot."""
+    await reviewing.with_counterpart(calls=1)
+    await reviewing.propose(STANDARD_RATE)
+    provider = Counterpart(accepting)
+    worker = await reviewing.counterpart(provider)
+
+    async def not_yet(*_: Any) -> str:
+        return "held"
+
+    monkeypatch.setattr(reviewing.invocations, "apply", not_yet)
+    await worker.carry_out(await reviewing.work("counterpart"))
+    monkeypatch.undo()
+    async with reviewing.db.connection() as connection:
+        await connection.execute("UPDATE invocations SET expects = '{\"basis\": 0}'::jsonb")
+    for session in reviewing.sessions:
+        await session.stop()
+    reviewing.sessions.clear()
+
+    await reviewing.invocations.recover(PROJECT)
+
+    assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "agreed"
+    assert await reviewing.world.column("SELECT used FROM exchanges") == [1]
+    assert len(provider.asked) == 1
+
+
+async def test_restating_one_scope_of_policy_keeps_the_other(reviewing: Reviewing) -> None:
+    """S4-S3A-2.3: in both orders, and each host's revisions go on from where they were."""
+    from relay.application import authority
+    from relay.runtime import stated_policy
+
+    secret = "a passphrase of length"
+    await authority.set_first(reviewing.db, secret)
+    host = await authority.state_policy(reviewing.db, secret, "none on B", "ops", host="host-b")
+    await authority.state_policy(reviewing.db, secret, "none", "ops")
+    async with reviewing.db.connection() as connection:
+        assert await stated_policy(connection, "host-b") == "none on B"
+    again = await authority.state_policy(
+        reviewing.db, secret, "still none on B", "ops", host="host-b"
+    )
+    assert (host.revision, again.revision) == (1, 2)
+    installation = await authority.state_policy(reviewing.db, secret, "none at all", "ops")
+    assert installation.revision == 2
+    async with reviewing.db.connection() as connection:
+        assert await stated_policy(connection, "host-b") == "still none on B"
+        assert await stated_policy(connection) == "none at all"
+
+
+async def test_a_host_statements_receipt_answers_no_request_for_another_scope(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-2.4: host H's statement S, and the installation statement "H: S"."""
+    from relay.application import authority
+
+    secret = "a passphrase of length"
+    await authority.set_first(reviewing.db, secret)
+    await authority.state_policy(reviewing.db, secret, "S", "ops", "request-1", host="H")
+
+    with pytest.raises(authority.Refused, match="was for something else"):
+        await authority.state_policy(reviewing.db, secret, "H: S", "ops", "request-1")
+
+
+async def test_a_worker_refused_for_its_own_reason_says_nothing_of_its_host(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-2.5: a worker stopping as its call is admitted is refused as stopping, and
+    its host is not put on record as unable."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    worker = await reviewing.counterpart(Counterpart(accepting))
+
+    async def stopping_at_admission(connection: Any) -> str | None:
+        return "this worker is stopping" if connection is not None else None
+
+    worker._may_launch = stopping_at_admission
+
+    assert await worker.carry_out(await reviewing.work("counterpart")) == (
+        "refused: this worker is stopping"
+    )
+    assert await reviewing.rows("SELECT * FROM counterpart_unable") == []
+
+
+async def test_a_worker_not_seen_to_serve_is_not_a_counterpart(reviewing: Reviewing) -> None:
+    """S4-S3A-2.6: alive, with a pass, and not serving (another Redis, say)."""
+    await reviewing.with_counterpart(patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    await reviewing.session("counterpart", "host-b", serving=False)
+
+    await reviewing.control_plane()
+
+    assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "not_reviewed"
+
+
+async def test_a_host_that_cannot_make_a_place_for_the_call_says_so_before_admission(
+    reviewing: Reviewing, tmp_path: Path
+) -> None:
+    """S4-S3A-2.7."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    blocked = tmp_path / "calls"
+    blocked.write_text("a file, where the calls would be")
+    worker = await reviewing.counterpart(Counterpart(accepting))
+    worker._tasks["counterpart"]._workspaces = Workspaces(blocked)
+
+    left = await worker.carry_out(await reviewing.work("counterpart"))
+
+    assert left.startswith("refused: this host cannot make a place for the counterpart's call")
+    assert await reviewing.rows("SELECT * FROM exchange_slots") == []
+    [unable] = await reviewing.rows("SELECT host FROM counterpart_unable")
+    assert unable["host"] == "host-b"
+
+
+async def test_response_work_owed_again_after_a_question_can_publish_its_revision(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-2.8: the Analyst asks the Product Owner instead of responding; the answer
+    owes the response again, and the successor's revision takes effect."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.rows("SELECT finding_id FROM exchange_findings")
+    asking = Reviewer({
+        "outcome": "question", "assumptions": [],
+        "question": {"text": "Do we sell abroad?", "why": "it decides the finding",
+                     "options": ["yes", "no"]},
+    })  # fmt: skip
+    await (await reviewing.analyst(asking)).carry_out(await reviewing.work("respond"))
+    [question] = await reviewing.world.column("SELECT question_id FROM questions")
+    await reviewing.world.answer(question, "UK only")
+    successor = await reviewing.work("respond")
+    assert successor["state"] == "wanted" and successor["succeeds"] is not None
+    revising = Reviewer({
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {
+            "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
+                          "why": "UK only, as answered"}],
+            "requests": [], "then": "revise",
+            "stories": [{"change": "new", "story_id": "S1", "title": "Standard rate, UK",
+                         "outcome": "a gross price for a UK sale",
+                         "criteria": [{"id": "AC1", "text": "100 net is shown as 120"}]}],
+        },
+    })  # fmt: skip
+
+    assert await (await reviewing.analyst(revising)).carry_out(successor) == "applied"
+
+    [published] = await reviewing.rows(
+        "SELECT submitted_for FROM roadmaps WHERE state = 'proposed'"
+    )
+    assert published["submitted_for"] == successor["assignment_id"]
+
+
+async def test_an_accepted_finding_is_not_answered_by_the_same_stories_again(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-2.9."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.rows("SELECT finding_id FROM exchange_findings")
+    same = {
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {
+            "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
+                          "why": "true"}],
+            "requests": [], "then": "revise",
+            "stories": [{"change": "new", "story_id": "S1", "title": STANDARD_RATE.title,
+                         "outcome": STANDARD_RATE.outcome,
+                         "criteria": [{"id": k, "text": v}
+                                      for k, v in STANDARD_RATE.criteria.items()]}],
+        },
+    }  # fmt: skip
+
+    await (await reviewing.analyst(Reviewer(same, same, same))).carry_out(
+        await reviewing.work("respond")
+    )
+
+    assert await reviewing.world.column("SELECT count(*) FROM roadmaps") == [1]
+    assert await reviewing.world.column("SELECT state FROM exchange_rounds") == ["replied"]
+    reasons = await reviewing.world.column("SELECT reason FROM invocations WHERE role = 'analyst'")
+    assert reasons and all("the same stories" in str(each) for each in reasons)

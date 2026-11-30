@@ -269,13 +269,17 @@ class Worker:
                     connection: Connection,
                     boundary: str = boundary,
                     policy: str | None = runtime.get("remote_policy"),
-                ) -> uuid.UUID | None:
-                    if self._may_launch is not None and await self._may_launch(connection):
-                        return None
+                ) -> uuid.UUID | str | None:
+                    # Why not, said as itself: a worker that is stopping, or reads another
+                    # Redis, says nothing of what its host can serve (S4-S3A-2.5).
+                    if self._may_launch is not None and (
+                        held := await self._may_launch(connection)
+                    ):
+                        return held
                     if self._stated is not None and await self._stated(connection) != policy:
                         # The statement was changed after this call's bounds were worked
                         # out from it. A pass of those bounds says nothing of these.
-                        return None
+                        return "the statement of policy changed while the call was prepared"
                     # No call is made within bounds nobody has seen hold here: not on a
                     # new version of the CLI, not under changed settings, not after a
                     # pass has gone stale or a later run of the suite has failed. Asked
@@ -291,8 +295,6 @@ class Worker:
                     continue
                 if admission.outcome == "refused" and admission.reason == BOUNDS_NOT_SHOWN:
                     await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN)
-                if admission.outcome == "admitted" and (served := getattr(task, "served", None)):
-                    await served(assignment)
                 if admission.outcome in ("refused", "stale"):
                     # Nothing will be done under this grant now. If it owns nothing, it
                     # is handed back, so that the work can be taken up again when

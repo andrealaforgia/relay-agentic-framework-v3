@@ -76,6 +76,7 @@ SHIPPED = {
     "0027_exchanges_of_cancelled_features.sql": "e3bf01fa978bf959b32898f048837dba40c1d9cee8e193c42d64f134d6c0b505",
     "0028_gates_of_cancelled_features.sql": "9303e7e4b28292cab4f64014c15409fb1a026b477383e9b5dac132d613f4a150",
     "0029_counterpart_work.sql": "4d3e6f9e310647259627c4dbd09ef02501f2b28e90c114fa34174a9b1a2ef747",
+    "0030_workers_serving.sql": "01736a5a6423a0a19fde28cfcc06f72cef7e44c136a9084dab366288d0df35fb",
 }
 
 
