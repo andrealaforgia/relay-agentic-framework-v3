@@ -62,10 +62,10 @@ async def _eligible_hosts(
                 "SELECT reason FROM counterpart_unable u WHERE exchange_id = %s AND worker_id = %s "
                 # A worker that said its exact runtime had no pass is not taken at its word
                 # once a pass is on record after it said so (S4-S3B-2.5).
+                # A pass of exactly the boundary it lacked (S4-S3B-3.5).
                 "AND NOT (reason = %s AND EXISTS (SELECT 1 FROM boundary_passes p WHERE "
-                "p.role = 'counterpart' AND p.passed AND p.runtime->>'host' = %s "
-                "AND p.observed_at > u.recorded_at))",
-                (exchange["exchange_id"], worker["worker_id"], BOUNDS_NOT_SHOWN, worker["host"]),
+                "p.digest = u.digest AND p.passed AND p.observed_at > u.recorded_at))",
+                (exchange["exchange_id"], worker["worker_id"], BOUNDS_NOT_SHOWN),
             )
         ).fetchone()
         if said is not None:

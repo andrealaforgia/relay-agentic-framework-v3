@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 from psycopg_pool import AsyncConnectionPool
 
 from relay.application import authority
@@ -293,5 +294,44 @@ async def test_the_doctor_tries_the_profile_of_a_review_under_way(
         )
         assert isinstance(passed, dict)
         assert (passed["model"], passed["effort"]) == ("gpt-6-luna", "")
+        # Its review ends; the same request sent again still reads what it did, and
+        # launches nothing (S4-S3B-3.6).
+        handle = tried.out.split()[1]
+        async with database.connection() as connection:
+            await connection.execute("UPDATE exchanges SET state = 'closed'")
+        again = desk.anyone("doctor", "--boundary", "--counterpart", "--calls", "1",
+                            "--review", "F1", "--request-id", handle)  # fmt: skip
+        assert again.code == 0 and "as on record" in again.out, again.printed + again.out
+        assert len(stand_in.launched()) == 1
     finally:
         name_attempts_under("")
+
+
+async def test_an_earlier_stale_extension_receipt_is_found_by_the_journal(
+    database: AsyncConnectionPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S3B-3.8: the build before kept an extension's receipt by the feature alone, and
+    one that went stale wrote no event. Its project is the one this machine's journal noted
+    it in; another project's request of the same words is not it."""
+    from psycopg.types.json import Jsonb
+
+    from relay.cli import deciding, journal
+    from relay.domain.story import Receipt
+
+    monkeypatch.setenv("RELAY_STATE_DIR", str(tmp_path))
+    journal.note(journal.journal_file(), ["extend", "F1", "1"], "an-installation", "vat", "r-old")
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO human_actions (principal, request_id, target, action, payload, digest, "
+            "disposition, outcome) VALUES (%s, 'r-old', 'F1', 'extend', %s, 'd', 'stale', "
+            "'nothing changed: the allowance has changed since it was shown')",
+            (PRODUCT_OWNER.identity, Jsonb({"calls": "1", "allowance": "3"})),
+        )
+
+    found = await deciding.receipt_on_record(database, "r-old", "vat", "extend", "F1", "1", None)
+
+    assert found == Receipt(
+        "stale", "nothing changed: the allowance has changed since it was shown"
+    )
+    with pytest.raises(deciding.CannotDecide, match="something else"):
+        await deciding.receipt_on_record(database, "r-old", "other", "extend", "F1", "1", None)

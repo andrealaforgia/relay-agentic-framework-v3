@@ -368,7 +368,13 @@ async def _next(
     if exchange["state"] == "waiting":
         # A required counterpart that cannot be had: the exchange waits for one, or for
         # the Product Owner to go on without, and presenting it again changes neither
-        # (S4-S2-1.4).
+        # (S4-S2-1.4). A round offered on other material than this is no longer owed: no
+        # reply to it is to settle anything (S4-S3B-3.2).
+        await connection.execute(
+            "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = %s "
+            "AND state = 'owed' AND digest <> %s",
+            (exchange["exchange_id"], digest),
+        )
         return {"held": exchange["exchange_id"]}
     rounds = await _rounds(connection, exchange["exchange_id"])
     owed = [each for each in rounds if each["state"] in ("owed", "replied")]
@@ -381,31 +387,12 @@ async def _next(
             (each["round_id"],),
         )
     issued = _issued(rounds)
-    if exchange["policy"] != "disabled" and len(issued) < exchange["cap"]:
-        round_id = uuid.uuid7()
-        await connection.execute(
-            "INSERT INTO exchange_rounds (round_id, exchange_id, number, roadmap_revision, "
-            "material, digest) VALUES (%s, %s, %s, %s, %s, %s)",
-            (round_id, exchange["exchange_id"], (rounds[-1]["number"] + 1) if rounds else 1,
-             revision, Jsonb(dict(material)), digest),
-        )  # fmt: skip
-        await connection.execute(
-            "UPDATE exchanges SET state = 'open' WHERE exchange_id = %s", (exchange["exchange_id"],)
-        )
-        await _owe_work(connection, exchange, round_id, COUNTERPART)
-        await append_event(
-            connection,
-            exchange["project_id"],
-            "exchange.round_owed",
-            subject_id=exchange["feature_id"],
-            payload={
-                "exchange_id": str(exchange["exchange_id"]),
-                "round_id": str(round_id),
-                "material_digest": digest,
-                "roadmap_revision": revision,
-            },
-        )
-        return {"held": round_id}
+    if (
+        exchange["policy"] != "disabled"
+        and len(issued) < exchange["cap"]
+        and not exchange.get("no_more_rounds")
+    ):
+        return {"held": await issue_round(connection, exchange, rounds, revision, material)}
     # No round left, or none to have: the gate opens, as what it is. Except that a
     # required review never reaches a gate unreviewed: with no reply on record, it waits
     # for a counterpart or for the Product Owner to go on without (S4-S2-2.4).
@@ -960,13 +947,13 @@ async def unavailable(
         "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = %s AND state = 'owed'",
         (exchange_id,),
     )
-    if because == "set_aside":
-        # The Product Owner went on without this counterpart's call: no further round is
-        # bought in this review, whatever reconfirmation follows (S4-S3B-2.1).
+    if because == "set_aside" and exchange["policy"] == "best_effort":
+        # The Product Owner went on without this counterpart's call: a best-effort review
+        # buys no further round, whatever reconfirmation follows (S4-S3B-2.1). Its cap is
+        # as it was: a required review waits for the person, and keeps every round it
+        # was given (S4-S3B-3.3).
         await connection.execute(
-            "UPDATE exchanges SET cap = (SELECT count(*) FROM exchange_rounds WHERE "
-            "exchange_id = %s AND number >= 1) WHERE exchange_id = %s",
-            (exchange_id, exchange_id),
+            "UPDATE exchanges SET no_more_rounds = true WHERE exchange_id = %s", (exchange_id,)
         )
     if exchange["policy"] == "required":
         await connection.execute(
@@ -1220,7 +1207,11 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
             "(SELECT a.kind || CASE WHEN a.state = 'asked' THEN ':asked' ELSE ':parked' END "
             "FROM assignments a WHERE a.issued_on->>'exchange_id' = "
             "e.exchange_id::text AND ((a.state IN ('wanted', 'granted') AND a.parked IS NOT "
-            "NULL) OR a.state = 'asked') AND NOT EXISTS (SELECT 1 FROM assignments b WHERE "
+            # Parked, with the person still asked about it: set aside, nobody's turn
+            # (S4-S3B-3.12).
+            "NULL AND EXISTS (SELECT 1 FROM inbox_items i JOIN invocations v USING "
+            "(invocation_id) WHERE v.assignment_id = a.assignment_id AND i.state = 'open')) "
+            "OR a.state = 'asked') AND NOT EXISTS (SELECT 1 FROM assignments b WHERE "
             "b.succeeds = a.assignment_id) LIMIT 1) AS stopped "
             "FROM exchanges e WHERE e.project_id = %s "
             "AND e.state IN ('open', 'waiting') ORDER BY e.started_at",
@@ -1253,3 +1244,38 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
         }
         for each in rows
     ]
+
+
+async def issue_round(
+    connection: Connection,
+    exchange: Mapping[str, Any],
+    rounds: Sequence[Mapping[str, Any]],
+    revision: int,
+    material: Mapping[str, Any],
+) -> uuid.UUID:
+    """A round of this material, owed to the counterpart as work. The exchange is open."""
+    digest = digest_of(material)
+    round_id = uuid.uuid7()
+    await connection.execute(
+        "INSERT INTO exchange_rounds (round_id, exchange_id, number, roadmap_revision, "
+        "material, digest) VALUES (%s, %s, %s, %s, %s, %s)",
+        (round_id, exchange["exchange_id"], (rounds[-1]["number"] + 1) if rounds else 1,
+         revision, Jsonb(dict(material)), digest),
+    )  # fmt: skip
+    await connection.execute(
+        "UPDATE exchanges SET state = 'open' WHERE exchange_id = %s", (exchange["exchange_id"],)
+    )
+    await _owe_work(connection, exchange, round_id, COUNTERPART)
+    await append_event(
+        connection,
+        exchange["project_id"],
+        "exchange.round_owed",
+        subject_id=exchange["feature_id"],
+        payload={
+            "exchange_id": str(exchange["exchange_id"]),
+            "round_id": str(round_id),
+            "material_digest": digest,
+            "roadmap_revision": revision,
+        },
+    )
+    return round_id

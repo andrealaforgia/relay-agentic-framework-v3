@@ -650,6 +650,30 @@ async def _counterpart_boundary(
     except (HostIdentityDamaged, OSError) as cannot:
         print(f"relay: {cannot}", file=sys.stderr)
         return 1
+    if asked.request_id:
+        # Sent again: what it did is read first, by the request alone, whichever build of
+        # Relay worded its handle and whatever has become of its review since (S4-S3B-3.6,
+        # 3.7). Of this installation's requests only.
+        async with pool.connection() as connection:
+            known = await (
+                await connection.execute(
+                    "SELECT installation::text AS installation FROM boundary_requests "
+                    "WHERE request_id = %s",
+                    (asked.request_id,),
+                )
+            ).fetchone()
+        done = await BoundaryRuns(pool, Boundaries(pool), _no_suite).of_request(
+            asked.request_id, COUNTERPART
+        )
+        if known is not None and done is not None:
+            if known["installation"] != await _installation(pool):
+                print(
+                    f"relay: request {asked.request_id} was made of another installation",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"request {asked.request_id}", flush=True)
+            return _said_of_counterpart_run(done, host)
     # A review's own profile is resolved before the handle is taken, and named in it with
     # its project: the request is of that review, wherever it is sent again from
     # (S4-S3B-2.9). Without `--review`, the handle is worded as the build before worded it,

@@ -302,7 +302,9 @@ class Worker:
                     stale += 1
                     continue
                 if admission.outcome == "refused" and admission.reason == BOUNDS_NOT_SHOWN:
-                    await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN)
+                    # Said with the boundary it lacked: a pass of that, and nothing else,
+                    # repairs it (S4-S3B-3.5).
+                    await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN, boundary)
                 if admission.outcome in ("refused", "stale"):
                     # Nothing will be done under this grant now. If it owns nothing, it
                     # is handed back, so that the work can be taken up again when
@@ -504,9 +506,11 @@ def _asks(reply: Any) -> bool:
     return isinstance(reply, dict) and reply.get("question") is not None
 
 
-async def _cannot_serve(task: Task, assignment: Mapping[str, Any], why: str) -> None:
+async def _cannot_serve(
+    task: Task, assignment: Mapping[str, Any], why: str, lacking: str | None = None
+) -> None:
     """Tell a task that would know (the counterpart's) that this host cannot serve this
     work, and why: what the control plane decides availability by (S4-3.7, S4-S3A-1.8)."""
     hook = getattr(task, "cannot_serve", None)
     if hook is not None:
-        await hook(assignment, why)
+        await hook(assignment, why, lacking)

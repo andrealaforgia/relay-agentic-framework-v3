@@ -2714,6 +2714,19 @@ async def review_wanted_again(connection: Connection, exchange: dict[str, Any]) 
             (exchange["exchange_id"],),
         )
     ).fetchone()
+    if (
+        last is not None
+        and last["state"] == "owed"
+        and last["digest"] == exchanges.digest_of(material)
+    ):
+        # Already offered to a counterpart that appeared, and owed: wanted, and nothing more
+        # is owed or charged for it (S4-S3B-3.4).
+        await connection.execute(
+            "UPDATE exchanges SET state = 'open', waiting_for = NULL, waiting_since = NULL "
+            "WHERE exchange_id = %s",
+            (exchange["exchange_id"],),
+        )
+        return Receipt("effective", "the counterpart's review is wanted again")
     revive = (
         last is not None
         and last["state"] == "abandoned"
@@ -2781,17 +2794,30 @@ async def offer_to_a_counterpart(connection: Connection, exchange: dict[str, Any
         )
     ).fetchone()
     if (
-        last is None
-        or last["state"] != "abandoned"
-        or last["digest"] != exchanges.digest_of(material)
+        last is not None
+        and last["state"] == "abandoned"
+        and last["digest"] == (exchanges.digest_of(material))
+    ):
+        await connection.execute(
+            "UPDATE exchange_rounds SET state = 'owed', issued_at = clock_timestamp() "
+            "WHERE round_id = %s",
+            (last["round_id"],),
+        )
+        await exchanges.owe_review_again(connection, exchange, last["round_id"])
+        return True
+    rounds = await exchanges._rounds(connection, exchange["exchange_id"])
+    if (
+        (last is not None and last["state"] == "owed")
+        or len(exchanges._issued(rounds)) >= exchange["cap"]
+        or exchange.get("no_more_rounds")
     ):
         return False
+    # The proposal has changed since its last round: a round of it as it now stands, if one
+    # is left, offered as the last would have been (S4-S3B-3.2). The review still waits.
+    await exchanges.issue_round(connection, exchange, rounds, proposed, material)
     await connection.execute(
-        "UPDATE exchange_rounds SET state = 'owed', issued_at = clock_timestamp() "
-        "WHERE round_id = %s",
-        (last["round_id"],),
+        "UPDATE exchanges SET state = 'waiting' WHERE exchange_id = %s", (exchange["exchange_id"],)
     )
-    await exchanges.owe_review_again(connection, exchange, last["round_id"])
     return True
 
 

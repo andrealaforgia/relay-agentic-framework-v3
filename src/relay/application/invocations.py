@@ -297,17 +297,34 @@ class Invocations:
                 exchange_id = uuid.UUID(assignment["issued_on"]["exchange_id"])
                 frozen = await (
                     await connection.execute(
-                        "SELECT allowance FROM exchanges WHERE exchange_id = %s FOR UPDATE",
+                        "SELECT allowance, state, waiting_for FROM exchanges "
+                        "WHERE exchange_id = %s FOR UPDATE",
                         (exchange_id,),
                     )
                 ).fetchone()
                 assert frozen is not None
+                if frozen["state"] != "open" and not (
+                    frozen["state"] == "waiting" and frozen["waiting_for"] == "counterpart"
+                ):
+                    # Waived, or otherwise ended, while the call was being prepared.
+                    return Admission(
+                        "refused", reason="the review this work is for is no longer open"
+                    )
                 reserved = await reserve_slot(connection, exchange_id, invocation_id)
                 if not reserved:
                     return Admission(
                         "refused",
                         reason=f"the review's allowance of {frozen['allowance']} call(s) is used",
                     )
+                # A review that waited for a counterpart has one: shown to be able to serve
+                # it, it is admitted its call, and the wait ends, and its item closes, in
+                # this transaction. A worker that could not serve ended nothing (S4-2.5,
+                # S4-S3B-3.1).
+                await connection.execute(
+                    "UPDATE exchanges SET state = 'open', waiting_for = NULL, "
+                    "waiting_since = NULL WHERE exchange_id = %s AND state = 'waiting'",
+                    (exchange_id,),
+                )
                 # Whatever this worker's host said it could not do for this exchange, it is
                 # being admitted a call of it: said in this transaction, or not at all
                 # (S4-S3A-2.2).
@@ -1257,8 +1274,13 @@ async def _as_it_stands(connection: Connection, assignment: dict[str, Any]) -> d
         # the exchange, which keeps it as evidence of what it reviewed (S4-S3A-1.2).
         round_ = await (
             await connection.execute(
-                "SELECT r.state, e.state AS exchange_state FROM exchange_rounds r "
-                "JOIN exchanges e USING (exchange_id) WHERE r.round_id = %s",
+                # A review waiting for a counterpart is the counterpart's as an open one is:
+                # its wait ending where the call is admitted changes nothing the call is
+                # about.
+                "SELECT r.state, CASE WHEN e.state = 'waiting' AND e.waiting_for = "
+                "'counterpart' THEN 'open' ELSE e.state END AS exchange_state "
+                "FROM exchange_rounds r JOIN exchanges e USING (exchange_id) "
+                "WHERE r.round_id = %s",
                 (uuid.UUID(assignment["issued_on"]["round_id"]),),
             )
         ).fetchone()

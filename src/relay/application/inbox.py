@@ -127,10 +127,11 @@ async def parked_evidence(connection: Connection, invocation_id: Any) -> dict[st
     review = (
         await (
             await connection.execute(
-                "SELECT e.provider, e.model, e.used, e.allowance FROM exchanges e "
-                "JOIN assignments a ON a.issued_on->>'exchange_id' = e.exchange_id::text "
-                "WHERE a.assignment_id = %s",
-                (call["assignment_id"],),
+                "SELECT e.provider, e.model, e.used, e.allowance, (SELECT s.released_at IS NULL "
+                "FROM exchange_slots s WHERE s.invocation_id = %s) AS holds_a_slot "
+                "FROM exchanges e JOIN assignments a "
+                "ON a.issued_on->>'exchange_id' = e.exchange_id::text WHERE a.assignment_id = %s",
+                (invocation_id, call["assignment_id"]),
             )
         ).fetchone()
         if call["kind"] == "counterpart"
@@ -140,10 +141,16 @@ async def parked_evidence(connection: Connection, invocation_id: Any) -> dict[st
         {
             "review_calls_allowed": review["allowance"],
             "review_calls_used": review["used"],
+            # As the call's slot actually stands: held, or given back because the call was
+            # found never to have started (S4-S3B-3.10).
             "a_retry": (
                 f"authorises one more call of {review['provider']} {review['model']}, whose "
-                "price Relay does not know; it needs a call of the allowance free besides the "
-                "one this call holds"
+                "price Relay does not know; "
+                + (
+                    "it needs a call of the allowance free besides the one this call holds"
+                    if review["holds_a_slot"]
+                    else "this call's slot was given back, and the retry is within the allowance"
+                )
             ),
         }
         if review is not None
@@ -466,7 +473,8 @@ async def items_in(connection: Connection, project_id: str) -> list[Item]:
     ).fetchall()
     for review in waiting:
         shown = await review_evidence(connection, review["exchange_id"])
-        assert shown is not None
+        if shown is None:
+            continue  # taken up by a worker between the two reads: not waiting (S4-S3B-3.9)
         found.append(
             Item(
                 str(review["exchange_id"]),

@@ -112,3 +112,42 @@ Reservations:
 - **Nothing checks that a finding is true.**
 
 `make check` on the commit that closes the part, run with compiled files cleared first: 1636 tests, 6 skipped (the ones that make paid calls).
+
+## Step 3b as built: what the Product Owner can do about a review
+
+| Round | Astra's disposition | What it found |
+|---|---|---|
+| 14 | CHALLENGE, 14 | An extension funding another exchange; exact replays of the new decisions refused; a late result undoing a set-aside; a stale retry stranding a review; a returning worker unable to take a review; a waiver not of the dispute or of its occasion; another provider tried; a call limit the doctor could ignore; a frozen review needing a pass the doctor could not make; a paid result unreadable on replay; the doctor reading a revoked pass; patience changed under a review; a retry's terms unsaid; the wrong person named on the board |
+| 15 | CHALLENGE, 13 | A best-effort set-aside buying another round; a late refund reopening parked work; a waiver of material not shown; seeing a worker ending the wait; a repaired pass not counting; waits from before the upgrade; extension replays; the doctor's handle; a `--review` request changing projects; a retry consuming another host's attempt; a code for an impossible extension; numbers a review cannot hold; a parked response shown as a question |
+| 16 | CHALLENGE, 12 | An ineligible worker closing the waiver; an offered round reviewing superseded material; a set-aside cutting a required review's rounds; a retry of an offered round answered stale; a pass for another boundary repairing a refusal; a `--review` result unreadable once its review ends; the second build's doctor handles; an earlier stale extension receipt; the inbox failing when a review is taken; a parked call's terms after a refund; the upgrade reading a mention of an allowance as one used; a set-aside response named as the Product Owner's turn |
+
+Thirty-nine findings, every one reachable, every one fixed. **The part was not accepted.** Round 16's twelve were fixed without a further round and are not reviewed.
+
+What it does:
+
+- **The effort.** A review fixes its reasoning effort (`xhigh` by default), its patience and its other limits when it starts. The counterpart's call is made at that effort, and only a pass at it counts.
+- **The item "a counterpart is needed".** A required review that cannot get a counterpart waits, as an item that says why (no worker, its allowance used, or its call set aside) and shows the dispute: each finding and request, the proposal's material and revision, and since when it has waited.
+  - `relay retry` wants the work again. With a slot free it owes the same round again, or a new one if the proposal changed. With no round left it opens the dispute's gate. Otherwise it is stale and changes nothing.
+  - `relay waive` opens the gate as it stands, saying it was waived.
+  - Each is held to the review and the occasion as shown, and replayed by its receipt.
+- **A returning counterpart.** A review that waited only for want of a counterpart is offered to one that appears: its round, or a round of the proposal as it now stands. It waits until a worker is admitted a call of it, after its bounds are shown to hold, and only then does the wait end and the item close. Nothing is offered while the feature is paused. A worker's refusal for want of a pass is repaired only by a pass of the boundary it lacked.
+- **Allowance and parked calls.** `relay extend FEATURE CALLS`, also `relay counterpart extend`, is held to the review and allowance shown and authorises nothing. A parked counterpart call's retry shows its terms, and is refused with no slot free. A late refund leaves the park as it is. Setting a call aside moves the review on in its own transaction, and ends a best-effort review's rounds.
+- **Configuration and the doctor.** `relay counterpart show | set` sets only what Relay can serve and store. `relay doctor --boundary --counterpart --calls N [--review FEATURE]` tries this host's bounds, at a review's own profile if asked, and reads a request's result first when it is sent again. The plain doctor reports the counterpart as admission would judge it.
+- **What is shown.** The board and the session show each review and whose turn it is, including when it is the Product Owner's on a parked call or a question. The guide has the counterpart.
+
+Deliberate breakage across the part and its three rounds: 63 breakages. 58 were caught at first. Four survivors each showed a test missing or too short, now added or carried further: a decision held to the review as shown, the occasion of a wait, offered work outliving the wait, and a required review's next round after a set-aside. One was aimed at a line the formatter had rewrapped and was caught when aimed again.
+
+Reservations:
+
+- **Round 16's fixes are not reviewed.**
+- **The doctor's earlier handles** are read by request, not replayed from databases of those builds.
+- **Two checkouts** are not played for a `--review` request; its project and review are in its handle.
+- **An earlier stale extension receipt** is tested at the receipt reader, with a journal entry, not through a command, since no command now makes one.
+- **A required review whose last round no longer fits the proposal** is offered a new round only if one is left. Otherwise it waits for the person.
+- **Nothing checks that a finding is true.**
+
+## Step 3, closed
+
+Step 3a's 29 findings and step 3b's 39 were all fixed; neither part was accepted. Each part's last round of fixes is unreviewed. Step 4, the real exchange, is next.
+
+GATE

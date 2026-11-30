@@ -25,6 +25,7 @@ from relay.application.inbox import (
     Item,
 )
 from relay.application.stories import MOST_CALLS_AT_ONCE, closure_in, live_review, standings_in
+from relay.cli import journal
 from relay.cli.terminal import visible
 from relay.domain.story import (
     HumanAction,
@@ -491,9 +492,19 @@ async def receipt_on_record(
                     (request_id,),
                 )
             ).fetchone()
-            same_target = (
-                recorded == typed and extended is not None and extended["project_id"] == project_id
+            # One that went stale wrote no event: its project is the one this machine's
+            # journal noted it in, if it noted it (S4-S3B-3.8).
+            noted = [
+                each.project
+                for each in journal.read(journal.journal_file())
+                if each.request_id == request_id
+            ]
+            of_project = (
+                extended["project_id"] == project_id
+                if extended is not None
+                else bool(noted) and noted[0] == project_id
             )
+            same_target = recorded == typed and of_project
         elif verb in ("pause", "resume", "cancel", "extend") or (
             verb == "reject" and "/" in recorded
         ):

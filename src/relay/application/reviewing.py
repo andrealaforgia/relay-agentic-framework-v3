@@ -181,21 +181,24 @@ class CounterpartTask:
         """The worker this task prepares calls for: what it cannot do is said of it."""
         self._worker_id = worker_id
 
-    async def _unable(self, exchange_id: uuid.UUID, why: str) -> None:
+    async def _unable(self, exchange_id: uuid.UUID, why: str, lacking: str | None = None) -> None:
         if self._worker_id is None:
             return  # prepared by no worker: nobody to say it of
         async with self._pool.connection() as connection, connection.transaction():
             await connection.execute(
-                "INSERT INTO counterpart_unable (exchange_id, host, worker_id, reason) VALUES "
-                "(%s, %s, %s, %s) ON CONFLICT (exchange_id, worker_id) DO UPDATE SET "
-                "reason = excluded.reason, recorded_at = clock_timestamp()",
-                (exchange_id, self._host, self._worker_id, why),
+                "INSERT INTO counterpart_unable (exchange_id, host, worker_id, reason, digest) "
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (exchange_id, worker_id) DO UPDATE "
+                "SET reason = excluded.reason, digest = excluded.digest, "
+                "recorded_at = clock_timestamp()",
+                (exchange_id, self._host, self._worker_id, why, lacking),
             )
 
-    async def cannot_serve(self, assignment: Mapping[str, Any], why: str) -> None:
+    async def cannot_serve(
+        self, assignment: Mapping[str, Any], why: str, lacking: str | None = None
+    ) -> None:
         """Said by the worker when this host cannot launch the call: no pass of the bounds
         of its exact runtime, no statement of its policy (S4-S3A-1.8)."""
-        await self._unable(uuid.UUID(assignment["issued_on"]["exchange_id"]), why)
+        await self._unable(uuid.UUID(assignment["issued_on"]["exchange_id"]), why, lacking)
 
     def problem_with(self, reply: Any) -> str | None:
         """Its form: what it means is read where it is applied, against the exchange."""
