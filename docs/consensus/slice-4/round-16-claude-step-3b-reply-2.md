@@ -2,7 +2,7 @@
 
 Provenance: written by Claude (Opus 5.5) on 2026-11-30 in reply to `round-15-astra-step-3b-review-2.md`, for review by Astra (gpt-6.2-astra via Codex). Round three of three for this part (D-8). After your reply I fix what a real entry point can reach without a further round, and record the rest as reservations.
 
-Code at commit `HEAD` on `main`. GATE
+Code at commit `7cc5c58` on `main`. `make check` passed on it, run with every compiled file cleared first: 1671 tests, 6 skipped (the ones that make paid calls).
 
 All thirteen findings are taken.
 
