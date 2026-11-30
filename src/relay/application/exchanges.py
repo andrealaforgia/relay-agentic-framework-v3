@@ -211,8 +211,8 @@ async def _start(
     exchange_id = uuid.uuid7()
     await connection.execute(
         "INSERT INTO exchanges (exchange_id, project_id, feature_id, commission, inherits_from, "
-        "policy, provider, model, cap, allowance, effort) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "policy, provider, model, cap, allowance, effort, patience) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             exchange_id,
             project_id,
@@ -225,6 +225,7 @@ async def _start(
             0 if policy.disabled else policy.rounds,
             0 if policy.disabled else policy.calls,
             policy.effort,
+            policy.patience,
         ),
     )
     # Every other unsettled exchange of the feature is over: its proposal was replaced
@@ -410,7 +411,8 @@ async def _next(
     # for a counterpart or for the Product Owner to go on without (S4-S2-2.4).
     if exchange["policy"] == "required" and not await _ever_replied(connection, exchange):
         await connection.execute(
-            "UPDATE exchanges SET state = 'waiting' WHERE exchange_id = %s",
+            "UPDATE exchanges SET state = 'waiting', waiting_for = 'counterpart', "
+            "waiting_since = clock_timestamp() WHERE exchange_id = %s",
             (exchange["exchange_id"],),
         )
         return {"held": exchange["exchange_id"]}
@@ -930,7 +932,9 @@ async def record_response(
     return {"exchange_id": turn["exchange_id"]}
 
 
-async def unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+async def unavailable(
+    connection: Connection, round_id: uuid.UUID, because: str = "counterpart"
+) -> dict[str, Any]:
     """The counterpart could not be had for the work owed in this round. Required: the
     exchange waits, with an item of its own (step 3). Best effort: its gate opens, as not
     agreed if anything was ever said in it or in one it descends from, and as not
@@ -958,7 +962,10 @@ async def unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, 
     )
     if exchange["policy"] == "required":
         await connection.execute(
-            "UPDATE exchanges SET state = 'waiting' WHERE exchange_id = %s", (exchange_id,)
+            # Why, and since when: what a decision about it is held to (S4-S3B-1.6).
+            "UPDATE exchanges SET state = 'waiting', waiting_for = %s, "
+            "waiting_since = clock_timestamp() WHERE exchange_id = %s",
+            (because, exchange_id),
         )
         return {"next": "waiting"}
     return {"next": "gate"}
@@ -1189,7 +1196,14 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
             "FROM exchange_rounds r WHERE r.exchange_id = e.exchange_id AND r.number >= 1 "
             "ORDER BY r.number DESC LIMIT 1) AS last_round, (SELECT count(*) FROM "
             "exchange_findings f WHERE f.exchange_id = e.exchange_id AND f.state = "
-            "'outstanding') AS outstanding FROM exchanges e WHERE e.project_id = %s "
+            "'outstanding') AS outstanding, "
+            # Stopped on something only the Product Owner can settle: a counterpart's call
+            # parked, or a question the Analyst asked instead of responding (S4-S3B-1.14).
+            "(SELECT a.kind FROM assignments a WHERE a.issued_on->>'exchange_id' = "
+            "e.exchange_id::text AND ((a.state IN ('wanted', 'granted') AND a.parked IS NOT "
+            "NULL) OR a.state = 'asked') AND NOT EXISTS (SELECT 1 FROM assignments b WHERE "
+            "b.succeeds = a.assignment_id) LIMIT 1) AS stopped "
+            "FROM exchanges e WHERE e.project_id = %s "
             "AND e.state IN ('open', 'waiting') ORDER BY e.started_at",
             (project_id,),
         )
@@ -1208,6 +1222,10 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
             "whose_turn": (
                 "the Product Owner's"
                 if each["state"] == "waiting"
+                else "the Product Owner's (a counterpart's call is parked)"
+                if each["stopped"] == COUNTERPART
+                else "the Product Owner's (the Analyst asked a question)"
+                if each["stopped"] == RESPOND
                 else turn.get(each["last_round"] or "", "nobody's yet")
             ),
         }

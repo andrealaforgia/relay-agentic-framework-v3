@@ -311,6 +311,33 @@ async def state_policy(
     return _policy(row["policy"])
 
 
+# The counterpart's providers Relay can serve: a review set to another would have no
+# worker, no suite and no pass (S4-S3B-1.7).
+COUNTERPART_PROVIDERS = ("codex",)
+
+
+def counterpart_setting_problem(said: Mapping[str, Any]) -> str | None:
+    """Why this is not a setting of the counterpart Relay can carry out, or None."""
+    from relay.application.exchanges import EFFORTS
+
+    known = {"policy", "provider", "model", "effort", "calls", "rounds", "patience_seconds"}
+    if not set(said) <= known:
+        return f"the counterpart's setting has no {sorted(set(said) - known)}"
+    if said.get("policy", "disabled") not in ("required", "best_effort", "disabled"):
+        return "the policy is required, best_effort or disabled"
+    if said.get("provider", "codex") not in COUNTERPART_PROVIDERS:
+        return f"the counterpart's provider is one of {', '.join(COUNTERPART_PROVIDERS)}"
+    if said.get("effort", "xhigh") not in EFFORTS:
+        return f"the effort is one of {', '.join(EFFORTS)}"
+    for name, least in (("calls", 0), ("rounds", 1), ("patience_seconds", 0)):
+        value = said.get(name, least)
+        if not isinstance(value, int) or isinstance(value, bool) or value < least:
+            return f"{name} is a whole number of {least} or more"
+    if "model" in said and not str(said["model"]).strip():
+        return "a model is named"
+    return None
+
+
 async def set_counterpart(
     pool: Pool, passphrase: str, said: Mapping[str, Any], request_id: str | None = None
 ) -> dict[str, Any]:
@@ -318,6 +345,8 @@ async def set_counterpart(
     what it was: whether it is required, by which provider and model, with how many rounds
     and calls. It is the Product Owner's, so the passphrase is asked for. Reviews already
     under way keep what they started with; it is what later reviews start with."""
+    if (problem := counterpart_setting_problem(said)) is not None:
+        raise Refused(problem)
     asked = json.dumps(dict(said), sort_keys=True)
     async with pool.connection() as connection, connection.transaction():
         installation = await _locked_installation(connection)

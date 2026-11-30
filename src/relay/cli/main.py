@@ -28,6 +28,7 @@ from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.inbox import Inbox
 from relay.application.integration import IntegrationRefused
 from relay.application.leadership import AlreadyLed, installation_of
+from relay.application.stories import live_review
 from relay.application.usage import (
     account_text,
     beside_its_summary,
@@ -373,6 +374,9 @@ async def _counterpart(asked: argparse.Namespace, command: Sequence[str]) -> int
         if not said:
             print("relay: say what to set: see `relay counterpart set --help`", file=sys.stderr)
             return 1
+        if (problem := authority.counterpart_setting_problem(said)) is not None:
+            print(f"relay: {problem}. Nothing was set", file=sys.stderr)
+            return 1
         try:
             request, done = await _noted(
                 pool, command, asked.request_id, "counterpart", json.dumps(said, sort_keys=True)
@@ -513,6 +517,9 @@ async def _doctor(asked: argparse.Namespace, command: Sequence[str]) -> int:
             else doctor.report(found)
         )
         return 1
+    if not asked.boundary and (asked.counterpart or asked.calls is not None or asked.review):
+        print("relay: --counterpart, --calls and --review go with --boundary", file=sys.stderr)
+        return 1
     async with _opened() as (pool, broker):
         if not asked.boundary:
             # Reads, and changes nothing: no migration is applied to find out what is wrong.
@@ -535,6 +542,14 @@ async def _doctor(asked: argparse.Namespace, command: Sequence[str]) -> int:
             return 1
         if getattr(asked, "counterpart", False):
             return await _counterpart_boundary(pool, asked, command)
+        if asked.calls is not None or asked.review is not None:
+            # Claude's runs are capped in money and take no count of calls: a count given
+            # here would be one nothing reads (S4-S3B-1.8).
+            print(
+                "relay: --calls and --review are for --counterpart. Nothing was run",
+                file=sys.stderr,
+            )
+            return 1
         installation = await _installation(pool)
         settings, policy = await settings_of(pool), await authority.policy_of(pool)
         if policy is None or any(not settings.get(name) for name in doctor.NEEDED):
@@ -635,16 +650,59 @@ async def _counterpart_boundary(
     except (HostIdentityDamaged, OSError) as cannot:
         print(f"relay: {cannot}", file=sys.stderr)
         return 1
+    try:
+        request = await _handle(
+            pool,
+            command,
+            asked.request_id,
+            "doctor",
+            f"the counterpart's bounds on {host}, for {asked.review or 'later reviews'}, "
+            f"retrying {asked.retry or 'none'}",
+        )
+    except authority.Refused as refused:
+        print(f"relay: {refused}", file=sys.stderr)
+        return 1
+    print(f"request {request.request_id}", flush=True)
+    on_record = await BoundaryRuns(pool, Boundaries(pool), _no_suite).of_request(
+        request.request_id, COUNTERPART
+    )
+    if on_record is not None:
+        # Sent again: what it did is read, whatever has changed since (S4-S3B-1.10).
+        return _said_of_counterpart_run(on_record, host)
+    # The profile tried: a review under way's own, as it was fixed when it started
+    # (S4-S3B-1.9); otherwise what reviews that start from now will have.
     async with pool.connection() as connection:
-        review = await exchanges.policy_in(connection)
-    statement = await authority.policy_of(pool, host)
-    if review.disabled or not review.model:
+        policy = await exchanges.policy_in(connection)
+        live = (
+            await live_review(connection, await _project(pool, asked), asked.review)
+            if asked.review
+            else None
+        )
+    if asked.review and live is None:
+        print(f"relay: no review of {asked.review} is under way. Nothing was run", file=sys.stderr)
+        return 1
+    provider, model, effort = (
+        (live["provider"], live["model"], live["effort"] or "")
+        if live is not None
+        else (policy.provider, policy.model, policy.effort)
+    )
+    if live is None and (policy.disabled or not model):
         print(
             "relay: no counterpart reviews roadmaps here, or no model is set for it: see "
             "`relay counterpart show`. Nothing was run",
             file=sys.stderr,
         )
         return 1
+    if provider != "codex":
+        # The suite is Codex's, and a pass of it is no pass for another provider
+        # (S4-S3B-1.7).
+        print(
+            f"relay: the counterpart is set to {provider}, and only codex can be tried and "
+            "served here. Nothing was run",
+            file=sys.stderr,
+        )
+        return 1
+    statement = await authority.policy_of(pool, host)
     if statement is None:
         print(
             f"relay: no statement of this host's remote policy has been made for it ({host}): "
@@ -655,28 +713,14 @@ async def _counterpart_boundary(
     settings = await settings_of(pool)
     binary = str(settings.get("codex_cli", "codex"))
     adapter = CodexAdapter(binary)
-    runtime = await codex_runtime_now(
-        adapter, host, statement.statement, review.model, review.effort
-    )
+    runtime = await codex_runtime_now(adapter, host, statement.statement, model, effort)
     digest = codex_boundary_digest(runtime)
-    try:
-        request = await _handle(
-            pool,
-            command,
-            asked.request_id,
-            "doctor",
-            f"the counterpart's bounds on {host}, retrying {asked.retry or 'none'}",
-        )
-    except authority.Refused as refused:
-        print(f"relay: {refused}", file=sys.stderr)
-        return 1
-    print(f"request {request.request_id}", flush=True)
 
     async def suite(role: str, on: Mapping[str, str], expecting: str) -> SuiteResult:
         return await run_codex_suite(
-            state_directory(), host, binary=binary, model=review.model,
+            state_directory(), host, binary=binary, model=model,
             remote_policy=statement.statement, calls_allowed=asked.calls,
-            expecting=expecting, effort=review.effort,
+            expecting=expecting, effort=effort,
         )  # fmt: skip
 
     runs = BoundaryRuns(pool, Boundaries(pool), suite)
@@ -691,7 +735,7 @@ async def _counterpart_boundary(
         )
         if await runs.to_launch(request.request_id, wanted):
             print(
-                f"{CALLS} call(s) of {review.provider} {review.model} at effort {review.effort}, "
+                f"{CALLS} call(s) of {provider} {model} at effort {effort or 'none named'}, "
                 f"of the {asked.calls} allowed. Relay knows no price for them (D-16)",
                 flush=True,
             )
@@ -702,6 +746,14 @@ async def _counterpart_boundary(
     except RunRefused as refused:
         print(f"NOT  {refused}")
         return 1
+    return _said_of_counterpart_run(made, host)
+
+
+async def _no_suite(role: str, on: Mapping[str, str], expecting: str) -> SuiteResult:
+    raise AssertionError("nothing is launched to read what a request did")
+
+
+def _said_of_counterpart_run(made: Attempt, host: str) -> int:
     how = "run now" if made.launched_now else "as on record"
     detail = f": {made.detail}" if made.detail else ""
     print(
@@ -1280,7 +1332,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "set", help="set it for reviews that start later, with the passphrase"
     )
     setting.add_argument("--policy", choices=("required", "best_effort", "disabled"))
-    setting.add_argument("--provider", help="the counterpart's provider (codex)")
+    setting.add_argument(
+        "--provider", choices=authority.COUNTERPART_PROVIDERS, help="the counterpart's provider"
+    )
     setting.add_argument("--model", help="the model asked for")
     setting.add_argument("--effort", choices=exchanges.EFFORTS, help="how hard it reasons")
     setting.add_argument("--calls", type=int, help="the most calls one review may make (D-16)")
@@ -1289,6 +1343,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--patience", type=int, help="seconds a round waits for a counterpart worker (D-18)"
     )
     setting.add_argument("--request-id", help=repeat)
+    extending = of_counterpart.add_parser(
+        "extend", help="allow a feature's roadmap review more calls (as `relay extend`)"
+    )
+    extending.set_defaults(verb="extend", reason=None)
+    extending.add_argument("target", metavar="FEATURE")
+    extending.add_argument("text", metavar="CALLS")
+    extending.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+    )
+    extending.add_argument("--request-id", help=repeat)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
     doctoring = commands.add_parser(
         "doctor", help="what would stop Relay working here, and what to do about each"
@@ -1309,6 +1373,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     doctoring.add_argument(
         "--calls", type=int, help="with --counterpart: the most calls the suite may make (D-16)"
+    )
+    doctoring.add_argument(
+        "--review",
+        metavar="FEATURE",
+        help="with --counterpart: try the profile of this feature's review under way",
+    )
+    doctoring.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
     )
     doctoring.add_argument(
         "--request-id", help="repeat a request: what it did is returned, nothing is run again"
@@ -1428,6 +1500,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_passphrase(asked, given))
         if asked.command == "policy":
             return asyncio.run(_policy(asked, given))
+        if asked.command == "counterpart" and asked.doing == "extend":
+            # The contract's name for `relay extend` (S4-3.6, S4-S3B-1.13).
+            return asyncio.run(_decide(asked, given))
         if asked.command == "counterpart":
             return asyncio.run(_counterpart(asked, given))
         if asked.command == "requests":

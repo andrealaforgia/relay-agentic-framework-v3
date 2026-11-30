@@ -9,8 +9,8 @@ from datetime import timedelta
 from typing import Any
 
 from relay.application.closure import closure_of_feature, lock_gate
-from relay.application.exchanges import policy_in
-from relay.application.stories import counterpart_unavailable
+from relay.application.exchanges import end_work_overtaken, policy_in
+from relay.application.stories import counterpart_unavailable, review_wanted_again
 from relay.application.workers import is_alive
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -83,7 +83,9 @@ async def counterparts_wanted(
         owed = await (
             await connection.execute(
                 "SELECT a.assignment_id, (a.issued_on->>'round_id')::uuid AS round_id, "
-                "r.issued_at < clock_timestamp() - make_interval(secs => %s) AS waited, "
+                # The patience the review started with (S4-S3B-1.12).
+                "r.issued_at < clock_timestamp() - make_interval(secs => coalesce(e.patience, "
+                "%s)) AS waited, "
                 "e.exchange_id, e.provider, e.model, e.effort, e.used, e.allowance "
                 "FROM assignments a "
                 "JOIN exchange_rounds r ON r.round_id = (a.issued_on->>'round_id')::uuid "
@@ -95,6 +97,42 @@ async def counterparts_wanted(
                 (policy.patience, project_id),
             )
         ).fetchall()
+    async with pool.connection() as connection:
+        waited = await (
+            await connection.execute(
+                "SELECT exchange_id FROM exchanges WHERE project_id = %s AND state = 'waiting' "
+                "AND waiting_for = 'counterpart' AND used < allowance",
+                (project_id,),
+            )
+        ).fetchall()
+    for each in waited:
+        # A review that waited only for want of a counterpart is taken up again by one that
+        # has appeared (S4-2.5, S4-S3B-1.5): the item closes as the work is wanted, and a
+        # waiver sent for the wait as it was is stale.
+        async with pool.connection() as connection, connection.transaction():
+            await lock_gate(connection, project_id, exclusive=True)
+            review = await (
+                await connection.execute(
+                    "SELECT * FROM exchanges WHERE exchange_id = %s AND state = 'waiting' "
+                    "AND waiting_for = 'counterpart' FOR UPDATE",
+                    (each["exchange_id"],),
+                )
+            ).fetchone()
+            if review is None or review["used"] >= review["allowance"]:
+                continue
+            eligible, _ = await _eligible_hosts(connection, review, good_for)
+            if not eligible:
+                continue
+            taken = await review_wanted_again(connection, dict(review))
+            if taken.disposition == "effective":
+                await append_event(
+                    connection,
+                    project_id,
+                    "exchange.counterpart_returned",
+                    subject_id=str(review["exchange_id"]),
+                    payload={"hosts": eligible, "what": taken.outcome},
+                )
+                await end_work_overtaken(connection, project_id, review["feature_id"])
     async with pool.connection() as connection:
         set_aside = await (
             await connection.execute(
@@ -124,7 +162,7 @@ async def counterparts_wanted(
                     "why": "the Product Owner set the counterpart's call aside",
                 },
             )
-            await counterpart_unavailable(connection, each["round_id"])
+            await counterpart_unavailable(connection, each["round_id"], "set_aside")
     for each in owed:
         async with pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id, exclusive=True)
@@ -183,4 +221,6 @@ async def counterparts_wanted(
                 subject_id=str(each["exchange_id"]),
                 payload={"round_id": str(each["round_id"]), "why": why},
             )
-            await counterpart_unavailable(connection, each["round_id"])
+            await counterpart_unavailable(
+                connection, each["round_id"], "allowance" if used else "counterpart"
+            )

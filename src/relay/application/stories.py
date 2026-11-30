@@ -514,7 +514,7 @@ class Stories:
                     "stale", "nothing changed: this review has changed since it was shown"
                 )
             elif action.action == "retry":
-                receipt = await _review_wanted_again(connection, dict(exchange))
+                receipt = await review_wanted_again(connection, dict(exchange))
             else:
                 done = await _gate_without_more_review(connection, dict(exchange), waived=True)
                 receipt = (
@@ -550,16 +550,25 @@ class Stories:
             raise ActionRefused(
                 f"an extension allows between 1 and {MOST_CALLS_AT_ONCE} more calls"
             )
+        feature_id = action.target
+        # Recorded, as a pause is, under its project and its feature named in full.
+        action = replace(action, target=f"{project_id}/{feature_id}")
         async with self._pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id, exclusive=True)
             if (seen := answer_again(action, await _recorded(connection, action))) is not None:
                 return seen
-            exchange = await live_review(connection, project_id, action.target, lock=True)
+            exchange = await live_review(connection, project_id, feature_id, lock=True)
             if exchange is None:
                 receipt = Receipt(
-                    "stale", f"nothing changed: no review of {action.target} is under way"
+                    "stale", f"nothing changed: no review of {feature_id} is under way"
                 )
-            elif exchange["allowance"] != shown:
+            elif (
+                str(exchange["exchange_id"]) != action.payload["review"]
+                or exchange["allowance"] != shown
+            ):
+                # Another review than the one shown (its proposal was replaced meanwhile),
+                # or the same one with another allowance: neither is what was confirmed
+                # (S4-S3B-1.1).
                 receipt = Receipt(
                     "stale",
                     "nothing changed: the review's allowance has changed since it was shown",
@@ -571,7 +580,7 @@ class Stories:
                 )
                 receipt = Receipt(
                     "effective",
-                    f"the review of {action.target} is allowed {shown + more} call(s), "
+                    f"the review of {feature_id} is allowed {shown + more} call(s), "
                     f"{exchange['used']} used",
                 )
                 await append_event(
@@ -1225,7 +1234,9 @@ async def _analyst_responded(
     return {"responded": round_id}
 
 
-async def _counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+async def _counterpart_unavailable(
+    connection: Connection, round_id: uuid.UUID, because: str = "counterpart"
+) -> dict[str, Any]:
     """The counterpart could not be had for the work owed in this round (S4-1.1): waiting
     under `required`; the gate, as not agreed or not reviewed, under `best_effort`."""
     exchange = await (
@@ -1238,7 +1249,7 @@ async def _counterpart_unavailable(connection: Connection, round_id: uuid.UUID) 
     if exchange is None:
         raise ActionRefused(f"there is no round {round_id}")
     await lock_gate(connection, exchange["project_id"], exclusive=True)
-    done = await exchanges.unavailable(connection, round_id)
+    done = await exchanges.unavailable(connection, round_id, because)
     if done["next"] != "gate":
         return done
     return await _gate_without_more_review(connection, dict(exchange))
@@ -2641,10 +2652,13 @@ async def analyst_responded(
     return done
 
 
-async def counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
+async def counterpart_unavailable(
+    connection: Connection, round_id: uuid.UUID, because: str = "counterpart"
+) -> dict[str, Any]:
     """The counterpart could not be had for the work owed in this round (S4-1.1): waiting
-    under `required`; the gate, as not agreed or not reviewed, under `best_effort`."""
-    done = await _counterpart_unavailable(connection, round_id)
+    under `required`; the gate, as not agreed or not reviewed, under `best_effort`.
+    `because`: for want of a counterpart, the allowance used, or a call set aside."""
+    done = await _counterpart_unavailable(connection, round_id, because)
     if (located := await _feature_of_round(connection, round_id)) is not None:
         await exchanges.end_work_overtaken(connection, *located)
     return done
@@ -2653,7 +2667,7 @@ async def counterpart_unavailable(connection: Connection, round_id: uuid.UUID) -
 # The most calls one extension may allow: a typing slip is not a thousand paid calls.
 MOST_CALLS_AT_ONCE = 50
 ON_A_REVIEW = {"retry": frozenset({"as_seen"}), "waive": frozenset({"as_seen"})}
-ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance"})}
+ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance", "review"})}
 
 
 async def live_review(
@@ -2671,7 +2685,7 @@ async def live_review(
     return dict(row) if row else None
 
 
-async def _review_wanted_again(connection: Connection, exchange: dict[str, Any]) -> Receipt:
+async def review_wanted_again(connection: Connection, exchange: dict[str, Any]) -> Receipt:
     """The counterpart's work, wanted again for a review that was waiting for one. It buys
     nothing by itself: with no slot left, it is refused, saying to extend first. The round
     the counterpart could not be had for is owed again if the proposal is still what it
@@ -2688,9 +2702,6 @@ async def _review_wanted_again(connection: Connection, exchange: dict[str, Any])
         return Receipt("stale", "nothing changed: the proposal waits for its author")
     feature = await _locked_feature(connection, project_id, feature_id)
     material = await _roadmap_material(connection, project_id, feature, proposed)
-    await connection.execute(
-        "UPDATE exchanges SET state = 'open' WHERE exchange_id = %s", (exchange["exchange_id"],)
-    )
     last = await (
         await connection.execute(
             "SELECT round_id, digest, state FROM exchange_rounds WHERE exchange_id = %s "
@@ -2698,11 +2709,31 @@ async def _review_wanted_again(connection: Connection, exchange: dict[str, Any])
             (exchange["exchange_id"],),
         )
     ).fetchone()
-    if (
+    revive = (
         last is not None
         and last["state"] == "abandoned"
         and last["digest"] == exchanges.digest_of(material)
+    )
+    rounds = await exchanges._rounds(connection, exchange["exchange_id"])
+    if (
+        not revive
+        and len(exchanges._issued(rounds)) >= exchange["cap"]
+        and not await exchanges._ever_replied(connection, exchange)
     ):
+        # Nothing a retry could buy: no round is left, and nothing was ever said to take
+        # to a gate. The review waits as it was (S4-S3B-1.4).
+        return Receipt(
+            "stale",
+            "nothing changed: no round of this review is left, and nothing was said in it. "
+            "Waive it to go on without",
+        )
+    await connection.execute(
+        "UPDATE exchanges SET state = 'open', waiting_for = NULL, waiting_since = NULL "
+        "WHERE exchange_id = %s",
+        (exchange["exchange_id"],),
+    )
+    if revive:
+        assert last is not None
         await connection.execute(
             "UPDATE exchange_rounds SET state = 'owed', issued_at = clock_timestamp() "
             "WHERE round_id = %s",
@@ -2711,6 +2742,14 @@ async def _review_wanted_again(connection: Connection, exchange: dict[str, Any])
         await exchanges.owe_review_again(connection, exchange, last["round_id"])
         return Receipt("effective", "the counterpart's review is wanted again")
     held = await exchanges._next(connection, {**exchange, "state": "open"}, proposed, material)
-    if "held" in held and held["held"] != exchange["exchange_id"]:
-        return Receipt("effective", "the counterpart's review is wanted again")
-    return Receipt("stale", "nothing changed: no round of this review is left to want")
+    if "gate" in held:
+        # No round left: what was said goes to the gate, as the dispute it is (S4-S3B-1.4).
+        basis = await feature_basis(connection, project_id, feature_id)
+        await _gate_with_review(
+            connection, project_id, feature, proposed, basis, material, held["gate"]
+        )
+        return Receipt(
+            "effective",
+            f"no round of this review is left: its gate is open, {held['gate']['outcome']}",
+        )
+    return Receipt("effective", "the counterpart's review is wanted again")

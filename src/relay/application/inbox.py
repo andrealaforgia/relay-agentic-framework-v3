@@ -122,7 +122,35 @@ async def parked_evidence(connection: Connection, invocation_id: Any) -> dict[st
     ).fetchone()
     assert account is not None
     subject = call["behaviour_id"] or call["story_id"] or call["feature_id"]
+    # A counterpart's call is one of its review's allowance: what a retry buys, and that
+    # it has no price Relay knows, are said before it is bought (S4-S3B-1.13).
+    review = (
+        await (
+            await connection.execute(
+                "SELECT e.provider, e.model, e.used, e.allowance FROM exchanges e "
+                "JOIN assignments a ON a.issued_on->>'exchange_id' = e.exchange_id::text "
+                "WHERE a.assignment_id = %s",
+                (call["assignment_id"],),
+            )
+        ).fetchone()
+        if call["kind"] == "counterpart"
+        else None
+    )
+    allowance = (
+        {
+            "review_calls_allowed": review["allowance"],
+            "review_calls_used": review["used"],
+            "a_retry": (
+                f"authorises one more call of {review['provider']} {review['model']}, whose "
+                "price Relay does not know; it needs a call of the allowance free besides the "
+                "one this call holds"
+            ),
+        }
+        if review is not None
+        else {}
+    )
     return {
+        **allowance,
         "work": f"{call['kind']} of {subject}",
         "role": call["role"],
         "feature": call["feature_id"],
@@ -163,7 +191,61 @@ async def review_evidence(connection: Connection, exchange_id: Any) -> dict[str,
     if review is None:
         return None
     used_up = review["used"] >= review["allowance"]
+    # The dispute itself, and the proposal it is about: what a waiver opens the gate on
+    # (S4-S3B-1.6).
+    findings = await (
+        await connection.execute(
+            "SELECT finding_id, claim, resolution, answer FROM exchange_findings "
+            "WHERE exchange_id = %s AND state = 'outstanding' ORDER BY finding_id",
+            (exchange_id,),
+        )
+    ).fetchall()
+    requests = await (
+        await connection.execute(
+            "SELECT request_id, asked, answer, state FROM exchange_requests "
+            "WHERE exchange_id = %s AND state IN ('unanswered', 'answered') ORDER BY request_id",
+            (exchange_id,),
+        )
+    ).fetchall()
+    proposal = await (
+        await connection.execute(
+            "SELECT revision FROM roadmaps WHERE project_id = %s AND feature_id = %s "
+            "AND state = 'proposed' ORDER BY revision DESC LIMIT 1",
+            (review["project_id"], review["feature_id"]),
+        )
+    ).fetchone()
+    last = await (
+        await connection.execute(
+            "SELECT number, digest FROM exchange_rounds WHERE exchange_id = %s AND number >= 1 "
+            "ORDER BY number DESC LIMIT 1",
+            (exchange_id,),
+        )
+    ).fetchone()
     return {
+        "proposal_revision": proposal["revision"] if proposal else None,
+        "last_round": {"number": last["number"], "material": last["digest"]} if last else None,
+        "findings": [
+            {
+                "finding": str(each["finding_id"]),
+                "claim": each["claim"],
+                "resolution": each["resolution"],
+                "analysts_answer": each["answer"],
+            }
+            for each in findings
+        ],
+        "requests": [
+            {
+                "request": str(each["request_id"]),
+                "asked": each["asked"],
+                "answer": each["answer"],
+                "state": each["state"],
+            }
+            for each in requests
+        ],
+        # This occasion of waiting, and why: a decision is held to it, and to no earlier
+        # one that looked the same.
+        "waiting_for": review["waiting_for"],
+        "waiting_since": (review["waiting_since"].isoformat() if review["waiting_since"] else None),
         "feature": review["feature_id"],
         "policy": review["policy"],
         "provider": review["provider"],

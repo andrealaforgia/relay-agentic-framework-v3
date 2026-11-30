@@ -246,7 +246,8 @@ async def _on_a_review(
             project_id,
             HumanAction(
                 PRODUCT_OWNER, request_id, feature_id, "extend",
-                {"calls": str(more), "allowance": str(review["allowance"])},
+                {"calls": str(more), "allowance": str(review["allowance"]),
+                 "review": str(review["exchange_id"])},
             ),
         )  # fmt: skip
 
@@ -477,7 +478,9 @@ async def receipt_on_record(
         if verb == "start":
             # Recorded against the project it was started in.
             same_target = recorded == project_id
-        elif verb in ("pause", "resume", "cancel") or (verb == "reject" and "/" in recorded):
+        elif verb in ("pause", "resume", "cancel", "extend") or (
+            verb == "reject" and "/" in recorded
+        ):
             # A feature or a story, recorded under its project and named in full: these
             # names are not abbreviated, and the same name in another project is
             # another feature.
@@ -492,8 +495,10 @@ async def receipt_on_record(
                     "SELECT project_id FROM questions WHERE question_id::text = %s UNION ALL "
                     "SELECT project_id FROM invocations WHERE invocation_id::text = %s UNION ALL "
                     "SELECT project_id FROM integration_intents WHERE intent_id::text = %s "
-                    "UNION ALL SELECT project_id FROM decisions WHERE decision_id::text = %s",
-                    (recorded,) * 5,
+                    "UNION ALL SELECT project_id FROM decisions WHERE decision_id::text = %s "
+                    # A review waiting for a counterpart (S4-S3B-1.2).
+                    "UNION ALL SELECT project_id FROM exchanges WHERE exchange_id::text = %s",
+                    (recorded,) * 6,
                 )
             ).fetchone()
             named = recorded == typed or (len(typed) >= 6 and recorded.startswith(typed))
@@ -509,8 +514,16 @@ async def receipt_on_record(
                 named = numbered is not None
             same_target = named and of is not None and of["project_id"] == project_id
     # The same words, trimmed on both sides: an earlier build recorded them as typed.
-    words = ("problem", "analysis") if verb == "start" else ("text", "reason")
+    words = (
+        ("problem", "analysis")
+        if verb == "start"
+        else ("calls",)
+        if verb == "extend"
+        else ("text", "reason")
+    )
     given = {
+        # How many more calls an extension allowed, as typed (S4-S3B-1.2).
+        "calls": text,
         "problem": text,
         "text": text,
         "reason": reason,

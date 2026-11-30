@@ -115,10 +115,25 @@ async def test_the_product_owner_sets_extends_and_waives_a_review_at_the_command
         assert extended.code == 0, extended.printed + extended.shown
         assert "launches nothing and retries nothing" in extended.shown
         assert await world.column("SELECT allowance FROM exchanges") == [3]
+        # Sent again, exactly: its receipt, with nothing asked and nothing done; with
+        # another number, refused (S4-S3B-1.2).
+        handle = extended.printed.split()[1]
+        again = desk.anyone("extend", "F1", "2", "--request-id", handle)
+        assert again.code == 0 and "(as on record)" in again.printed, again.printed + again.out
+        other = desk.anyone("extend", "F1", "3", "--request-id", handle)
+        assert other.code == 1 and "something else" in other.printed + other.out
+        # The contract's name for it is a command too (S4-S3B-1.13).
+        aliased = desk.po("counterpart", "extend", "F1", "1")
+        assert aliased.code == 0, aliased.printed + aliased.shown
+        assert await world.column("SELECT allowance FROM exchanges") == [4]
 
         waived = desk.po("waive", item["handle"])
         assert waived.code == 0, waived.printed + waived.shown
         assert "waived: its gate is open, not_reviewed" in waived.printed
+        # Sent again after the item has gone: its receipt (S4-S3B-1.2).
+        handle = waived.printed.split()[1]
+        again = desk.anyone("waive", item["handle"], "--request-id", handle)
+        assert again.code == 0 and "(as on record)" in again.printed, again.printed + again.out
         [gate] = [each for each in desk.read("inbox") if each["kind"] == "gate"]
         assert gate["evidence"]["review"]["waived_by_the_product_owner"] is True
     finally:
@@ -156,6 +171,10 @@ async def test_the_counterparts_bounds_are_tried_on_this_host_for_as_many_calls_
     try:
         refused = desk.anyone("doctor", "--boundary", "--counterpart")
         assert refused.code == 1 and "Nothing was run" in refused.printed + refused.out
+        # A count of calls means nothing to Claude's runs, and is refused there (S4-S3B-1.8).
+        stray = desk.anyone("doctor", "--boundary", "--calls", "0")
+        assert stray.code == 1 and "are for --counterpart" in stray.printed + stray.out
+        assert desk.anyone("doctor", "--counterpart", "--calls", "1").code == 1
         assert stand_in.launched() == []
 
         tried = desk.anyone("doctor", "--boundary", "--counterpart", "--calls", "1")
@@ -175,5 +194,91 @@ async def test_the_counterparts_bounds_are_tried_on_this_host_for_as_many_calls_
                             "--request-id", handle)  # fmt: skip
         assert again.code == 0 and "as on record" in again.out, json.dumps(again.out)
         assert len(stand_in.launched()) == 1
+
+        # The plain doctor asks what admission asks: held, on the runtime here now; and
+        # not once a later run of the same bounds has failed (S4-S3B-1.11).
+        def bounds() -> dict[str, Any]:
+            found = json.loads(desk.anyone("doctor", "--json").out)
+            [held] = [
+                each for each in found if each["what"] == "the counterpart's bounds on this host"
+            ]
+            return held  # type: ignore[no-any-return]
+
+        assert bounds()["ok"] is True
+        async with database.connection() as connection:
+            await connection.execute(
+                "INSERT INTO boundary_passes (pass_id, digest, role, runtime, observations, "
+                "passed, observed_at) SELECT gen_random_uuid(), digest, role, runtime, "
+                "'[]'::jsonb, false, clock_timestamp() FROM boundary_passes WHERE passed"
+            )
+        assert bounds()["ok"] is False
+        # Sent again once reviews are no longer set: what it did is still read (S4-S3B-1.10).
+        await configure(database, counterpart={"roadmap": {"policy": "disabled"}})
+        later = desk.anyone("doctor", "--boundary", "--counterpart", "--calls", "1",
+                            "--request-id", handle)  # fmt: skip
+        assert later.code == 0 and "as on record" in later.out, later.printed + later.out
+        # A provider Relay cannot try is refused before anything is said of buying
+        # (S4-S3B-1.7).
+        await configure(
+            database,
+            counterpart={"roadmap": {"policy": "best_effort", "provider": "claude",
+                                     "model": "m", "calls": 4}},
+        )  # fmt: skip
+        other = desk.anyone("doctor", "--boundary", "--counterpart", "--calls", "1")
+        assert other.code == 1 and "only codex" in other.printed + other.out
+        assert len(stand_in.launched()) == 1
+    finally:
+        name_attempts_under("")
+
+
+async def test_the_doctor_tries_the_profile_of_a_review_under_way(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path, runner_image: str
+) -> None:
+    """S4-S3B-1.9: a review started before efforts were fixed has none; the policy for
+    later reviews has moved to another model. `--review` tries the review's own."""
+    from relay.providers.codex_suite import host_identity
+    from tests.integration.test_codex_suite import Host
+
+    world = CompletionWorld(database, tmp_path, runner_image)
+    world.base = await world.open()
+    stand_in = Host(tmp_path / "codex-host")
+    stand_in.behaves("echo")
+    await configure(
+        database,
+        workspaces=str(tmp_path.resolve() / "workspaces"),
+        mirrors=str(world.mirrors),
+        image=runner_image,
+        codex_cli=str(stand_in.cli),
+        counterpart={"roadmap": {"policy": "best_effort", "model": "gpt-6-luna", "calls": 4}},
+    )
+    await authority.set_first(database, PASSPHRASE)
+    host = host_identity(stand_in.state)
+    await authority.state_policy(database, PASSPHRASE, "none: a test", "ops", host=host)
+    await world.stories.open_feature(PRODUCT_OWNER, PROJECT, "F1", "prices need VAT")
+    [plan] = await world.column("SELECT assignment_id FROM assignments WHERE kind = 'plan'")
+    await world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=plan,  # type: ignore[arg-type]
+    )  # fmt: skip
+    async with database.connection() as connection:
+        await connection.execute("UPDATE exchanges SET effort = NULL")
+    await configure(
+        database,
+        counterpart={"roadmap": {"policy": "best_effort", "model": "gpt-6-sol", "calls": 4}},
+    )
+    desk = Desk(world, {**shell, "RELAY_STATE": str(stand_in.state)})
+    try:
+        tried = desk.anyone("doctor", "--boundary", "--counterpart", "--calls", "1",
+                            "--review", "F1")  # fmt: skip
+
+        assert tried.code == 0, tried.printed + tried.out
+        [launched] = stand_in.launched()
+        assert launched["argv"][launched["argv"].index("-m") + 1] == "gpt-6-luna"
+        assert not any("model_reasoning_effort" in each for each in launched["argv"])
+        [passed] = await world.column(
+            "SELECT runtime FROM boundary_passes WHERE role = 'counterpart' AND passed"
+        )
+        assert isinstance(passed, dict)
+        assert (passed["model"], passed["effort"]) == ("gpt-6-luna", "")
     finally:
         name_attempts_under("")

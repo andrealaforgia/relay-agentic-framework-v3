@@ -487,21 +487,34 @@ async def counterpart_findings(pool: Pool, alive: list[str]) -> list[Finding]:
             "--counterpart-host`",
         )
     )
-    async with pool.connection() as connection:
-        passed = await (
-            await connection.execute(
-                "SELECT now() - observed_at AS age FROM boundary_passes WHERE role = "
-                "'counterpart' AND passed AND runtime->>'host' = %s AND runtime->>'model' = %s "
-                "AND coalesce(runtime->>'effort', '') = %s AND observed_at > now() - "
-                "interval '24 hours' ORDER BY observed_at DESC LIMIT 1",
-                (host, review.model, review.effort),
-            )
-        ).fetchone()
+    # As admission asks it: of the runtime here now, the latest run of exactly that, fresh
+    # and passed (S4-S3B-1.11). A later failure, another executable or another statement
+    # is another answer.
+    if statement is None:
+        holds, saw = False, "no statement for this host, so no pass can be used here"
+    else:
+        from relay.providers.codex import CodexAdapter
+        from relay.providers.codex_suite import codex_boundary_digest, codex_runtime_now
+
+        settings = await settings_of(pool)
+        runtime = await codex_runtime_now(
+            CodexAdapter(str(settings.get("codex_cli", "codex"))),
+            host,
+            statement.statement,
+            review.model,
+            review.effort,
+        )
+        holds = await Boundaries(pool).holds(codex_boundary_digest(runtime))
+        saw = (
+            "held lately, on this host's runtime now"
+            if holds
+            else f"not shown to hold on this host's runtime now ({runtime.get('cli')})"
+        )
     found.append(
         Finding(
             "the counterpart's bounds on this host",
-            passed is not None,
-            f"held {_ago(passed['age'])} ago" if passed else "no fresh pass for this model",
+            holds,
+            saw,
             "only if this host is to serve as one: `relay doctor --boundary --counterpart "
             "--calls 1`, which makes a paid call",
         )

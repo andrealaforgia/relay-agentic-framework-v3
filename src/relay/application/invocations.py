@@ -45,6 +45,7 @@ from relay.application.inbox import parked_basis, parked_evidence
 from relay.application.leadership import current_term, require_term, term, term_is_over
 from relay.application.stories import _record as record_receipt
 from relay.application.stories import _recorded as recorded_receipt
+from relay.application.stories import counterpart_unavailable
 from relay.application.workers import WorkerSession, is_alive
 from relay.domain.schema import problem_with as schema_problem
 from relay.domain.schema import require_checkable
@@ -920,6 +921,24 @@ class Invocations:
                 receipt = Receipt("effective", "retry_authorised")
             else:
                 await _close_inbox(connection, assignment["assignment_id"])
+                if assignment["kind"] == "counterpart":
+                    # The review goes on without this call, in this transaction: a result
+                    # that arrives afterwards is evidence of a call set aside, and a slot
+                    # it gives back is given back, and neither undoes the decision
+                    # (S4-S3B-1.3).
+                    await append_event(
+                        connection,
+                        assignment["project_id"],
+                        "exchange.counterpart_unavailable",
+                        subject_id=assignment["issued_on"]["exchange_id"],
+                        payload={
+                            "round_id": assignment["issued_on"]["round_id"],
+                            "why": "the Product Owner set the counterpart's call aside",
+                        },
+                    )
+                    await counterpart_unavailable(
+                        connection, uuid.UUID(assignment["issued_on"]["round_id"]), "set_aside"
+                    )
                 receipt = Receipt("effective", "set_aside")
             if receipt.disposition == "effective":
                 await append_event(
@@ -1107,7 +1126,7 @@ async def _allowance_used(connection: Connection, assignment: dict[str, Any]) ->
         return ""
     return (
         f"nothing changed: the review's allowance of {row['allowance']} call(s) is used. "
-        "Extend it (`relay counterpart extend`), then retry"
+        f"Extend it (`relay extend {assignment['feature_id']} <calls>`), then retry"
     )
 
 
