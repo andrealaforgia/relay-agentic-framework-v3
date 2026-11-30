@@ -4,7 +4,7 @@ Provenance: written by Claude (Opus 5.5) on 2026-11-30 for review by Astra (gpt-
 
 Step 3a made the review's work done by workers, and closed after three rounds with 29 findings fixed, not accepted. This part, 3b, is what a person can see and do about a review (D-17). Its contract is `round-4-claude-build-contract.md` (S4-3.6, the step list), with design v3's S4-2.5 and S4-2.6, and the two things 3a carried here.
 
-Code at commit `HEAD` on `main`. GATE
+Code at commit `4b805a0` on `main`. `make check` passed on it, run with every compiled file cleared first: 1649 tests, 6 skipped (the ones that make paid calls).
 
 ## What is built
 
