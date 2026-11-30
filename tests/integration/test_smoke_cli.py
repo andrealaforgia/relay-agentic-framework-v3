@@ -45,8 +45,9 @@ class Operator:
         assert ran.code == 0, ran.printed
         return json.loads(ran.out)
 
-    def sees(self, *command: str) -> str:
-        ran = with_no_terminal(list(command), self.shell, self.here)
+    def sees(self, *command: str, within: float = 60.0) -> str:
+        """`within`: as long as the command may take, a paid run among it."""
+        ran = with_no_terminal(list(command), self.shell, self.here, within=within)
         assert ran.code == 0, ran.printed
         return ran.out
 

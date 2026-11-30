@@ -102,7 +102,11 @@ def at_a_terminal(
 
 
 def with_no_terminal(
-    command: Sequence[str], environment: Mapping[str, str], directory: Path, given: str = ""
+    command: Sequence[str],
+    environment: Mapping[str, str],
+    directory: Path,
+    given: str = "",
+    within: float = 60.0,
 ) -> Ran:
     """Run `relay <command>` as a model would: no controlling terminal, and whatever it
     likes on standard input."""
@@ -113,7 +117,7 @@ def with_no_terminal(
         env=dict(environment),
         cwd=directory,
         start_new_session=True,
-        timeout=60,
+        timeout=within,
         check=False,
     )
     return Ran(done.returncode, (done.stdout + done.stderr).decode(), "", done.stdout.decode())

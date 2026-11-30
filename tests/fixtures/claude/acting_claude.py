@@ -4,7 +4,8 @@ line of its script whose words are in it, and gives the next reply scripted for 
 
 The script is `script.json` beside this file: {"words of a briefing": [reply, ...]}. A
 reply {"__files__": {name: content}, "reply": {...}} first writes those files in the
-working directory, as a Builder would. How many replies each line has given is kept in
+working directory, as a Builder would. `__FINDING__` in a reply is the identity of the
+first finding its briefing lists as outstanding. How many replies each line has given is kept in
 `script.state.json`, under a lock: several of these run at once.
 
 It says what the real CLI says about itself when it starts (its session, its tools, no
@@ -73,6 +74,14 @@ if isinstance(reply, dict) and "__files__" in reply:
     for name, content in reply["__files__"].items():
         Path(name).write_text(content)
     reply = reply["reply"]
+# A finding the briefing names, as a model answering it would name it: `__FINDING__` in a
+# reply is the first identity listed under "Findings outstanding".
+if "__FINDING__" in json.dumps(reply):
+    import re
+
+    listed = briefing.split("Findings outstanding", 1)[-1]
+    found = re.search(r"^  ([0-9a-f-]{36}): ", listed, re.MULTILINE)
+    reply = json.loads(json.dumps(reply).replace("__FINDING__", found.group(1) if found else ""))
 print(
     json.dumps(
         {

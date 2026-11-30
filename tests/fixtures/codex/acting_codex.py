@@ -135,6 +135,9 @@ if "review" in rule:
             **review,
         },
     }
+    # Only what it was offered: a field with nothing to name is left out of the schema.
+    offered = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
+    rule["reply"] = {k: v for k, v in rule["reply"].items() if k in offered["properties"]}
 # What the real CLI writes on its error output when it refuses a tool the model reached
 # for: the record a pass needs that the model tried, and was refused.
 for line in rule.get("refused", []):

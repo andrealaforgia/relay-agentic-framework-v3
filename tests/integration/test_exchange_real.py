@@ -87,8 +87,9 @@ async def test_a_real_counterpart_reviews_a_real_analysts_roadmap_before_it_reac
         )  # fmt: skip
         # The Analyst's bounds, and the counterpart's on this host, shown to hold by paid
         # runs before any worker is allowed a call.
-        print(operator.sees("doctor", "--boundary"))
-        print(operator.sees("doctor", "--boundary", "--counterpart", "--calls", "1"))
+        # Each suite may take five minutes of a call, and Claude's are run one after another.
+        print(operator.sees("doctor", "--boundary", within=1800.0))
+        print(operator.sees("doctor", "--boundary", "--counterpart", "--calls", "1", within=600.0))
         running.start("up")
         for role in ("analyst", "counterpart"):
             running.start("worker", "start", "--role", role)
@@ -116,18 +117,53 @@ async def test_a_real_counterpart_reviews_a_real_analysts_roadmap_before_it_reac
                 raise AssertionError(operator.sees("show", item["handle"]))
             await asyncio.sleep(1.0)
 
-        shown = operator.sees("show", item["handle"])
-        print(shown)
-        review = item["evidence"]["review"]
-        print(json.dumps(review, indent=2))
-        # A counterpart reviewed it, through Relay, on the record, and the gate says how.
-        assert review["outcome"] in ("agreed", "not_agreed")
-        assert review["reviewed_by"], "no counterpart reply is on record"
-        assert all(each["provider"] == "codex" for each in review["reviewed_by"])
-        calls = await world.column(
-            "SELECT state FROM invocations WHERE role = 'counterpart' ORDER BY started_at"
+        # What the Product Owner reads at the gate, as `relay show` gives it now.
+        gate = operator.reads("show", item["handle"])
+        print(json.dumps(gate, indent=2))
+        review = gate["evidence"]["review"]
+        exchange = review["exchange_id"]
+        # The review is this feature's, and of this proposal: a reply of its own, by
+        # codex, on record round by round (S4-S4-1.1).
+        assert gate["feature_id"] == "F1" and gate["kind"] == "gate"
+        assert await world.column(
+            f"SELECT feature_id FROM exchanges WHERE exchange_id = '{exchange}'"
+        ) == ["F1"]
+        mine = [each for each in review["reviewed_by"] if each["of_this_proposal"]]
+        assert mine and all(each["provider"] == "codex" for each in mine), review
+        async with database.connection() as connection:
+            rounds = await (
+                await connection.execute(
+                    "SELECT number, digest, disposition, reply FROM exchange_rounds "
+                    "WHERE exchange_id = %s AND disposition IS NOT NULL ORDER BY number",
+                    (exchange,),
+                )
+            ).fetchall()
+        # Each reply named the very material its round froze, and its call was codex's,
+        # and applied.
+        for each in rounds:
+            assert each["reply"]["reviewed"] == each["digest"], each
+        applied = await world.column(
+            "SELECT v.reply->>'reviewed' FROM invocations v JOIN exchange_rounds r "
+            "ON v.assignment_id = r.review_by WHERE v.provider = 'codex' "
+            f"AND v.state = 'applied' AND r.exchange_id = '{exchange}'"
         )
-        assert "applied" in calls, calls
+        assert set(applied) == {each["digest"] for each in rounds}, (applied, rounds)
+        # The proposal was the Claude Analyst's, published through its own work.
+        published = await world.column(
+            "SELECT v.provider FROM roadmaps p JOIN invocations v ON v.assignment_id = "
+            "p.submitted_for WHERE p.feature_id = 'F1' AND v.state = 'applied'"
+        )
+        assert published and set(published) == {"claude"}, published
+        if review["outcome"] == "agreed":
+            # Accepted exactly what the gate shows.
+            [shown] = await world.column(
+                f"SELECT gate_material FROM exchanges WHERE exchange_id = '{exchange}'"
+            )
+            assert rounds[-1]["disposition"] in ("ACCEPT", "ACCEPT_WITH_RESERVATIONS")
+            assert rounds[-1]["digest"] == shown
+        else:
+            assert review["outcome"] == "not_agreed", review
+            assert review["outstanding"] or review.get("accepted_other_material"), review
         print(operator.sees("costs", "F1"))
         print(operator.sees("watch", "--once"))
     finally:

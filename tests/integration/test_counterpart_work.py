@@ -28,13 +28,22 @@ from relay.application.workers import WorkerSession
 from relay.providers.claude import Outcome, ProviderResult, Request, Terminal
 from relay.providers.codex import CodexAdapter
 from tests.integration.decision_world import DecisionWorld
+from tests.integration.fixtures import ANALYST
 from tests.integration.story_world import GREETS, STANDARD_RATE
-from tests.integration.test_exchanges import Review
+from tests.integration.test_exchanges import Review, challenge
 from tests.integration.test_review_task import Reviewer
 from tests.integration.test_worker import RUNTIME, SeenToHold
 from tests.integration.trunk_world import PROJECT
 
 STANDIN = Path(__file__).parent.parent / "fixtures" / "codex" / "acting_codex.py"
+
+
+FIRST_ROUND = {
+    **COUNTERPART_REPLY,
+    "properties": {k: v for k, v in COUNTERPART_REPLY["properties"].items()
+                   if k not in ("verdicts", "repeats")},
+    "required": [k for k in COUNTERPART_REPLY["required"] if k not in ("verdicts", "repeats")],
+}  # fmt: skip
 
 
 def returned(reply: dict[str, Any]) -> ProviderResult:
@@ -67,12 +76,14 @@ def _of(request: Request) -> dict[str, Any]:
     outstanding = (
         re.findall(r"^  ([0-9a-f-]{36}): ", told[1], re.MULTILINE) if len(told) > 1 else []
     )
-    return {
+    said = {
         "reviewed": digest.group(1),
         "verdicts": [{"finding": each, "verdict": "resolved", "why": "answered"}
                      for each in outstanding],
         "findings": [], "asks": [], "repeats": [],
     }  # fmt: skip
+    # Only what the call offered: a field with nothing to name is not offered at all.
+    return {name: value for name, value in said.items() if name in request.schema["properties"]}
 
 
 class Counterpart:
@@ -229,7 +240,9 @@ async def test_the_counterpart_reviews_the_material_of_its_round_and_an_acceptan
     assert (request.model, request.confinement.tools) == ("gpt-6-luna", ())
     assert owed["digest"] in request.briefing and "Standard rate" in request.briefing
     assert request.definition.prompt.strip() == "Review stories."
-    assert request.schema == COUNTERPART_REPLY
+    # A first round: no finding to give a verdict on, no request to ask again, and so
+    # neither offered.
+    assert request.schema == FIRST_ROUND
     gate = await reviewing.gate()
     assert gate["manifest"]["review"]["outcome"] == "agreed"
     assert (await reviewing.work("counterpart"))["state"] == "done"
@@ -260,7 +273,6 @@ async def test_a_challenge_owes_the_analyst_a_response_and_a_restatement_owes_th
             "delivered": {
                 "findings": [{"finding": str(finding["finding_id"]), "verdict": "rebutted",
                               "why": "the shop sells in the UK only"}],
-                "requests": [],
                 "then": "restate",
             },
         }
@@ -301,7 +313,7 @@ async def test_a_response_that_revises_publishes_the_revision_for_the_response_a
             "delivered": {
                 "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
                               "why": "it says UK sales now"}],
-                "requests": [], "then": "revise", "stories": [revised],
+                "then": "revise", "stories": [revised],
             },
         }
     )  # fmt: skip
@@ -513,7 +525,7 @@ async def test_the_counterpart_through_the_codex_cli(reviewing: Reviewing, tmp_p
     assert launched["argv"][launched["argv"].index("-m") + 1] == "gpt-6-luna"
     # The exchange's reasoning effort, as it was fixed when it started (specification 5.2).
     assert 'model_reasoning_effort="xhigh"' in launched["argv"]
-    assert launched["schema"] == COUNTERPART_REPLY
+    assert launched["schema"] == FIRST_ROUND
     assert launched["told"].startswith("Review stories.")
     assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "agreed"
 
@@ -690,7 +702,7 @@ async def test_the_analyst_is_given_the_proposal_it_answers_for_and_the_counterp
     rebutting = {
         "outcome": "delivered", "assumptions": [],
         "delivered": {"findings": [{"finding": str(finding["finding_id"]), "verdict": "rebutted",
-                                    "why": "UK only"}], "requests": [], "then": "restate"},
+                                    "why": "UK only"}], "then": "restate"},
     }  # fmt: skip
     first = Reviewer(rebutting)
     await (await reviewing.analyst(first)).carry_out(await reviewing.work("respond"))
@@ -720,7 +732,7 @@ async def test_a_finding_accepted_is_answered_by_a_revision_and_not_by_a_restate
     accepted = [{"finding": str(finding["finding_id"]), "verdict": "accepted", "why": "true"}]
     assert reviewing.responding.problem_with(
         {"outcome": "delivered", "assumptions": [],
-         "delivered": {"findings": accepted, "requests": [], "then": "restate"}}
+         "delivered": {"findings": accepted, "then": "restate"}}
     ) == "a finding accepted is answered by a revision, and this restates the proposal"  # fmt: skip
     [owed] = await reviewing.rows("SELECT round_id FROM exchange_rounds")
 
@@ -1116,7 +1128,7 @@ async def test_response_work_owed_again_after_a_question_can_publish_its_revisio
         "delivered": {
             "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
                           "why": "UK only, as answered"}],
-            "requests": [], "then": "revise",
+            "then": "revise",
             "stories": [{"change": "new", "story_id": "S1", "title": "Standard rate, UK",
                          "outcome": "a gross price for a UK sale",
                          "criteria": [{"id": "AC1", "text": "100 net is shown as 120"}]}],
@@ -1146,7 +1158,7 @@ async def test_an_accepted_finding_is_not_answered_by_the_same_stories_again(
         "delivered": {
             "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
                           "why": "true"}],
-            "requests": [], "then": "revise",
+            "then": "revise",
             "stories": [{"change": "new", "story_id": "S1", "title": STANDARD_RATE.title,
                          "outcome": STANDARD_RATE.outcome,
                          "criteria": [{"id": k, "text": v}
@@ -1283,7 +1295,7 @@ async def test_an_accepted_finding_answered_by_an_assumption_the_proposal_rests_
         "delivered": {
             "findings": [{"finding": str(finding["finding_id"]), "verdict": "accepted",
                           "why": "the assumption is now on record"}],
-            "requests": [], "then": "revise",
+            "then": "revise",
             "stories": [{"change": "new", "story_id": "S1", "title": STANDARD_RATE.title,
                          "outcome": STANDARD_RATE.outcome,
                          "criteria": [{"id": k, "text": v}
@@ -1319,7 +1331,7 @@ async def test_the_analyst_sees_what_it_answered_when_the_counterpart_asks_again
     [request] = await reviewing.rows("SELECT request_id FROM exchange_requests")
     answering = {
         "outcome": "delivered", "assumptions": [],
-        "delivered": {"findings": [], "then": "restate",
+        "delivered": {"then": "restate",
                       "requests": [{"request": str(request["request_id"]),
                                     "answer": "it is whatever the till says"}]},
     }  # fmt: skip
@@ -1708,7 +1720,7 @@ async def moved_on_while_waiting(reviewing: Reviewing, rounds: int, reply: bool)
             "outcome": "delivered", "assumptions": [],
             "delivered": {"findings": [{"finding": str(finding["finding_id"]),
                                         "verdict": "rebutted", "why": "UK only"}],
-                          "requests": [], "then": "restate"},
+                          "then": "restate"},
         }))).carry_out(await reviewing.work("respond"))  # fmt: skip
     for session in reviewing.sessions:
         await session.stop()
@@ -2164,7 +2176,7 @@ async def test_a_required_review_keeps_its_rounds_when_a_call_is_set_aside(
     await (await reviewing.analyst(Reviewer({
         "outcome": "delivered", "assumptions": [],
         "delivered": {"findings": [{"finding": str(finding["finding_id"]), "verdict": "rebutted",
-                                    "why": "UK only"}], "requests": [], "then": "restate"},
+                                    "why": "UK only"}], "then": "restate"},
     }))).carry_out(await reviewing.work("respond"))  # fmt: skip
     assert (await reviewing.owed())["number"] == 2
     assert await reviewing.rows("SELECT * FROM gates") == []
@@ -2312,7 +2324,7 @@ async def test_each_model_is_offered_exactly_the_identities_it_may_name(
     analyst = Reviewer({
         "outcome": "delivered", "assumptions": [],
         "delivered": {"findings": [{"finding": finding, "verdict": "rebutted", "why": "UK"}],
-                      "requests": [], "then": "restate"},
+                      "then": "restate"},
     })  # fmt: skip
     await (await reviewing.analyst(analyst)).carry_out(await reviewing.work("respond"))
     asked = analyst.asked[0].schema["properties"]["delivered"]["properties"]["findings"]
@@ -2338,7 +2350,7 @@ async def test_the_gate_shows_what_was_said_and_settled_in_the_review(reviewing:
         "outcome": "delivered", "assumptions": [],
         "delivered": {"findings": [{"finding": finding, "verdict": "rebutted",
                                     "why": "the shop sells in the UK only"}],
-                      "requests": [], "then": "restate"},
+                      "then": "restate"},
     }))).carry_out(await reviewing.work("respond"))  # fmt: skip
 
     await (await reviewing.counterpart(Counterpart(accepting))).carry_out(
@@ -2349,5 +2361,136 @@ async def test_the_gate_shows_what_was_said_and_settled_in_the_review(reviewing:
     assert review["outcome"] == "agreed"
     [resolved] = review["resolved"]
     assert resolved["claim"] == "exports are zero-rated"
-    assert (resolved["raised_in_round"], resolved["resolved_in_round"]) == (1, 2)
-    assert resolved["the_analyst_answered"]["why"] == "the shop sells in the UK only"
+    assert (resolved["raised_in"]["round"], resolved["resolved_in"]["round"]) == (1, 2)
+    assert [(each["round"], each.get("the_analyst"), each.get("the_counterpart"), each["why"])
+            for each in resolved["what_was_said"]] == [
+        (1, "rebutted", None, "the shop sells in the UK only"),
+        (2, None, "resolved", "answered"),
+    ]  # fmt: skip
+    # Who gave each reply that took effect: the agent, and its definition's hash.
+    assert {each["agent"]["name"] for each in review["reviewed_by"]} == {"alf-user-story-writer"}
+    assert all(len(each["agent"]["sha256"]) == 64 for each in review["reviewed_by"])
+
+
+async def test_a_finding_that_stood_and_then_was_resolved_shows_why_each_time(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-1.2: rebutted, stands with a reason, accepted and revised, then resolved."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+
+    def answering(verdict: str, why: str, then: str, **more: Any) -> Reviewer:
+        return Reviewer({"outcome": "delivered", "assumptions": [], "delivered": {
+            "findings": [{"finding": finding, "verdict": verdict, "why": why}],
+            "then": then, **more}})  # fmt: skip
+
+    await (await reviewing.analyst(answering("rebutted", "UK only", "restate"))).carry_out(
+        await reviewing.work("respond")
+    )
+    await (await reviewing.counterpart(Counterpart(standing))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    revised = {"change": "new", "story_id": "S1", "title": "Standard rate, in the UK",
+               "outcome": "a gross price for a UK sale",
+               "criteria": [{"id": "AC1", "text": "100 net is shown as 120"}]}  # fmt: skip
+    await (await reviewing.analyst(answering(
+        "accepted", "it says UK sales now", "revise", stories=[revised]
+    ))).carry_out(await reviewing.work("respond"))  # fmt: skip
+    await (await reviewing.counterpart(Counterpart(accepting))).carry_out(
+        await reviewing.work("counterpart")
+    )
+
+    [resolved] = (await reviewing.gate())["manifest"]["review"]["resolved"]
+    assert [(each["round"], each.get("the_analyst") or each.get("the_counterpart"), each["why"])
+            for each in resolved["what_was_said"]] == [
+        (1, "rebutted", "UK only"),
+        (2, "stands", "the UK sells abroad too"),
+        (2, "accepted", "it says UK sales now"),
+        (3, "resolved", "answered"),
+    ]  # fmt: skip
+    assert resolved["evidence"] == "VAT rules"
+
+
+async def test_a_carried_finding_is_shown_as_raised_where_it_was_first_raised(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-1.3: raised in round 1 of one review, carried into the next by a send-back,
+    resolved there."""
+    await reviewing.with_counterpart(rounds=1)
+    await reviewing.propose(STANDARD_RATE)
+    first = await reviewing.owed()
+    await reviewing.reply(first, **challenge())
+    await reviewing.world.decide(
+        (await reviewing.gate())["gate_id"], "request_changes", reason="no"
+    )
+    [successor] = await reviewing.world.column(
+        "SELECT assignment_id FROM assignments WHERE kind IN ('plan', 'revise') "
+        "AND state = 'wanted' ORDER BY created_at DESC LIMIT 1"
+    )
+    await reviewing.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=successor,  # type: ignore[arg-type]
+    )  # fmt: skip
+    second = await reviewing.owed()
+    [carried] = await reviewing.world.column(
+        "SELECT finding_id::text FROM exchange_findings WHERE state = 'outstanding'"
+    )
+    await reviewing.reply(second, disposition="ACCEPT",
+                          verdicts=[{"finding": carried, "verdict": "resolved"}])  # fmt: skip
+
+    [resolved] = (await reviewing.gate())["manifest"]["review"]["resolved"]
+    [origin] = await reviewing.world.column(
+        f"SELECT exchange_id::text FROM exchange_rounds WHERE round_id = '{first['round_id']}'"
+    )
+    assert resolved["raised_in"] == {"review": origin, "round": 1}
+    assert resolved["resolved_in"]["round"] == 1 and resolved["resolved_in"]["review"] != origin
+
+
+async def test_a_closed_request_keeps_what_was_answered_before_and_when_it_closed(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-1.4: asked, answered, asked again, answered again, then closed by an
+    acceptance."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+
+    def asking(request: Request) -> dict[str, Any]:
+        return {**_of(request), "disposition": "REQUEST_INFORMATION",
+                "asks": ["Is the price shown gross or net?"]}  # fmt: skip
+
+    await (await reviewing.counterpart(Counterpart(asking))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [request] = await reviewing.world.column("SELECT request_id::text FROM exchange_requests")
+
+    def answer(text: str) -> Reviewer:
+        return Reviewer({"outcome": "delivered", "assumptions": [], "delivered": {
+            "then": "restate", "requests": [{"request": request, "answer": text}]}})  # fmt: skip
+
+    await (await reviewing.analyst(answer("whatever the till says"))).carry_out(
+        await reviewing.work("respond")
+    )
+
+    def repeating(asked: Request) -> dict[str, Any]:
+        return {**_of(asked), "disposition": "REQUEST_INFORMATION", "repeats": [request]}
+
+    await (await reviewing.counterpart(Counterpart(repeating))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    await (await reviewing.analyst(answer("gross, always"))).carry_out(
+        await reviewing.work("respond")
+    )
+    await (await reviewing.counterpart(Counterpart(accepting))).carry_out(
+        await reviewing.work("counterpart")
+    )
+
+    [closed] = (await reviewing.gate())["manifest"]["review"]["answered_and_closed"]
+    assert closed["request"] == request and closed["answer"] == "gross, always"
+    assert [each["answer"] for each in closed["answered_before_and_asked_again"]] == [
+        "whatever the till says"
+    ]
+    assert (closed["answered_in_round"], closed["closed_by_the_reply_of_round"]) == (2, 3)

@@ -209,7 +209,8 @@ class CounterpartTask:
         if not isinstance(reply.get("reviewed"), str):
             return "the reply names the material it reviewed"
         for name in ("verdicts", "findings", "asks", "repeats"):
-            if not isinstance(reply.get(name), list):
+            # Left out of what was offered when there was nothing to name: none.
+            if not isinstance(reply.get(name, []), list):
                 return f"{name} is a list"
         return None
 
@@ -242,27 +243,36 @@ def _naming(identities: Sequence[str]) -> dict[str, Any]:
     return {"enum": list(identities)} if identities else {"type": "string"}
 
 
+def _without(schema: dict[str, Any], names: Sequence[str]) -> dict[str, Any]:
+    """The schema with these fields left out: a field that could name nothing is not
+    offered at all, so nothing can be invented for it (S4-S4-1.6)."""
+    return {
+        **schema,
+        "properties": {k: v for k, v in schema["properties"].items() if k not in names},
+        "required": [each for each in schema["required"] if each not in names],
+    }
+
+
 def _counterpart_schema(about: Mapping[str, Any]) -> dict[str, Any]:
     """The counterpart's reply, with the findings it gives verdicts on and the requests it
-    may ask again named by their identities."""
+    may ask again named by their identities, and not offered where there are none."""
+    findings = [str(each["finding_id"]) for each in about["findings"]]
+    answered = [str(each["request_id"]) for each in about["answered"]]
     verdict = {
         **_VERDICT,
-        "properties": {
-            **_VERDICT["properties"],
-            "finding": _naming([str(each["finding_id"]) for each in about["findings"]]),
-        },
+        "properties": {**_VERDICT["properties"], "finding": _naming(findings)},
     }
-    return {
+    schema = {
         **COUNTERPART_REPLY,
         "properties": {
             **COUNTERPART_REPLY["properties"],
             "verdicts": {"type": "array", "items": verdict},
-            "repeats": {
-                "type": "array",
-                "items": _naming([str(each["request_id"]) for each in about["answered"]]),
-            },
+            "repeats": {"type": "array", "items": _naming(answered)},
         },
     }
+    return _without(
+        schema, [*([] if findings else ["verdicts"]), *([] if answered else ["repeats"])]
+    )
 
 
 async def _round(connection: Connection, round_id: uuid.UUID) -> dict[str, Any]:
@@ -442,14 +452,17 @@ class ResponseTask(RoadmapTask):
             **_REQUEST_ANSWER,
             "properties": {**_REQUEST_ANSWER["properties"], "request": _naming(requests)},
         }
-        return {
-            **self.delivered,
-            "properties": {
-                **self.delivered["properties"],
-                "findings": {"type": "array", "items": answer},
-                "requests": {"type": "array", "items": replied},
+        return _without(
+            {
+                **self.delivered,
+                "properties": {
+                    **self.delivered["properties"],
+                    "findings": {"type": "array", "items": answer},
+                    "requests": {"type": "array", "items": replied},
+                },
             },
-        }
+            [*([] if findings else ["findings"]), *([] if requests else ["requests"])],
+        )
 
     def _briefing(self, about: Mapping[str, Any]) -> list[str]:
         roadmap = super()._briefing(about)
@@ -538,7 +551,10 @@ class ResponseTask(RoadmapTask):
         delivered = run.invocation["reply"]["delivered"]
         round_id = uuid.UUID(work["issued_on"]["round_id"])
         await complete(connection, work["assignment_id"])
-        response = {"findings": delivered["findings"], "requests": delivered["requests"]}
+        response = {
+            "findings": delivered.get("findings", []),
+            "requests": delivered.get("requests", []),
+        }
         restate = delivered["then"] == "restate"
         if not restate:
             now = await _revisions_of(connection, work["project_id"], work["feature_id"])
@@ -562,7 +578,7 @@ class ResponseTask(RoadmapTask):
                 replaces=read["replaces"],
                 submitted_for=work["assignment_id"],
             )
-            accepted = any(each["verdict"] == "accepted" for each in delivered["findings"])
+            accepted = any(each["verdict"] == "accepted" for each in delivered.get("findings", []))
             _, proposed = await _revisions_of(connection, work["project_id"], work["feature_id"])
             feature = await (
                 await connection.execute(
