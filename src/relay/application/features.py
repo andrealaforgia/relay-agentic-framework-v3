@@ -15,6 +15,7 @@ from relay.application.behaviours import Behaviours
 from relay.application.closure import lock_gate, lock_project
 from relay.application.completion import evaluate_completion
 from relay.application.counterparts import counterparts_wanted
+from relay.application.exchanges import owe_what_was_never_owed
 from relay.application.final_checks import Completion, end_batches_left_running, usage_of
 from relay.application.integration import (
     Integration,
@@ -151,6 +152,9 @@ class Features:
         if self._invocations is not None:
             # What a worker that is gone left behind: a grant, a call, a known result.
             await self._invocations.recover(project_id)
+        async with self._pool.connection() as connection, connection.transaction():
+            await lock_gate(connection, project_id)
+            await owe_what_was_never_owed(connection, project_id)
         # A round owed to a counterpart that none can serve is the policy's (S4-2.8).
         await counterparts_wanted(self._pool, project_id)
         if self._behaviours is not None:

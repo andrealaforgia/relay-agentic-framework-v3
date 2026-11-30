@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from relay.application.counterparts import counterparts_wanted
+from relay.application.exchanges import ReplyRefused
 from relay.application.invocations import Invocations
 from relay.application.reviewing import COUNTERPART_REPLY, CounterpartTask, ResponseTask
 from relay.application.tasks import Profile, Tasks, Workspaces
@@ -27,7 +28,7 @@ from relay.application.workers import WorkerSession
 from relay.providers.claude import Outcome, ProviderResult, Request, Terminal
 from relay.providers.codex import CodexAdapter
 from tests.integration.decision_world import DecisionWorld
-from tests.integration.story_world import STANDARD_RATE
+from tests.integration.story_world import GREETS, STANDARD_RATE
 from tests.integration.test_exchanges import Review
 from tests.integration.test_review_task import Reviewer
 from tests.integration.test_worker import RUNTIME, SeenToHold
@@ -563,3 +564,387 @@ async def test_a_counterpart_worker_asks_for_a_pass_of_the_runtime_of_the_call_i
     assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
 
     assert seen.asked == ["pass-of:gpt-6-luna"]
+
+
+# Astra's first review of step 3a.
+
+
+def test_no_assertion_in_relay_does_work_that_optimised_python_would_skip() -> None:
+    """S4-S3A-1.1: an assertion is skipped by `python -O`, and whatever it awaits with it."""
+    import ast
+
+    doing = []
+    for path in Path(__file__).parents[2].joinpath("src", "relay").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Assert) and any(
+                isinstance(inner, ast.Await) for inner in ast.walk(node.test)
+            ):
+                doing.append(f"{path.name}:{node.lineno}")
+    assert doing == []
+
+
+def test_the_allowance_holds_under_optimised_python() -> None:
+    """S4-S3A-1.1: the one-slot, two-attempt history, with the worker's Python optimised."""
+    import subprocess
+
+    ran = subprocess.run(
+        [sys.executable, "-O", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         f"{__file__}::test_each_counterpart_call_is_one_of_the_allowance_and_none_is_made_beyond_it"],
+        capture_output=True, text=True, timeout=600, check=False,
+    )  # fmt: skip
+    assert ran.returncode == 0, ran.stdout[-2000:]
+
+
+class Meanwhile(Counterpart):
+    """A counterpart's provider during whose call something else happens first."""
+
+    def __init__(self, first: Callable[[], Any], *replies: Any) -> None:
+        super().__init__(*replies)
+        self._first = first
+
+    async def invoke(self, request: Request, **more: Any) -> ProviderResult:
+        await self._first()
+        return await super().invoke(request, **more)
+
+
+async def test_an_acceptance_arriving_after_the_basis_moved_is_kept_and_counts_as_reviewed(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.2: required, a cap of one. The call is admitted; the basis moves; the
+    counterpart's valid acceptance arrives before the Analyst reconfirms. It is kept on its
+    round, so reconfirmation opens the gate as not agreed, not a wait for a counterpart."""
+    await reviewing.with_counterpart("required", rounds=1)
+    await reviewing.propose(STANDARD_RATE)
+
+    async def answered() -> None:
+        question = await reviewing.world.ask(None)
+        await reviewing.world.answer(question, "exports are zero-rated")
+
+    worker = await reviewing.counterpart(Meanwhile(answered, accepting))
+    assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
+    [kept] = await reviewing.rows("SELECT late_reply FROM exchange_rounds")
+    assert kept["late_reply"]["disposition"] == "ACCEPT"
+
+    assert await reviewing.reconfirm() == 1
+
+    assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "not_agreed"
+
+
+async def test_no_review_is_bought_once_relay_knows_the_proposal_awaits_its_author(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.3: the answer comes before the worker claims the round."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    question = await reviewing.world.ask(None)
+    await reviewing.world.answer(question, "exports are zero-rated")
+    provider = Counterpart(accepting)
+
+    left = await (await reviewing.counterpart(provider)).carry_out(
+        await reviewing.work("counterpart")
+    )
+
+    assert left.startswith("refused: the proposal waits for its author")
+    assert provider.asked == []
+    assert await reviewing.rows("SELECT * FROM exchange_slots") == []
+
+
+def standing(request: Request) -> dict[str, Any]:
+    reply = challenging(request)
+    reply["findings"] = []
+    reply["verdicts"] = [{**each, "verdict": "stands", "why": "the UK sells abroad too"}
+                         for each in reply["verdicts"]]  # fmt: skip
+    return reply
+
+
+async def test_the_analyst_is_given_the_proposal_it_answers_for_and_the_counterparts_reasons(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.4: a challenge to one of two proposed stories; the other's criterion, and
+    the reason a verdict gave, are in what the Analyst is told."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE, GREETS)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.rows("SELECT finding_id FROM exchange_findings")
+    rebutting = {
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {"findings": [{"finding": str(finding["finding_id"]), "verdict": "rebutted",
+                                    "why": "UK only"}], "requests": [], "then": "restate"},
+    }  # fmt: skip
+    first = Reviewer(rebutting)
+    await (await reviewing.analyst(first)).carry_out(await reviewing.work("respond"))
+    assert "hello is printed" in first.asked[0].briefing
+    await (await reviewing.counterpart(Counterpart(standing))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    second = Reviewer(rebutting)
+
+    await (await reviewing.analyst(second)).carry_out(await reviewing.work("respond"))
+
+    told = second.asked[0].briefing
+    assert "hello is printed" in told and "the UK sells abroad too" in told
+
+
+async def test_a_finding_accepted_is_answered_by_a_revision_and_not_by_a_restatement(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.5: refused by the Analyst's task and by the service, before anything is
+    recorded or another round issued."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    [finding] = await reviewing.rows("SELECT finding_id FROM exchange_findings")
+    accepted = [{"finding": str(finding["finding_id"]), "verdict": "accepted", "why": "true"}]
+    assert reviewing.responding.problem_with(
+        {"outcome": "delivered", "assumptions": [],
+         "delivered": {"findings": accepted, "requests": [], "then": "restate"}}
+    ) == "a finding accepted is answered by a revision, and this restates the proposal"  # fmt: skip
+    [owed] = await reviewing.rows("SELECT round_id FROM exchange_rounds")
+
+    with pytest.raises(ReplyRefused, match="answered by a revision"):
+        await reviewing.respond(owed["round_id"], restate=True, findings=accepted, requests=[])
+
+    assert await reviewing.world.column("SELECT state FROM exchange_rounds") == ["replied"]
+
+
+async def test_a_counterpart_worker_makes_its_call_directories_on_its_own_host(
+    reviewing: Reviewing, tmp_path: Path
+) -> None:
+    """S4-S3A-1.6: composed for a counterpart host, the task's empty call directory is
+    under the host's own place, whatever the installation's workspaces are."""
+    import redis.asyncio as redis
+
+    from relay.runtime import assemble, configure
+    from tests.integration.conftest import REDIS_URL
+
+    await configure(reviewing.db, workspaces="/nowhere/workspaces", mirrors="/nowhere/mirrors",
+                    image="relay-runner@sha256:" + "0" * 64)  # fmt: skip
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    broker = redis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        relay = await assemble(reviewing.db, broker, host="host-b", calls=tmp_path / "calls")
+    finally:
+        await broker.aclose()
+    task = relay.tasks["counterpart"]["counterpart"]
+    task._definitions = [reviewing.codex_agents]
+    work = await reviewing.work("counterpart")
+
+    call = await task.prepare(work, uuid.uuid7(), None)
+
+    assert call.workdir.is_relative_to(tmp_path / "calls")
+
+
+async def test_a_worker_refuses_a_review_meant_for_another_provider_before_anything_is_sent(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.7."""
+    await reviewing.with_counterpart(provider="claude", model="claude-opus-5-5")
+    await reviewing.propose(STANDARD_RATE)
+    provider = Counterpart(accepting)
+
+    left = await (await reviewing.counterpart(provider)).carry_out(
+        await reviewing.work("counterpart")
+    )
+
+    assert left == "refused: this worker reviews through codex, and this review is by claude"
+    assert provider.asked == [] and await reviewing.rows("SELECT * FROM exchange_slots") == []
+    assert [
+        each["host"] for each in await reviewing.rows("SELECT host FROM counterpart_unable")
+    ] == ["host-b"]
+
+
+async def test_a_host_whose_exact_bounds_have_no_pass_says_so_and_another_that_can_serves(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.8: B's pass on record is of its old CLI; its admission is refused, and
+    that is on record, so the control plane does not count B. C really can serve, and does;
+    with no C, the review is the policy's."""
+    await reviewing.with_counterpart("required", patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    b = await reviewing.counterpart(Counterpart(accepting), "host-b")
+    b._boundaries = SeenToHold()
+    b._boundaries.holding = False
+
+    left = await b.carry_out(await reviewing.work("counterpart"))
+
+    assert left == "refused: the bounds of this run have not been shown to hold on this host"
+    [unable] = await reviewing.rows("SELECT host, reason FROM counterpart_unable")
+    assert (unable["host"], unable["reason"]) == ("host-b", left.removeprefix("refused: "))
+    await reviewing.passed("host-c")
+    c = await reviewing.counterpart(Counterpart(accepting), "host-c")
+    await reviewing.control_plane()
+    assert await reviewing.world.column("SELECT state FROM exchanges") == ["open"]
+    assert await c.carry_out(await reviewing.work("counterpart")) == "applied"
+
+
+async def test_an_unreadable_definition_is_a_reason_its_host_cannot_serve(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.9."""
+    await reviewing.with_counterpart("required", patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    locked = reviewing.tmp_path / "locked"
+    locked.mkdir()
+    definition = locked / "alf-user-story-writer.toml"
+    definition.write_text('developer_instructions = "Review."\n')
+    definition.chmod(0)
+    try:
+        left = await (
+            await reviewing.counterpart(Counterpart(accepting), "host-b", locked)
+        ).carry_out(await reviewing.work("counterpart"))
+    finally:
+        definition.chmod(0o644)
+
+    assert left.startswith("refused: this host cannot prepare the counterpart's call")
+    await reviewing.control_plane()
+    [said] = await reviewing.rows(
+        "SELECT payload FROM events WHERE event_type = 'exchange.counterpart_unavailable'"
+    )
+    assert "host-b cannot serve it" in said["payload"]["why"]
+    assert await reviewing.world.column("SELECT state FROM exchanges") == ["waiting"]
+
+
+async def test_a_round_is_not_given_up_while_an_earlier_call_of_the_exchange_may_return_its_slot(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.10: round one's call holds the last slot while a reconfirmation issues round
+    two; the control plane decides nothing while that call runs, and once it is found never
+    to have started, round two uses the slot."""
+    await reviewing.with_counterpart(calls=1, patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+
+    async def moved_on_meanwhile() -> None:
+        question = await reviewing.world.ask(None)
+        await reviewing.world.answer(question, "exports are zero-rated")
+        assert await reviewing.reconfirm() == 1
+        await reviewing.control_plane()
+
+    worker = await reviewing.counterpart(
+        Meanwhile(moved_on_meanwhile, ProviderResult(Outcome.NOT_STARTED, reason="no CLI")),
+        "host-b",
+    )
+    await worker.carry_out(await reviewing.work("counterpart"))
+
+    assert await reviewing.rows("SELECT * FROM gates") == []
+    assert await reviewing.world.column("SELECT used FROM exchanges") == [0]
+    assert (
+        await (await reviewing.counterpart(Counterpart(accepting), "host-b")).carry_out(
+            await reviewing.work("counterpart")
+        )
+        == "applied"
+    )
+
+
+async def test_the_allowance_is_read_again_where_the_round_is_given_up(
+    reviewing: Reviewing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4-S3A-1.10: a slot that came back between the first look and the lock."""
+    from relay.application import counterparts
+
+    await reviewing.with_counterpart(calls=1, patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    await reviewing.session("counterpart", "host-b")
+    async with reviewing.db.connection() as connection:
+        await connection.execute("UPDATE exchanges SET used = 1")
+    locking = counterparts.lock_gate
+
+    async def refunded_meanwhile(connection: Any, project_id: str, **how: Any) -> None:
+        await locking(connection, project_id, **how)
+        await connection.execute("UPDATE exchanges SET used = 0")
+
+    monkeypatch.setattr(counterparts, "lock_gate", refunded_meanwhile)
+
+    await reviewing.control_plane()
+
+    assert await reviewing.rows("SELECT * FROM gates") == []
+
+
+async def test_a_pause_does_not_spend_the_chance_of_a_review(reviewing: Reviewing) -> None:
+    """S4-S3A-1.11: paused with a round owed and no counterpart; on resume the round is
+    there to be served."""
+    await reviewing.with_counterpart(patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    round_ = await reviewing.owed()
+    await reviewing.world.close("pause", reason="budget review")
+
+    await reviewing.control_plane()
+
+    assert await reviewing.rows("SELECT * FROM gates") == []
+    assert (await reviewing.owed())["round_id"] == round_["round_id"]
+
+
+async def test_a_round_left_with_no_work_by_the_build_before_is_owed_its_work_once(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.12: a round owed, and one replied and waiting for the Analyst, as the
+    build before left them: with no work on record. The pass owes each its work, once."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    async with reviewing.db.connection() as connection:
+        await connection.execute("UPDATE exchange_rounds SET review_by = NULL")
+        await connection.execute(
+            "UPDATE assignments SET state = 'retired' WHERE kind = 'counterpart'"
+        )
+
+    for _ in range(2):
+        await reviewing.world.features.reconcile(PROJECT)
+
+    live = await reviewing.rows(
+        "SELECT kind FROM assignments WHERE kind IN ('counterpart', 'respond') AND state = 'wanted'"
+    )
+    assert [each["kind"] for each in live] == ["counterpart"]
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    async with reviewing.db.connection() as connection:
+        await connection.execute("UPDATE exchange_rounds SET response_by = NULL")
+        await connection.execute("UPDATE assignments SET state = 'retired' WHERE kind = 'respond'")
+    print(
+        await reviewing.rows(
+            "SELECT kind, state, issued_on FROM assignments WHERE kind IN ('counterpart','respond') ORDER BY created_at"
+        )
+    )
+    for _ in range(2):
+        await reviewing.world.features.reconcile(PROJECT)
+    live = await reviewing.rows(
+        "SELECT kind FROM assignments WHERE kind IN ('counterpart', 'respond') AND state = 'wanted'"
+    )
+    print(
+        await reviewing.rows(
+            "SELECT kind, state, issued_on FROM assignments WHERE kind IN ('counterpart','respond') ORDER BY created_at"
+        )
+    )
+    assert [each["kind"] for each in live] == ["respond"]
+
+
+async def test_a_counterpart_hosts_policy_is_its_own_statement_and_no_other(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3A-1.13: the installation's statement and host A's say nothing of host B."""
+    from relay.application import authority
+    from relay.runtime import stated_policy
+
+    await authority.set_first(reviewing.db, "a passphrase of length")
+    await authority.state_policy(reviewing.db, "a passphrase of length", "none", "ops")
+    await authority.state_policy(
+        reviewing.db, "a passphrase of length", "none on A", "ops", host="host-a"
+    )
+    async with reviewing.db.connection() as connection:
+        assert await stated_policy(connection, "host-b") is None
+        assert await stated_policy(connection, "host-a") == "none on A"
+        assert await stated_policy(connection) == "none"
+    await authority.state_policy(
+        reviewing.db, "a passphrase of length", "none on B", "ops", host="host-b"
+    )
+    async with reviewing.db.connection() as connection:
+        assert await stated_policy(connection, "host-b") == "none on B"
+    assert (await authority.policy_of(reviewing.db, "host-b")).statement == "none on B"  # type: ignore[union-attr]

@@ -20,7 +20,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
-from relay.application.invocations import Invocations, Prepared, reply_problem
+from relay.application.invocations import BOUNDS_NOT_SHOWN, Invocations, Prepared, reply_problem
 from relay.application.workers import WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
@@ -252,15 +252,17 @@ class Worker:
                     # run here. Nothing is launched, and the grant is not left with a
                     # worker that will do nothing under it.
                     await self._claims.give_back(assignment_id, grant)
-                    return f"refused: what bounds a run on this host cannot be read: {unreadable}"
+                    why = f"what bounds a run on this host cannot be read: {unreadable}"
+                    await _cannot_serve(task, assignment, why)
+                    return f"refused: {why}"
                 if not policy_stated(runtime.get("remote_policy")):
                     # Part of what bounds a run is policy this host may be given from
                     # elsewhere, which Relay cannot read. Until the operator has stated
                     # what it is, nothing is launched.
                     await self._claims.give_back(assignment_id, grant)
-                    return (
-                        "refused: nobody has stated what policy this host is given from elsewhere"
-                    )
+                    why = "nobody has stated what policy this host is given from elsewhere"
+                    await _cannot_serve(task, assignment, why)
+                    return f"refused: {why}"
                 boundary = self._digest_of(call.confinement, runtime)
 
                 async def authorised(
@@ -287,6 +289,10 @@ class Worker:
                     # What the briefing was written from moved while it was being written.
                     stale += 1
                     continue
+                if admission.outcome == "refused" and admission.reason == BOUNDS_NOT_SHOWN:
+                    await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN)
+                if admission.outcome == "admitted" and (served := getattr(task, "served", None)):
+                    await served(assignment)
                 if admission.outcome in ("refused", "stale"):
                     # Nothing will be done under this grant now. If it owns nothing, it
                     # is handed back, so that the work can be taken up again when
@@ -471,3 +477,11 @@ def _problem(task: Task, result: ProviderResult, schema: Mapping[str, Any]) -> s
 
 def _asks(reply: Any) -> bool:
     return isinstance(reply, dict) and reply.get("question") is not None
+
+
+async def _cannot_serve(task: Task, assignment: Mapping[str, Any], why: str) -> None:
+    """Tell a task that would know (the counterpart's) that this host cannot serve this
+    work, and why: what the control plane decides availability by (S4-3.7, S4-S3A-1.8)."""
+    hook = getattr(task, "cannot_serve", None)
+    if hook is not None:
+        await hook(assignment, why)

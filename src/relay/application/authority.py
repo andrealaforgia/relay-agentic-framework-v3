@@ -227,7 +227,12 @@ class Policy:
 
 
 async def state_policy(
-    pool: Pool, passphrase: str, statement: str, stated_by: str, request_id: str | None = None
+    pool: Pool,
+    passphrase: str,
+    statement: str,
+    stated_by: str,
+    request_id: str | None = None,
+    host: str | None = None,
 ) -> Policy:
     """Put the operator's statement on record as a new revision. It is a launch
     condition, so it is the Product Owner's to make: the passphrase is asked for, and
@@ -238,12 +243,32 @@ async def state_policy(
     statement = statement.strip()
     if not statement:
         raise Refused("a statement of policy says something")
+    # A statement for one counterpart host, by its identity, is that host's alone: one
+    # made for another host or for the installation says nothing of it (S4-1.7).
+    asked = statement if host is None else f"{host}: {statement}"
     async with pool.connection() as connection, connection.transaction():
         installation = await _locked_installation(connection)
-        done = await _receipt(connection, request_id, "policy", statement)
+        done = await _receipt(connection, request_id, "policy", asked)
         if done is not None:
             return _policy(done)
         _require_matches(passphrase, installation["passphrase"])
+        if host is not None:
+            row = await (
+                await connection.execute(
+                    "UPDATE installation SET policy = coalesce(policy, '{}'::jsonb) || "
+                    "jsonb_build_object('hosts', coalesce(policy->'hosts', '{}'::jsonb) || "
+                    "jsonb_build_object(%s::text, jsonb_build_object('statement', %s::text, "
+                    "'stated_by', %s::text, 'stated_at', now(), 'revision', "
+                    "coalesce((policy->'hosts'->%s->>'revision')::int, 0) + 1))) "
+                    "RETURNING policy->'hosts'->%s AS policy",
+                    (host, statement, stated_by, host, host),
+                )
+            ).fetchone()
+            assert row is not None
+            await _keep_receipt(
+                connection, installation, request_id, "policy", asked, row["policy"]
+            )
+            return _policy(row["policy"])
         row = await (
             await connection.execute(
                 "UPDATE installation SET policy = jsonb_build_object("
@@ -262,10 +287,12 @@ async def state_policy(
     return _policy(row["policy"])
 
 
-async def policy_of(pool: Pool) -> Policy | None:
+async def policy_of(pool: Pool, host: str | None = None) -> Policy | None:
     async with pool.connection() as connection:
         row = await (await connection.execute("SELECT policy FROM installation")).fetchone()
     said = row["policy"] if row else None
+    if host is not None:
+        said = (said or {}).get("hosts", {}).get(host)
     return _policy(said) if said and said.get("statement") else None
 
 

@@ -1118,7 +1118,7 @@ async def _analyst_responded(
     if located is None:
         raise ActionRefused(f"there is no round {round_id}")
     await lock_gate(connection, located["project_id"], exclusive=True)
-    await exchanges.record_response(connection, round_id, response)
+    await exchanges.record_response(connection, round_id, response, restate=restate)
     if restate:
         await reopen_roadmap_gate(connection, located["project_id"], located["feature_id"])
     return {"responded": round_id}

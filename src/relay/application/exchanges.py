@@ -831,7 +831,10 @@ async def _agreed(
 
 
 def _response_problem(
-    response: Mapping[str, Any], outstanding: Sequence[str], unanswered: Sequence[str]
+    response: Mapping[str, Any],
+    outstanding: Sequence[str],
+    unanswered: Sequence[str],
+    restate: bool = False,
 ) -> str | None:
     answers, replies = response.get("findings", []), response.get("requests", [])
     if not isinstance(answers, list) or not all(isinstance(each, Mapping) for each in answers):
@@ -851,11 +854,17 @@ def _response_problem(
         return "the response answers each request that is unanswered, once"
     if not all(isinstance(each.get("answer"), str) and each["answer"].strip() for each in replies):
         return "an answer to a request says something"
+    if restate and any(each["verdict"] == "accepted" for each in answers):
+        return "a finding accepted is answered by a revision, and this restates the proposal"
     return None
 
 
 async def record_response(
-    connection: Connection, round_id: uuid.UUID, response: Mapping[str, Any]
+    connection: Connection,
+    round_id: uuid.UUID,
+    response: Mapping[str, Any],
+    *,
+    restate: bool = False,
 ) -> dict[str, Any]:
     """The Analyst's response to a round's reply: each outstanding finding accepted or
     rebutted with why, each request answered. Only for the round owed (S4-3.3). What
@@ -886,7 +895,7 @@ async def record_response(
             (turn["exchange_id"],),
         )
     ).fetchall()]  # fmt: skip
-    problem = _response_problem(response, outstanding, unanswered)
+    problem = _response_problem(response, outstanding, unanswered, restate)
     if problem is not None:
         raise ReplyRefused(problem)
     for each in response.get("findings") or []:
@@ -1105,8 +1114,11 @@ async def still_owed(connection: Connection, assignment: Mapping[str, Any]) -> s
     """Why this work of an exchange is not the work there is to do now, or None."""
     row = await (
         await connection.execute(
-            "SELECT r.state, e.state AS exchange_state FROM exchange_rounds r "
-            "JOIN exchanges e USING (exchange_id) WHERE r.round_id = %s",
+            "SELECT r.state, e.state AS exchange_state, p.current_on IS DISTINCT FROM "
+            "feature_basis(e.project_id, e.feature_id) AS awaiting_its_author "
+            "FROM exchange_rounds r JOIN exchanges e USING (exchange_id) "
+            "LEFT JOIN roadmaps p ON p.project_id = e.project_id AND p.feature_id = e.feature_id "
+            "AND p.revision = r.roadmap_revision WHERE r.round_id = %s",
             (uuid.UUID(assignment["issued_on"]["round_id"]),),
         )
     ).fetchone()
@@ -1114,4 +1126,30 @@ async def still_owed(connection: Connection, assignment: Mapping[str, Any]) -> s
         return "the review this work is for is no longer open"
     if row["state"] != _OWED_WHILE[assignment["kind"]]:
         return "the round this work is for has moved on"
+    if assignment["kind"] == COUNTERPART and row["awaiting_its_author"]:
+        # Relay knows already that whatever the counterpart said could not settle it: the
+        # proposal waits for its author to reconfirm it (S4-S3A-1.3).
+        return "the proposal waits for its author to reconfirm it on the decisions as they now are"
     return None
+
+
+async def owe_what_was_never_owed(connection: Connection, project_id: str) -> None:
+    """A round owed, or replied and waiting for the Analyst, that never had its work owed:
+    one left by the build before this step's (S4-S3A-1.12). Its work is owed now, once.
+    A round whose work was owed and has since ended is not owed it again by this."""
+    rows = await (
+        await connection.execute(
+            "SELECT e.*, r.round_id, r.state AS round_state FROM exchange_rounds r JOIN exchanges e "
+            "USING (exchange_id) WHERE e.project_id = %s AND e.state = 'open' AND "
+            "((r.state = 'owed' AND r.review_by IS NULL) OR "
+            "(r.state = 'replied' AND r.response_by IS NULL)) ORDER BY r.issued_at",
+            (project_id,),
+        )
+    ).fetchall()
+    for each in rows:
+        await _owe_work(
+            connection,
+            each,
+            each["round_id"],
+            COUNTERPART if each["round_state"] == "owed" else RESPOND,
+        )

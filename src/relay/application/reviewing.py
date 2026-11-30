@@ -97,6 +97,7 @@ class CounterpartTask:
     at the gate, stored with the round. It is given nothing else: no checkout, no tool."""
 
     role = "counterpart"
+    provider = "codex"
 
     def __init__(
         self,
@@ -124,6 +125,11 @@ class CounterpartTask:
             if (why := await still_owed(connection, assignment)) is not None:
                 raise ActionRefused(why)
             about = await _round(connection, round_id)
+        if about["provider"] != self.provider:
+            # Not this worker's provider: the briefing goes to nobody else's (S4-S3A-1.7).
+            why = f"this worker reviews through {self.provider}, and this review is by {about['provider']}"
+            await self._unable(about["exchange_id"], why)
+            raise ActionRefused(why)
         definition = await self._definition(about["exchange_id"])
         lines = _counterpart_briefing(about)
         if last_problem:
@@ -150,27 +156,37 @@ class CounterpartTask:
 
     async def _definition(self, exchange_id: uuid.UUID) -> AgentDefinition:
         """The counterpart's agent as this host has it. A host that cannot find it, or
-        cannot read it, cannot serve this exchange, and that is put on record with why;
-        one that can is cleared of any such record (S4-3.7)."""
+        cannot read it, cannot serve this exchange, and that is put on record with why
+        (S4-3.7, S4-S3A-1.9)."""
         try:
-            found = find_codex_definition(ROADMAP_COUNTERPART, self._definitions)
-        except (LookupError, ValueError) as cannot:
-            async with self._pool.connection() as connection, connection.transaction():
-                await connection.execute(
-                    "INSERT INTO counterpart_unable (exchange_id, host, reason) VALUES "
-                    "(%s, %s, %s) ON CONFLICT (exchange_id, host) DO UPDATE SET "
-                    "reason = excluded.reason, recorded_at = clock_timestamp()",
-                    (exchange_id, self._host, str(cannot)),
-                )
-            raise ActionRefused(
-                f"this host cannot prepare the counterpart's call: {cannot}"
-            ) from None
+            return find_codex_definition(ROADMAP_COUNTERPART, self._definitions)
+        except (LookupError, ValueError, OSError) as cannot:
+            why = f"this host cannot prepare the counterpart's call: {cannot}"
+            await self._unable(exchange_id, why)
+            raise ActionRefused(why) from None
+
+    async def _unable(self, exchange_id: uuid.UUID, why: str) -> None:
+        async with self._pool.connection() as connection, connection.transaction():
+            await connection.execute(
+                "INSERT INTO counterpart_unable (exchange_id, host, reason) VALUES "
+                "(%s, %s, %s) ON CONFLICT (exchange_id, host) DO UPDATE SET "
+                "reason = excluded.reason, recorded_at = clock_timestamp()",
+                (exchange_id, self._host, why),
+            )
+
+    async def cannot_serve(self, assignment: Mapping[str, Any], why: str) -> None:
+        """Said by the worker when this host cannot launch the call: no pass of the bounds
+        of its exact runtime, no statement of its policy (S4-S3A-1.8)."""
+        await self._unable(uuid.UUID(assignment["issued_on"]["exchange_id"]), why)
+
+    async def served(self, assignment: Mapping[str, Any]) -> None:
+        """A call of this exchange was admitted on this host: whatever it said it could
+        not do, it can now."""
         async with self._pool.connection() as connection, connection.transaction():
             await connection.execute(
                 "DELETE FROM counterpart_unable WHERE exchange_id = %s AND host = %s",
-                (exchange_id, self._host),
+                (uuid.UUID(assignment["issued_on"]["exchange_id"]), self._host),
             )
-        return found
 
     def problem_with(self, reply: Any) -> str | None:
         """Its form: what it means is read where it is applied, against the exchange."""
@@ -344,7 +360,8 @@ class ResponseTask(RoadmapTask):
         round_id = uuid.UUID(assignment["issued_on"]["round_id"])
         turn = await (
             await connection.execute(
-                "SELECT number, reply, exchange_id FROM exchange_rounds WHERE round_id = %s",
+                "SELECT number, reply, material, exchange_id FROM exchange_rounds "
+                "WHERE round_id = %s",
                 (round_id,),
             )
         ).fetchone()
@@ -352,6 +369,7 @@ class ResponseTask(RoadmapTask):
         about["round"] = {
             "number": turn["number"],
             "reply": turn["reply"],
+            "material": turn["material"],
             "findings": await (
                 await connection.execute(
                     "SELECT finding_id, claim, evidence, resolution FROM exchange_findings "
@@ -390,6 +408,19 @@ class ResponseTask(RoadmapTask):
                 f"{turn['reply'].get('disposition')}."
             ),
         ]
+        lines += [
+            "",
+            "Your proposal, exactly as the counterpart reviewed it (as the person would see it):",
+            json.dumps(turn["material"], indent=2, sort_keys=True),
+        ]
+        verdicts = [each for each in turn["reply"].get("verdicts", []) if isinstance(each, dict)]
+        if verdicts:
+            lines += ["", "What the counterpart said of the findings it was shown before:"]
+            lines += [
+                f"  {each.get('finding')}: {each.get('verdict')}"
+                + (f", because {each['why']}" if each.get("why") else "")
+                for each in verdicts
+            ]
         if turn["findings"]:
             lines += ["", "Findings outstanding: accept or rebut each, by its identity, with why."]
             for each in turn["findings"]:
@@ -419,6 +450,13 @@ class ResponseTask(RoadmapTask):
             return super()._problem_with_delivered(delivered)
         if delivered.get("stories"):
             return "a proposal that stands as it is gives no stories"
+        if any(
+            isinstance(each, dict) and each.get("verdict") == "accepted"
+            for each in delivered.get("findings", [])
+        ):
+            # An accepted finding is answered by the revision that changes the proposal
+            # for it: a proposal restated unchanged answers nothing (S4-S3A-1.5).
+            return "a finding accepted is answered by a revision, and this restates the proposal"
         return None
 
     def _deliver(self, invocation: Mapping[str, Any]) -> list[Effect]:

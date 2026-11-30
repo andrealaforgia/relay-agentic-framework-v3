@@ -17,6 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import redis.asyncio as redis
 
@@ -151,7 +152,7 @@ async def _counterpart_worker() -> int:
         print(f"relay: {cannot}", file=sys.stderr)
         return 1
     async with _opened() as (pool, broker):
-        relay = await assemble(pool, broker, host=host)
+        relay = await assemble(pool, broker, host=host, calls=state_directory() / "calls")
         adapter = CodexAdapter(str(relay.settings.get("codex_cli", "codex")))
         stated: dict[str, str | None] = {"policy": None}
 
@@ -159,10 +160,13 @@ async def _counterpart_worker() -> int:
             while True:
                 try:
                     async with pool.connection() as connection:
-                        stated["policy"] = await stated_policy(connection)
+                        stated["policy"] = await stated_policy(connection, host)
                 except Exception:  # noqa: BLE001 - nothing is launched on a statement not read
                     stated["policy"] = None
                 await asyncio.sleep(1.0)
+
+        async def stated_for_this_host(connection: Any) -> str | None:
+            return await stated_policy(connection, host)
 
         reading = asyncio.create_task(reading_the_statement())
         try:
@@ -173,7 +177,7 @@ async def _counterpart_worker() -> int:
                 adapter,
                 lambda: codex_runtime_for(adapter, host, stated["policy"], ""),
                 _until_told_to_stop(),
-                stated=stated_policy,
+                stated=stated_for_this_host,
                 runtime_for=lambda call: codex_runtime_for(
                     adapter, host, stated["policy"], call.prepared.model
                 ),
@@ -319,9 +323,17 @@ async def _passphrase(asked: argparse.Namespace, command: Sequence[str]) -> int:
 
 
 async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
+    host = None
+    if getattr(asked, "counterpart_host", False):
+        # This host's own, as a counterpart's passes name it.
+        try:
+            host = host_identity(state_directory())
+        except (HostIdentityDamaged, OSError) as cannot:
+            print(f"relay: {cannot}", file=sys.stderr)
+            return 1
     async with _opened() as (pool, _):
         if asked.doing == "show":
-            policy = await authority.policy_of(pool)
+            policy = await authority.policy_of(pool, host)
             if policy is None:
                 print("no statement of policy has been made: workers launch nothing")
                 return 0
@@ -339,14 +351,18 @@ async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
             return 0
         try:
             request, done = await _noted(
-                pool, command, asked.request_id, "policy", asked.statement.strip()
+                pool,
+                command,
+                asked.request_id,
+                "policy",
+                asked.statement.strip() if host is None else f"{host}: {asked.statement.strip()}",
             )
             if done is not None:
                 # Answered from its receipt, which is of one statement: the same handle
                 # with another statement is refused there. No passphrase is asked for,
                 # since nothing is decided.
                 made = await authority.state_policy(
-                    pool, "", asked.statement, getpass.getuser(), request.request_id
+                    pool, "", asked.statement, getpass.getuser(), request.request_id, host
                 )
                 print(
                     f"the statement of policy: revision {made.revision}, by {made.stated_by} "
@@ -355,8 +371,9 @@ async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
                 return 0
             # Shown where the passphrase is then read: what is confirmed is what is seen.
             terminal.say(
-                "You are stating, as the operator, what policy this host is given from "
-                f"elsewhere:\n\n  {asked.statement.strip()}\n"
+                "You are stating, as the operator, what policy this host"
+                + (f" (as a counterpart, {host})" if host else "")
+                + f" is given from elsewhere:\n\n  {asked.statement.strip()}\n"
             )
             policy = await authority.state_policy(
                 pool,
@@ -364,6 +381,7 @@ async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
                 asked.statement,
                 getpass.getuser(),
                 request.request_id,
+                host,
             )
         except (authority.Refused, terminal.NoTerminal) as refused:
             print(f"relay: {refused}", file=sys.stderr)
@@ -1043,7 +1061,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     stating = of_policy.add_parser("state", help="state it, with the passphrase")
     stating.add_argument("statement")
     stating.add_argument("--request-id", help=repeat)
-    of_policy.add_parser("show", help="show the statement in force")
+    on_this_host = (
+        "for this host as a counterpart, by its identity: no other host's statement serves"
+    )
+    stating.add_argument("--counterpart-host", action="store_true", help=on_this_host)
+    showing = of_policy.add_parser("show", help="show the statement in force")
+    showing.add_argument("--counterpart-host", action="store_true", help=on_this_host)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
     doctoring = commands.add_parser(
         "doctor", help="what would stop Relay working here, and what to do about each"

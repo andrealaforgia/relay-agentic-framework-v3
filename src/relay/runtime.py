@@ -142,14 +142,19 @@ def profile_of(settings: Mapping[str, Any], role: str) -> Profile:
     )
 
 
-async def stated_policy(connection: Any) -> str | None:
+async def stated_policy(connection: Any, host: str | None = None) -> str | None:
     """What the operator has stated of this host's remote policy (D-10), as the
-    installation has it in this transaction."""
+    installation has it in this transaction. For a counterpart host, by its identity:
+    the statement made for that host, and no other (S4-1.7)."""
     row = await (
         # For share: whoever restates the policy waits for a call being admitted under
         # the statement as it is, and a call admitted after sees the new one.
         await connection.execute(
             "SELECT policy->>'statement' AS statement FROM installation FOR SHARE"
+            if host is None
+            else "SELECT policy->'hosts'->%s->>'statement' AS statement FROM installation "
+            "FOR SHARE",
+            () if host is None else (host,),
         )
     ).fetchone()
     return row["statement"] if row else None
@@ -205,7 +210,12 @@ class Relay:
 
 
 async def assemble(
-    pool: Pool, broker: redis.Redis, *, control_plane: bool = False, host: str = ""
+    pool: Pool,
+    broker: redis.Redis,
+    *,
+    control_plane: bool = False,
+    host: str = "",
+    calls: Path | None = None,
 ) -> Relay:
     """Everything, from the installation's own record. Refs and streams are named under
     the installation from here on. Only the control plane is given a pass that runs:
@@ -263,7 +273,9 @@ async def assemble(
             "counterpart": CounterpartTask(
                 pool,
                 invocations,
-                workspaces,
+                # Where a counterpart's empty call directory is made: on its own host, which
+                # need not see the installation's workspaces (S4-S3A-1.6).
+                Workspaces(calls) if calls is not None else workspaces,
                 codex_definitions(settings),
                 host,
                 float(settings.get("profiles", {}).get(COUNTERPART, {}).get("timeout", 1800.0)),

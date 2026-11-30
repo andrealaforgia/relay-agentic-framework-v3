@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
 
-from relay.application.closure import lock_gate
+from relay.application.closure import closure_of_feature, lock_gate
 from relay.application.exchanges import policy_in
 from relay.application.stories import counterpart_unavailable
 from relay.application.workers import is_alive
@@ -93,13 +93,31 @@ async def counterparts_wanted(
                     "SELECT 1 FROM assignments a WHERE a.assignment_id = %s AND (a.state NOT IN "
                     "('wanted', 'granted') OR a.parked IS NOT NULL OR EXISTS (SELECT 1 FROM "
                     "invocations i WHERE i.assignment_id = a.assignment_id AND i.state IN "
-                    "('intended', 'uncertain', 'returned')))",
+                    "('intended', 'uncertain', 'returned')) "
+                    # Or a call of an earlier round of the exchange is running: whatever it
+                    # turns out to be, its slot may come back (S4-S3A-1.10).
+                    "OR EXISTS (SELECT 1 FROM invocations i JOIN assignments b USING "
+                    "(assignment_id) WHERE b.kind = 'counterpart' AND b.issued_on->>'exchange_id' "
+                    "= a.issued_on->>'exchange_id' AND i.state IN ('intended', 'returned')))",
                     (each["assignment_id"],),
                 )
             ).fetchone()
             if busy is not None:
                 continue
-            used = each["used"] >= each["allowance"]
+            feature = await (
+                await connection.execute(
+                    "SELECT e.feature_id, e.used, e.allowance FROM exchanges e "
+                    "WHERE e.exchange_id = %s FOR UPDATE",
+                    (each["exchange_id"],),
+                )
+            ).fetchone()
+            assert feature is not None
+            if await closure_of_feature(connection, project_id, feature["feature_id"]) is not None:
+                # Paused, or otherwise stopped: no worker is admitted a call now, and the
+                # review is not given up for want of one (S4-S3A-1.11).
+                continue
+            # The allowance as it is now, under the lock: a slot may have come back.
+            used = feature["used"] >= feature["allowance"]
             eligible, unable = await _eligible_hosts(connection, each, good_for)
             if not used and (eligible or not each["waited"]):
                 # A counterpart is there to take it; or none is yet, and the round has not

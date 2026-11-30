@@ -73,6 +73,10 @@ ON_A_PARKED_CALL_AS_SEEN = {"retry": frozenset({"as_seen"}), "set_aside": frozen
 _UNCERTAIN = "a paid call may have completed and its result was not received"
 
 
+# Why a call is refused when no pass of the bounds of its exact runtime holds on the host.
+BOUNDS_NOT_SHOWN = "the bounds of this run have not been shown to hold on this host"
+
+
 class Overtaken(Exception):
     """Raised by an effect that finds its result can no longer be applied through no
     fault of the reply: the review it was of is closed, or the evidence it was written
@@ -278,26 +282,27 @@ class Invocations:
             if authorised is not None and assessment is None:
                 return Admission(
                     "refused",
-                    reason="the bounds of this run have not been shown to hold on this host",
+                    reason=BOUNDS_NOT_SHOWN,
                 )
-            exchange_id = None
+            invocation_id = uuid.uuid7()
             if assignment["kind"] == "counterpart":
                 # A counterpart's call is one of the exchange's allowance: a slot is taken
-                # here, in the transaction that admits it, or nothing is (S4-3.6).
+                # here, in the transaction that admits it, before anything else is written,
+                # or nothing is (S4-3.6). Asked whatever Python was told: never an assertion.
                 exchange_id = uuid.UUID(assignment["issued_on"]["exchange_id"])
-                left = await (
+                frozen = await (
                     await connection.execute(
-                        "SELECT used, allowance FROM exchanges WHERE exchange_id = %s FOR UPDATE",
+                        "SELECT allowance FROM exchanges WHERE exchange_id = %s FOR UPDATE",
                         (exchange_id,),
                     )
                 ).fetchone()
-                assert left is not None
-                if left["used"] >= left["allowance"]:
+                assert frozen is not None
+                reserved = await reserve_slot(connection, exchange_id, invocation_id)
+                if not reserved:
                     return Admission(
                         "refused",
-                        reason=f"the review's allowance of {left['allowance']} call(s) is used",
+                        reason=f"the review's allowance of {frozen['allowance']} call(s) is used",
                     )
-            invocation_id = uuid.uuid7()
             attempt = (latest["attempt"] if latest is not None else 0) + 1
             admitted_on = {**stands, "grant_id": str(grant_id), "attempt": attempt}
             if assessment is not None:
@@ -343,8 +348,6 @@ class Invocations:
                 "WHERE assignment_id = %s",
                 (assignment_id,),
             )
-            if exchange_id is not None:
-                assert await reserve_slot(connection, exchange_id, invocation_id)
             await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             return Admission("admitted", invocation_id, attempt)
 
@@ -1184,6 +1187,21 @@ async def _require_may_start(connection: Connection, assignment: dict[str, Any])
 
 async def _as_it_stands(connection: Connection, assignment: dict[str, Any]) -> dict[str, Any]:
     """The revisions and the decision basis of what the work is about, now."""
+    if assignment["kind"] == "counterpart":
+        # What a counterpart's review is about is its round, and the round fences what its
+        # reply may do (S4-3.3): a reply to a round on a basis that moved meanwhile reaches
+        # the exchange, which keeps it as evidence of what it reviewed (S4-S3A-1.2).
+        round_ = await (
+            await connection.execute(
+                "SELECT r.state, e.state AS exchange_state FROM exchange_rounds r "
+                "JOIN exchanges e USING (exchange_id) WHERE r.round_id = %s",
+                (uuid.UUID(assignment["issued_on"]["round_id"]),),
+            )
+        ).fetchone()
+        return {
+            "round": f"{assignment['issued_on']['round_id']}:"
+            + (f"{round_['state']}:{round_['exchange_state']}" if round_ else "gone")
+        }
     if assignment["story_id"] is None:
         return {
             "basis": await feature_basis(
