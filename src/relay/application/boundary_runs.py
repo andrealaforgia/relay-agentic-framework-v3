@@ -159,7 +159,7 @@ class BoundaryRuns:
                             f"{request_id} was made: it asked for a run of other bounds than "
                             "a run made now would be of. Nothing is run: make a new request"
                         )
-                    await self._require_may_launch(connection, role, digest, retry)
+                    await self._require_may_launch(connection, role, digest, retry, runtime)
                 except RunRefused as refused:
                     refusal = refused
                 if refusal is not None:
@@ -293,12 +293,35 @@ class BoundaryRuns:
         return dataclasses.replace(made, launched_now=not_launched is None)
 
     async def _require_may_launch(
-        self, connection: Connection, role: str, digest: str, retry: uuid.UUID | None
+        self,
+        connection: Connection,
+        role: str,
+        digest: str,
+        retry: uuid.UUID | None,
+        runtime: Mapping[str, str] | None = None,
     ) -> None:
         if retry is not None:
             retried = await _attempt(connection, "r.attempt_id = %s", (retry,))
             if retried is None or retried.role != role:
                 raise RunRefused(f"there is no attempt {retry} for the {role} to retry")
+            made_on = await (
+                await connection.execute(
+                    "SELECT runtime->>'host' AS host FROM boundary_runs WHERE attempt_id = %s",
+                    (retry,),
+                )
+            ).fetchone()
+            if (
+                made_on is not None
+                and made_on["host"] is not None
+                and runtime is not None
+                and runtime.get("host") != made_on["host"]
+            ):
+                # A host's uncertain attempt is retried on that host, whatever has changed
+                # there since; another host's run is no answer to it (S4-S3B-2.10).
+                raise RunRefused(
+                    f"attempt {retry} was made on another host ({made_on['host']}): it is "
+                    "retried there"
+                )
             if retried.state != "uncertain":
                 raise RunRefused(
                     f"attempt {retry} is {retried.state}, not uncertain: there is nothing to retry"

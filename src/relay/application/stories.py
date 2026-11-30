@@ -562,6 +562,11 @@ class Stories:
                 receipt = Receipt(
                     "stale", f"nothing changed: no review of {feature_id} is under way"
                 )
+            elif exchange["allowance"] + more > 2**31 - 1:
+                # More than a review can hold (S4-S3B-2.12).
+                receipt = Receipt(
+                    "stale", "nothing changed: that is more calls than a review holds"
+                )
             elif (
                 str(exchange["exchange_id"]) != action.payload["review"]
                 or exchange["allowance"] != shown
@@ -2753,3 +2758,56 @@ async def review_wanted_again(connection: Connection, exchange: dict[str, Any]) 
             f"no round of this review is left: its gate is open, {held['gate']['outcome']}",
         )
     return Receipt("effective", "the counterpart's review is wanted again")
+
+
+async def offer_to_a_counterpart(connection: Connection, exchange: dict[str, Any]) -> bool:
+    """A review that waits for want of a counterpart, offered to one that has appeared: its
+    round, if the proposal is still exactly what it was of, is owed again, as work. The
+    review still waits, and its item stays the person's to decide, until a worker is
+    granted the work (S4-2.5, S4-S3B-2.4). False if there is nothing to offer."""
+    project_id, feature_id = exchange["project_id"], exchange["feature_id"]
+    if await closure_of_feature(connection, project_id, feature_id) is not None:
+        return False  # paused: nobody could take it
+    _, proposed = await _revisions_of(connection, project_id, feature_id)
+    if proposed is None or await _awaiting_its_author(connection, project_id, feature_id, proposed):
+        return False
+    feature = await _locked_feature(connection, project_id, feature_id)
+    material = await _roadmap_material(connection, project_id, feature, proposed)
+    last = await (
+        await connection.execute(
+            "SELECT round_id, digest, state FROM exchange_rounds WHERE exchange_id = %s "
+            "AND number >= 1 ORDER BY number DESC LIMIT 1",
+            (exchange["exchange_id"],),
+        )
+    ).fetchone()
+    if (
+        last is None
+        or last["state"] != "abandoned"
+        or last["digest"] != exchanges.digest_of(material)
+    ):
+        return False
+    await connection.execute(
+        "UPDATE exchange_rounds SET state = 'owed', issued_at = clock_timestamp() "
+        "WHERE round_id = %s",
+        (last["round_id"],),
+    )
+    await exchanges.owe_review_again(connection, exchange, last["round_id"])
+    return True
+
+
+async def proposal_material_digest(
+    connection: Connection, project_id: str, feature_id: str
+) -> str | None:
+    """The digest of a feature's pending proposal as its gate would show it now: what a
+    waiver of its review opens the gate on (S4-S3B-2.3). None if nothing is proposed."""
+    _, proposed = await _revisions_of(connection, project_id, feature_id)
+    if proposed is None:
+        return None
+    feature = await (
+        await connection.execute(
+            "SELECT * FROM features WHERE project_id = %s AND feature_id = %s",
+            (project_id, feature_id),
+        )
+    ).fetchone()
+    assert feature is not None
+    return exchanges.digest_of(await _roadmap_material(connection, project_id, feature, proposed))

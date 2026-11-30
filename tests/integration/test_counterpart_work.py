@@ -1747,23 +1747,68 @@ async def test_a_retry_that_can_buy_nothing_leaves_the_review_waiting(reviewing:
     assert await reviewing.world.column("SELECT state FROM exchanges") == ["waiting"]
 
 
-async def test_a_counterpart_that_appears_takes_up_a_review_that_waited_for_one(
+async def test_a_counterpart_that_appears_is_offered_a_review_that_waited_for_one(
     reviewing: Reviewing,
 ) -> None:
-    """S4-S3B-1.5: the wait was for want of a counterpart; one appears; its round is owed
-    again, the item closes, and a waiver sent for the wait as it was is stale."""
+    """S4-S3B-1.5, 2.4: the wait was for want of a counterpart; one appears, and its round is
+    offered again. The review waits, and its item stays the person's, until a worker is
+    granted the work; once one is, a waiver sent for the wait as it was is stale."""
+    from relay.application.inbox import Inbox
+
     item = await waiting_for_a_counterpart(reviewing)
+    await reviewing.passed("host-b")
+    worker = await reviewing.counterpart(Counterpart(accepting), "host-b")
+
+    await reviewing.control_plane()
+
+    assert await reviewing.world.column("SELECT state FROM exchanges") == ["waiting"]
+    assert (await reviewing.work("counterpart"))["state"] == "wanted"
+    assert [each.item_id for each in await Inbox(reviewing.db).items(PROJECT)] == [item.item_id]
+    assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
+    assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "agreed"
+    receipt = await reviewing.world.stories.decide_review(
+        PROJECT, on_the_review("w-1", item, "waive")
+    )
+    assert receipt.disposition == "stale"
+
+
+async def test_a_waiver_before_the_grant_leaves_the_offered_work_to_nobody(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.4: offered, and waived before any worker is granted it: the waiver takes
+    effect, and the work it offered is no one's to take."""
+    item = await waiting_for_a_counterpart(reviewing)
+    await reviewing.passed("host-b")
+    provider = Counterpart(accepting)
+    worker = await reviewing.counterpart(provider, "host-b")
+    await reviewing.control_plane()
+
+    receipt = await reviewing.world.stories.decide_review(
+        PROJECT, on_the_review("w-1", item, "waive")
+    )
+
+    assert receipt.disposition == "effective"
+    assert (await worker.carry_out(await reviewing.work("counterpart"))).startswith("refused")
+    assert provider.asked == []
+
+
+async def test_nothing_is_offered_to_a_counterpart_while_the_feature_is_paused(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.4."""
+    await waiting_for_a_counterpart(reviewing)
+    await reviewing.world.close("pause", reason="budget review")
     await reviewing.passed("host-b")
     await reviewing.session("counterpart", "host-b")
 
     await reviewing.control_plane()
 
-    assert await reviewing.world.column("SELECT state FROM exchanges") == ["open"]
-    assert (await reviewing.work("counterpart"))["state"] == "wanted"
-    receipt = await reviewing.world.stories.decide_review(
-        PROJECT, on_the_review("w-1", item, "waive")
+    assert (
+        await reviewing.rows(
+            "SELECT * FROM assignments WHERE kind = 'counterpart' AND state = 'wanted'"
+        )
+        == []
     )
-    assert receipt.disposition == "stale"
 
 
 async def test_a_waiver_is_of_the_dispute_and_of_this_occasion_of_waiting(
@@ -1849,3 +1894,178 @@ async def test_a_waiver_for_one_wait_is_no_waiver_of_the_same_wait_again(
     )
 
     assert receipt.disposition == "stale"
+
+
+# Astra's second review of step 3b.
+
+
+async def test_a_best_effort_set_aside_buys_no_further_round_after_reconfirmation(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.1: set aside while the proposal waited for its author; reconfirmed, its
+    gate opens, and no second call is wanted."""
+    await reviewing.with_counterpart(calls=4)
+    await reviewing.propose(STANDARD_RATE)
+    call = await uncertain_call(reviewing)
+    question = await reviewing.world.ask(None)
+    await reviewing.world.answer(question, "exports are zero-rated")
+    await reviewing.invocations.decide(by_the_product_owner("r-1", call, "set_aside"))
+
+    assert await reviewing.reconfirm() == 1
+
+    assert (await reviewing.gate())["manifest"]["review"]["outcome"] == "not_reviewed"
+    assert (
+        await reviewing.rows(
+            "SELECT * FROM assignments WHERE kind = 'counterpart' AND state = 'wanted'"
+        )
+        == []
+    )
+
+
+async def test_a_late_not_started_gives_the_slot_back_and_authorises_no_call(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.2: one slot, held by an uncertain call; the retry refused; then the call is
+    found never to have started. The slot comes back, the park stands, nothing is launched."""
+    await reviewing.with_counterpart(calls=1)
+    await reviewing.propose(STANDARD_RATE)
+    call = await uncertain_call(reviewing)
+    refused = await reviewing.invocations.decide(by_the_product_owner("r-1", call, "retry"))
+    assert refused.disposition == "stale"
+
+    await reviewing.invocations.record(call, ProviderResult(Outcome.NOT_STARTED, reason="never"))
+
+    assert await reviewing.world.column("SELECT used FROM exchanges") == [0]
+    [work] = await reviewing.rows("SELECT parked FROM assignments WHERE kind = 'counterpart'")
+    assert work["parked"] is not None
+    provider = Counterpart(accepting)
+    assert (await (await reviewing.counterpart(provider)).carry_out(
+        await reviewing.work("counterpart")
+    )).startswith("refused")  # fmt: skip
+    assert provider.asked == []
+
+
+async def test_a_waiver_shown_before_the_decisions_changed_waives_nothing(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.3: an answer and a reconfirmation change the decisions the gate would show,
+    keeping the proposal's revision and the last round; a waiver shown before is stale,
+    and one shown now takes effect."""
+    from relay.application.inbox import Inbox
+
+    item = await waiting_for_a_counterpart(reviewing)
+    question = await reviewing.world.ask(None)
+    await reviewing.world.answer(question, "exports are zero-rated")
+    await reviewing.reconfirm()
+
+    stale = await reviewing.world.stories.decide_review(
+        PROJECT, on_the_review("w-1", item, "waive")
+    )
+
+    assert stale.disposition == "stale"
+    [now] = [each for each in await Inbox(reviewing.db).items(PROJECT)
+             if each.kind == "counterpart_needed"]  # fmt: skip
+    assert now.evidence["proposal_revision"] == item.evidence["proposal_revision"]
+    fresh = await reviewing.world.stories.decide_review(PROJECT, on_the_review("w-2", now, "waive"))
+    assert fresh.disposition == "effective"
+
+
+async def test_a_pass_after_a_workers_refusal_lets_that_worker_take_the_review(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.5: the same worker throughout. It said its exact runtime had no pass, and
+    the review waited; a pass is made on its host, and it is offered the review."""
+    await reviewing.with_counterpart("required", patience_seconds=0)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.passed("host-b")
+    worker = await reviewing.counterpart(Counterpart(accepting), "host-b")
+    worker._boundaries = SeenToHold()
+    worker._boundaries.holding = False
+    await worker.carry_out(await reviewing.work("counterpart"))
+    await reviewing.control_plane()
+    assert await reviewing.world.column("SELECT state FROM exchanges") == ["waiting"]
+
+    await reviewing.passed("host-b")  # made after the refusal
+    worker._boundaries.holding = True
+    await reviewing.control_plane()
+
+    assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
+
+
+async def test_a_wait_from_before_the_upgrade_is_given_its_reason_from_the_ledger(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.6: migration 0034, over each reason a wait could have had."""
+    from importlib import resources
+
+    sql = (
+        resources.files("relay.persistence") / "migrations"
+        / "0034_waiting_reasons_of_earlier_waits.sql"
+    ).read_text()  # fmt: skip
+    await waiting_for_a_counterpart(reviewing)
+    [exchange] = await reviewing.world.column("SELECT exchange_id FROM exchanges")
+    seen = []
+    for why in (None, "the review's allowance of 1 call(s) is used",
+                "the Product Owner set the counterpart's call aside"):  # fmt: skip
+        async with reviewing.db.connection() as connection:
+            if why is not None:
+                await connection.execute(
+                    "INSERT INTO events (event_id, project_id, sequence, event_type, subject_id, "
+                    "payload) SELECT gen_random_uuid(), %s, max(sequence) + 1, "
+                    "'exchange.counterpart_unavailable', %s, %s FROM events WHERE project_id = %s",
+                    (PROJECT, str(exchange), Jsonb({"why": why}), PROJECT),
+                )
+            await connection.execute(
+                "UPDATE exchanges SET waiting_for = NULL, waiting_since = NULL"
+            )
+            await connection.execute(sql)
+        seen += await reviewing.world.column("SELECT waiting_for FROM exchanges")
+    assert seen == ["counterpart", "allowance", "set_aside"]
+
+
+async def test_the_counterparts_numbers_are_ones_a_review_can_hold(reviewing: Reviewing) -> None:
+    """S4-S3B-2.12."""
+    from relay.application import authority
+
+    await authority.set_first(reviewing.db, "a passphrase of length")
+    for name in ("calls", "rounds", "patience_seconds"):
+        with pytest.raises(authority.Refused, match="whole number"):
+            await authority.set_counterpart(reviewing.db, "a passphrase of length", {name: 2**31})
+
+
+async def test_a_parked_analyst_response_is_not_shown_as_a_question(reviewing: Reviewing) -> None:
+    """S4-S3B-2.13."""
+    from relay.cli.watching import board
+
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    await (await reviewing.counterpart(Counterpart(challenging))).carry_out(
+        await reviewing.work("counterpart")
+    )
+    await (await reviewing.analyst(Counterpart(
+        ProviderResult(Outcome.UNCERTAIN, reason="the stream stopped")
+    ))).carry_out(await reviewing.work("respond"))  # fmt: skip
+
+    [review] = (await board(reviewing.db, PROJECT))["reviews"]
+
+    assert (
+        review["whose_turn"] == "the Product Owner's (the Analyst's response is parked on its call)"
+    )
+
+
+async def test_work_offered_to_a_returning_counterpart_is_not_ended_by_the_wait(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S3B-2.4: whatever entry point next looks for work the review no longer asks for
+    finds the offered round asked for: its work stays wanted while the review waits."""
+    from relay.application.exchanges import end_work_overtaken
+
+    await waiting_for_a_counterpart(reviewing)
+    await reviewing.passed("host-b")
+    await reviewing.session("counterpart", "host-b")
+    await reviewing.control_plane()
+
+    async with reviewing.db.connection() as connection, connection.transaction():
+        await end_work_overtaken(connection, PROJECT, "F1")
+
+    assert (await reviewing.work("counterpart"))["state"] == "wanted"

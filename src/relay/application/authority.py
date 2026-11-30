@@ -314,6 +314,8 @@ async def state_policy(
 # The counterpart's providers Relay can serve: a review set to another would have no
 # worker, no suite and no pass (S4-S3B-1.7).
 COUNTERPART_PROVIDERS = ("codex",)
+# The most a whole number of a review's may be: what PostgreSQL's integer holds.
+MOST = 2**31 - 1
 
 
 def counterpart_setting_problem(said: Mapping[str, Any]) -> str | None:
@@ -331,8 +333,9 @@ def counterpart_setting_problem(said: Mapping[str, Any]) -> str | None:
         return f"the effort is one of {', '.join(EFFORTS)}"
     for name, least in (("calls", 0), ("rounds", 1), ("patience_seconds", 0)):
         value = said.get(name, least)
-        if not isinstance(value, int) or isinstance(value, bool) or value < least:
-            return f"{name} is a whole number of {least} or more"
+        # What a review stores it in holds no more (S4-S3B-2.12).
+        if not isinstance(value, int) or isinstance(value, bool) or not least <= value <= MOST:
+            return f"{name} is a whole number from {least} to {MOST}"
     if "model" in said and not str(said["model"]).strip():
         return "a model is named"
     return None

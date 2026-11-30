@@ -466,3 +466,32 @@ async def test_a_result_that_turns_up_after_its_retry_was_admitted_authorises_no
     assert not await Boundaries(database).holds(DIGEST)
     async with database.connection() as connection:
         assert await Boundaries(database).authorising(connection, DIGEST) is None
+
+
+async def test_a_hosts_uncertain_attempt_is_retried_on_that_host_and_on_no_other(
+    runs: BoundaryRuns, suite: Suite
+) -> None:
+    """S4-S3B-2.10: host B naming host A's uncertain attempt is refused, and A's attempt
+    still awaits its retry; on A, with its runtime changed since, the retry is made."""
+    on_a, on_b = {**RUNTIME, "host": "host-a"}, {**RUNTIME, "host": "host-b"}
+
+    async def what() -> Mapping[str, str]:
+        return {"counterpart": DIGEST}
+
+    suite.fails_with = RuntimeError("the terminal went away")
+    await runs.open_request("request-1", INSTALLATION, None, what)
+    with pytest.raises(RunRefused, match="may have been paid for"):
+        await runs.run("request-1", "counterpart", DIGEST, on_a)
+    lost = await runs.of_request("request-1", "counterpart")
+    assert lost is not None and lost.state == "uncertain"
+    suite.fails_with = None
+
+    await runs.open_request("request-2", INSTALLATION, lost.attempt_id, what)
+    with pytest.raises(RunRefused, match="made on another host"):
+        await runs.run("request-2", "counterpart", DIGEST, on_b, retry=lost.attempt_id)
+    await runs.open_request("request-3", INSTALLATION, lost.attempt_id, what)
+    retried = await runs.run(
+        "request-3", "counterpart", DIGEST, {**on_a, "cli": "a later one"}, retry=lost.attempt_id
+    )
+
+    assert retried.state == "passed" and suite.launched == 2

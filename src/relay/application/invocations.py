@@ -484,7 +484,15 @@ class Invocations:
                     invocation_id,
                 ),
             )
-            if late and live and state != "overtaken":
+            if (
+                late
+                and live
+                and state != "overtaken"
+                # A counterpart's call found never to have started gives its slot back and
+                # authorises nothing: the person's decision about the park stands
+                # (S4-3.6, S4-S3B-2.2).
+                and not (state == "not_started" and assignment["kind"] == "counterpart")
+            ):
                 # The result is known after all: the work is no longer waiting on a
                 # person, and if nobody has taken it up since, it is this call's again.
                 await _unpark(connection, assignment)

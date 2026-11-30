@@ -650,15 +650,28 @@ async def _counterpart_boundary(
     except (HostIdentityDamaged, OSError) as cannot:
         print(f"relay: {cannot}", file=sys.stderr)
         return 1
+    # A review's own profile is resolved before the handle is taken, and named in it with
+    # its project: the request is of that review, wherever it is sent again from
+    # (S4-S3B-2.9). Without `--review`, the handle is worded as the build before worded it,
+    # so its requests can still be read (S4-S3B-2.8).
+    project = live = None
+    if asked.review:
+        try:
+            project = await _project(pool, asked)
+        except NoProject as none:
+            print(f"relay: {none}", file=sys.stderr)
+            return 1
+        async with pool.connection() as connection:
+            live = await live_review(connection, project, asked.review)
+    asking = f"the counterpart's bounds on {host}, retrying {asked.retry or 'none'}" + (
+        f", for the review {live['exchange_id']} of {project}/{asked.review}"
+        if live is not None
+        else f", for a review of {project}/{asked.review}"
+        if asked.review
+        else ""
+    )
     try:
-        request = await _handle(
-            pool,
-            command,
-            asked.request_id,
-            "doctor",
-            f"the counterpart's bounds on {host}, for {asked.review or 'later reviews'}, "
-            f"retrying {asked.retry or 'none'}",
-        )
+        request = await _handle(pool, command, asked.request_id, "doctor", asking, project)
     except authority.Refused as refused:
         print(f"relay: {refused}", file=sys.stderr)
         return 1
@@ -673,11 +686,6 @@ async def _counterpart_boundary(
     # (S4-S3B-1.9); otherwise what reviews that start from now will have.
     async with pool.connection() as connection:
         policy = await exchanges.policy_in(connection)
-        live = (
-            await live_review(connection, await _project(pool, asked), asked.review)
-            if asked.review
-            else None
-        )
     if asked.review and live is None:
         print(f"relay: no review of {asked.review} is under way. Nothing was run", file=sys.stderr)
         return 1

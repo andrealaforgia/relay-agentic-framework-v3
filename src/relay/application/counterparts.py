@@ -9,8 +9,9 @@ from datetime import timedelta
 from typing import Any
 
 from relay.application.closure import closure_of_feature, lock_gate
-from relay.application.exchanges import end_work_overtaken, policy_in
-from relay.application.stories import counterpart_unavailable, review_wanted_again
+from relay.application.exchanges import policy_in
+from relay.application.invocations import BOUNDS_NOT_SHOWN
+from relay.application.stories import counterpart_unavailable, offer_to_a_counterpart
 from relay.application.workers import is_alive
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -58,8 +59,13 @@ async def _eligible_hosts(
             continue
         said = await (
             await connection.execute(
-                "SELECT reason FROM counterpart_unable WHERE exchange_id = %s AND worker_id = %s",
-                (exchange["exchange_id"], worker["worker_id"]),
+                "SELECT reason FROM counterpart_unable u WHERE exchange_id = %s AND worker_id = %s "
+                # A worker that said its exact runtime had no pass is not taken at its word
+                # once a pass is on record after it said so (S4-S3B-2.5).
+                "AND NOT (reason = %s AND EXISTS (SELECT 1 FROM boundary_passes p WHERE "
+                "p.role = 'counterpart' AND p.passed AND p.runtime->>'host' = %s "
+                "AND p.observed_at > u.recorded_at))",
+                (exchange["exchange_id"], worker["worker_id"], BOUNDS_NOT_SHOWN, worker["host"]),
             )
         ).fetchone()
         if said is not None:
@@ -100,8 +106,10 @@ async def counterparts_wanted(
     async with pool.connection() as connection:
         waited = await (
             await connection.execute(
-                "SELECT exchange_id FROM exchanges WHERE project_id = %s AND state = 'waiting' "
-                "AND waiting_for = 'counterpart' AND used < allowance",
+                "SELECT exchange_id FROM exchanges e WHERE project_id = %s AND state = 'waiting' "
+                "AND waiting_for = 'counterpart' AND used < allowance AND NOT EXISTS (SELECT 1 "
+                "FROM assignments a WHERE a.kind = 'counterpart' AND a.state IN ('wanted', "
+                "'granted') AND a.issued_on->>'exchange_id' = e.exchange_id::text)",
                 (project_id,),
             )
         ).fetchall()
@@ -123,16 +131,14 @@ async def counterparts_wanted(
             eligible, _ = await _eligible_hosts(connection, review, good_for)
             if not eligible:
                 continue
-            taken = await review_wanted_again(connection, dict(review))
-            if taken.disposition == "effective":
+            if await offer_to_a_counterpart(connection, dict(review)):
                 await append_event(
                     connection,
                     project_id,
                     "exchange.counterpart_returned",
                     subject_id=str(review["exchange_id"]),
-                    payload={"hosts": eligible, "what": taken.outcome},
+                    payload={"hosts": eligible, "what": "its round is offered again"},
                 )
-                await end_work_overtaken(connection, project_id, review["feature_id"])
     async with pool.connection() as connection:
         set_aside = await (
             await connection.execute(

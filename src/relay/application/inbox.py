@@ -221,8 +221,15 @@ async def review_evidence(connection: Connection, exchange_id: Any) -> dict[str,
             (exchange_id,),
         )
     ).fetchone()
+    # The proposal as its gate would show it now, decisions and all: what a waiver opens the
+    # gate on, and is held to (S4-S3B-2.3). Read here, in the caller's transaction.
+    from relay.application.stories import proposal_material_digest  # it imports this module
+
     return {
         "proposal_revision": proposal["revision"] if proposal else None,
+        "proposal_material": await proposal_material_digest(
+            connection, review["project_id"], review["feature_id"]
+        ),
         "last_round": {"number": last["number"], "material": last["digest"]} if last else None,
         "findings": [
             {

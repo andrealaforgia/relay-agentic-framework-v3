@@ -557,6 +557,15 @@ class Assignments:
                 "granted_worker = %s WHERE assignment_id = %s",
                 (grant_id, principal.identity, worker, assignment_id),
             )
+            if assignment["kind"] == "counterpart":
+                # A review that waited for a counterpart has one: its wait ends, and its
+                # item closes, in the transaction that grants it (S4-2.5, S4-S3B-2.4).
+                await connection.execute(
+                    "UPDATE exchanges SET state = 'open', waiting_for = NULL, "
+                    "waiting_since = NULL WHERE exchange_id = %s AND state = 'waiting' "
+                    "AND waiting_for = 'counterpart'",
+                    (uuid.UUID(assignment["issued_on"]["exchange_id"]),),
+                )
             await append_event(
                 connection,
                 project_id,

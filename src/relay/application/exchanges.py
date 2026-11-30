@@ -960,6 +960,14 @@ async def unavailable(
         "UPDATE exchange_rounds SET state = 'abandoned' WHERE exchange_id = %s AND state = 'owed'",
         (exchange_id,),
     )
+    if because == "set_aside":
+        # The Product Owner went on without this counterpart's call: no further round is
+        # bought in this review, whatever reconfirmation follows (S4-S3B-2.1).
+        await connection.execute(
+            "UPDATE exchanges SET cap = (SELECT count(*) FROM exchange_rounds WHERE "
+            "exchange_id = %s AND number >= 1) WHERE exchange_id = %s",
+            (exchange_id, exchange_id),
+        )
     if exchange["policy"] == "required":
         await connection.execute(
             # Why, and since when: what a decision about it is held to (S4-S3B-1.6).
@@ -1123,8 +1131,11 @@ async def end_work_overtaken(connection: Connection, project_id: str, feature_id
             "ON r.round_id = (a.issued_on->>'round_id')::uuid JOIN exchanges e "
             "USING (exchange_id) WHERE a.project_id = %s AND a.feature_id = %s "
             "AND a.kind = ANY(%s) AND a.state IN ('wanted', 'granted') "
-            "AND (e.state <> 'open' OR r.state <> CASE a.kind WHEN 'counterpart' "
-            "THEN 'owed' ELSE 'replied' END)",
+            # A review waiting for a counterpart is still the counterpart's to take: its
+            # work, offered again, is not ended by the wait (S4-S3B-2.4).
+            "AND (NOT (e.state = 'open' OR (e.state = 'waiting' AND e.waiting_for = "
+            "'counterpart' AND a.kind = 'counterpart')) OR r.state <> CASE a.kind "
+            "WHEN 'counterpart' THEN 'owed' ELSE 'replied' END)",
             (project_id, feature_id, list(_OWED_WHILE)),
         )
     ).fetchall()
@@ -1136,7 +1147,8 @@ async def still_owed(connection: Connection, assignment: Mapping[str, Any]) -> s
     """Why this work of an exchange is not the work there is to do now, or None."""
     row = await (
         await connection.execute(
-            "SELECT r.state, e.state AS exchange_state, p.current_on IS DISTINCT FROM "
+            "SELECT r.state, e.state AS exchange_state, e.waiting_for, "
+            "p.current_on IS DISTINCT FROM "
             "feature_basis(e.project_id, e.feature_id) AS awaiting_its_author "
             "FROM exchange_rounds r JOIN exchanges e USING (exchange_id) "
             "LEFT JOIN roadmaps p ON p.project_id = e.project_id AND p.feature_id = e.feature_id "
@@ -1144,7 +1156,13 @@ async def still_owed(connection: Connection, assignment: Mapping[str, Any]) -> s
             (uuid.UUID(assignment["issued_on"]["round_id"]),),
         )
     ).fetchone()
-    if row is None or row["exchange_state"] != "open":
+    waiting_for_it = (
+        row is not None
+        and row["exchange_state"] == "waiting"
+        and row["waiting_for"] == "counterpart"
+        and assignment["kind"] == COUNTERPART
+    )
+    if row is None or (row["exchange_state"] != "open" and not waiting_for_it):
         return "the review this work is for is no longer open"
     if row["state"] != _OWED_WHILE[assignment["kind"]]:
         return "the round this work is for has moved on"
@@ -1199,7 +1217,8 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
             "'outstanding') AS outstanding, "
             # Stopped on something only the Product Owner can settle: a counterpart's call
             # parked, or a question the Analyst asked instead of responding (S4-S3B-1.14).
-            "(SELECT a.kind FROM assignments a WHERE a.issued_on->>'exchange_id' = "
+            "(SELECT a.kind || CASE WHEN a.state = 'asked' THEN ':asked' ELSE ':parked' END "
+            "FROM assignments a WHERE a.issued_on->>'exchange_id' = "
             "e.exchange_id::text AND ((a.state IN ('wanted', 'granted') AND a.parked IS NOT "
             "NULL) OR a.state = 'asked') AND NOT EXISTS (SELECT 1 FROM assignments b WHERE "
             "b.succeeds = a.assignment_id) LIMIT 1) AS stopped "
@@ -1223,9 +1242,12 @@ async def reviews_under_way(connection: Connection, project_id: str) -> list[dic
                 "the Product Owner's"
                 if each["state"] == "waiting"
                 else "the Product Owner's (a counterpart's call is parked)"
-                if each["stopped"] == COUNTERPART
+                if each["stopped"] == f"{COUNTERPART}:parked"
+                else "the Product Owner's (the Analyst's response is parked on its call)"
+                if each["stopped"] == f"{RESPOND}:parked"
+                # A question the Analyst asked instead of responding (S4-S3B-2.13).
                 else "the Product Owner's (the Analyst asked a question)"
-                if each["stopped"] == RESPOND
+                if each["stopped"] == f"{RESPOND}:asked"
                 else turn.get(each["last_round"] or "", "nobody's yet")
             ),
         }

@@ -24,7 +24,7 @@ from relay.application.inbox import (
     Inbox,
     Item,
 )
-from relay.application.stories import closure_in, live_review, standings_in
+from relay.application.stories import MOST_CALLS_AT_ONCE, closure_in, live_review, standings_in
 from relay.cli.terminal import visible
 from relay.domain.story import (
     HumanAction,
@@ -229,6 +229,9 @@ async def _on_a_review(
         more = int((calls or "").strip())
     except ValueError:
         raise CannotDecide("say how many more calls, as a whole number") from None
+    if not 1 <= more <= MOST_CALLS_AT_ONCE:
+        # Refused here, before a code is given or a passphrase asked for (S4-S3B-2.11).
+        raise CannotDecide(f"an extension allows between 1 and {MOST_CALLS_AT_ONCE} more calls")
     async with relay.pool.connection() as connection:
         review = await live_review(connection, project_id, feature_id)
     if review is None:
@@ -478,6 +481,19 @@ async def receipt_on_record(
         if verb == "start":
             # Recorded against the project it was started in.
             same_target = recorded == project_id
+        elif verb == "extend" and "/" not in recorded:
+            # Recorded by the build before as the feature alone: its project is the one its
+            # event was written in (S4-S3B-2.7).
+            extended = await (
+                await connection.execute(
+                    "SELECT project_id FROM events WHERE event_type = 'exchange.extended' "
+                    "AND payload->>'request_id' = %s",
+                    (request_id,),
+                )
+            ).fetchone()
+            same_target = (
+                recorded == typed and extended is not None and extended["project_id"] == project_id
+            )
         elif verb in ("pause", "resume", "cancel", "extend") or (
             verb == "reject" and "/" in recorded
         ):
@@ -532,7 +548,7 @@ async def receipt_on_record(
         "analysis": None if analysis is None else str(analysis),
     }
     same_words = all(
-        str(said.get(each, "")).strip() == (given[each] or "").strip() for each in words
+        _as_asked(each, said.get(each, "")) == _as_asked(each, given[each] or "") for each in words
     )
     if row["action"] != _ACTION.get(verb) or not same_target or not same_words:
         raise CannotDecide(
@@ -540,3 +556,15 @@ async def receipt_on_record(
             "used again only to ask for the same thing. Nothing is done"
         )
     return Receipt(row["disposition"], row["outcome"], row["material"])
+
+
+def _as_asked(field: str, value: Any) -> str:
+    """A word as a request is compared by: trimmed, and a number of calls as the number it
+    is, the way it was carried out (S4-S3B-2.7)."""
+    said = str(value).strip()
+    if field == "calls":
+        try:
+            return str(int(said))
+        except ValueError:
+            return said
+    return said

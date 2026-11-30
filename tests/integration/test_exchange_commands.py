@@ -122,6 +122,19 @@ async def test_the_product_owner_sets_extends_and_waives_a_review_at_the_command
         assert again.code == 0 and "(as on record)" in again.printed, again.printed + again.out
         other = desk.anyone("extend", "F1", "3", "--request-id", handle)
         assert other.code == 1 and "something else" in other.printed + other.out
+        # The same number, written another way, is the same request (S4-S3B-2.7).
+        assert desk.anyone("extend", "F1", "02", "--request-id", handle).code == 0
+        # As the build before kept it, by the feature alone: still its receipt.
+        async with database.connection() as connection:
+            await connection.execute(
+                "UPDATE human_actions SET target = 'F1' WHERE request_id = %s", (handle,)
+            )
+        legacy = desk.anyone("extend", "F1", "2", "--request-id", handle)
+        assert legacy.code == 0 and "(as on record)" in legacy.printed, legacy.printed + legacy.out
+        # A code is given for no extension that could not be carried out (S4-S3B-2.11).
+        for calls in ("0", "51"):
+            prepared = desk.anyone("prepare", "extend", "F1", calls, "--why", "a test")
+            assert prepared.code == 1 and "between 1 and 50" in prepared.printed + prepared.out
         # The contract's name for it is a command too (S4-S3B-1.13).
         aliased = desk.po("counterpart", "extend", "F1", "1")
         assert aliased.code == 0, aliased.printed + aliased.shown
