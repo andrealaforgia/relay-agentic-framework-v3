@@ -70,3 +70,45 @@ Reservations:
 - **Nothing checks that a finding is true.**
 
 `make check` on the commit that closes the step, run with compiled files cleared first: 1589 tests, 6 skipped (the ones that make paid calls).
+
+## Step 3a as built: the review's work, done by workers
+
+Step 3 is in two parts (D-17). This is the first.
+
+| Round | Astra's disposition | What it found |
+|---|---|---|
+| 11 | CHALLENGE, 13 | The allowance skipped under optimised Python; a valid reply lost when the basis moved during the call; a review bought while the proposal awaited its author; the Analyst without its draft; an accepted finding answered by a restatement; the counterpart needing the installation's workspaces; a call through another provider; a pass the worker could not use counted; an unreadable definition not counted; a round given up after a slot came back; a pause spending the review; rounds of the build before left with no work; remote policy installation-wide |
+| 12 | CHALLENGE, 9 | An upgrade discarding a review; an admitted call stranded before launch; an installation restatement wiping host statements; a receipt answering another scope; a stopping worker excluding its host; a worker on the wrong Redis counted; a host unable to make the call's place counted; response work owed again unable to publish; an accepted finding answered by the same stories |
+| 13 | CHALLENGE, 7 | A fresh host unable to state its policy; the earlier build's host receipts colliding; one worker's missing pass excluding another of the same host; a failed policy read taken for none; a setup failure after admission leaving a review owed; an accepted finding answered by an assumption refused; the Analyst not shown its earlier answer |
+
+Twenty-nine findings, every one reachable, every one fixed with a test. **The part was not accepted.** Round 13's seven were fixed without a further round and are not reviewed.
+
+What it does:
+
+- **The work.** A round owed is work for a worker of the counterpart role, through Codex, and a reply that leaves the Analyst something to answer is the Analyst's work. Each is owed, claimed, admitted, called for and applied like any other work. The round names its work, and names a successor when the work is owed again.
+- **What each call is given.** The counterpart has the round's stored material, the outstanding findings with the Analyst's answers, and the answered requests. It has no checkout and no tool, and an empty place on its own host. The Analyst has the proposal as reviewed, the reasons the counterpart gave, and what it answered before when it is asked again. It answers each finding and request and then restates or revises. An accepted finding needs a revision that changes what the counterpart will see.
+- **What a call is about.** A counterpart's work is about its round. A reply after the basis moved reaches the exchange and is kept as evidence. No call is bought while the proposal awaits its author. Work its round no longer asks for ends, and admission asks the round.
+- **The allowance.** Each counterpart call takes a slot where it is admitted, before anything is written. A call that never started gives it back.
+- **Whether a counterpart can be had** is decided by the control plane's pass. It counts a counterpart worker only if:
+  - it is alive and has beaten lately, which it does only while its Redis is the control plane's;
+  - its host has a fresh pass for the exchange's provider and model;
+  - and the worker has not said it cannot serve that exchange.
+
+  A worker says it cannot serve when its definition is missing or unreadable, when its exact bounds have no pass, when its host has no statement of policy, or when its call could not be started there. It is cleared when it is next admitted a call. With no such worker after the policy's wait (D-18), or with the allowance used and nothing running, the review is the policy's. It is never given up while the feature is paused.
+- **Policy per host.** A counterpart host's remote policy is its own statement, made with `--counterpart-host`, and no other statement serves it.
+- **Upgrade.** Rounds left with no work are owed it once, and a result admitted by the build before is judged by its round.
+
+Deliberate breakage across the part and its three rounds: 55 breakages, 54 caught at first. One was aimed at a line quoted wrongly and was caught when aimed again. One guard, the provider check at admission, was removed when breakage showed it could not fail.
+
+Reservations:
+
+- **Round 13's fixes are not reviewed.**
+- **No person can act on a review yet.** No item, `waive` or `extend`, so a review waiting under `required` waits until 3b. The parked-call retry when the allowance is used is 3b's first test.
+- **The counterpart's reasoning effort is not configured**; every call records none.
+- **The filesystem independence of a counterpart host** is shown through the composition, not by a worker process with the installation's roots inaccessible.
+- **The two-Redis history** is shown by the beat's condition and the decision's reading of it, not through two processes.
+- **Eligibility matches a pass by host, provider and model**; a worker whose exact runtime has none says so at its first refusal, and until then it is counted.
+- **The wait starts when the round is issued.**
+- **Nothing checks that a finding is true.**
+
+`make check` on the commit that closes the part, run with compiled files cleared first: 1636 tests, 6 skipped (the ones that make paid calls).
