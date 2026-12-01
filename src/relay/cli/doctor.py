@@ -581,7 +581,12 @@ async def _faults(pool: Pool) -> list[Finding]:
         found.append(
             Finding(what, False, f"cannot launch {seen}", each["remedy"])
             if each["alive"]
-            else Finding(what, True, f"could not launch {seen}; that worker has stopped")
+            # What is known is that its lock is not held, as the board says it.
+            else Finding(
+                what,
+                True,
+                f"could not launch {seen}; that worker's lock is not held: gone to Relay",
+            )
         )
     return found
 

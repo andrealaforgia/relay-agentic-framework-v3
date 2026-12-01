@@ -150,15 +150,17 @@ async def test_a_review_adopted_under_another_grant_is_done_again_from_its_annou
     for delivery in await served.streams.read(stream, group="qa", consumer="somebody"):
         await served.streams.acknowledge(stream, "qa", delivery)
     late = replying({"findings": [NO_USAGE_MESSAGE], "carried": []})
-    assert await served.invocations.record(admission.invocation_id, late) == "returned"
+    # Unusable from the moment it is recorded (S5-S3-3.3): there is no interval in which
+    # the holder could be handed it. Its grant is its own still, and it goes on to its
+    # own call, as a worker that has just claimed does.
+    assert await served.invocations.record(admission.invocation_id, late) == "overtaken"
 
-    await served.invocations.recover(PROJECT)  # the pass finds the result and applies it
+    await served.invocations.recover(PROJECT)
 
     assert await served.world.column("SELECT state FROM invocations") == ["overtaken"]
-    assert (await served.owed("qa"))["state"] == "wanted"
+    assert (await served.owed("qa"))["state"] == "granted"
     assert await served.invocations.parked(PROJECT) == []
-    await served.publisher.publish_pending()
-    assert await second.serve_once(served.streams, PROJECT) == ["applied"]
+    assert await second.carry_out(await served.owed("qa")) == "applied"
     assert (await served.owed("qa"))["state"] == "done"
     assert await served.world.column("SELECT count(*) FROM findings") == [0]
     assert len(provider.asked) == 1

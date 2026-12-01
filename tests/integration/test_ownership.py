@@ -11,8 +11,11 @@ import uuid
 from typing import Any
 
 import pytest
+from psycopg.types.json import Jsonb
 
+from relay.domain.story import HumanAction
 from tests.integration.conftest import DATABASE_URL
+from tests.integration.fixtures import PRODUCT_OWNER
 from tests.integration.test_invocations import (  # noqa: F401 - the fixture
     KEPT,
     Calling,
@@ -425,31 +428,128 @@ async def test_a_reconfirmation_is_held_to_its_try_in_the_transaction_that_decid
             await seen[0](connection)  # no such try is current: refused
 
 
-async def test_a_late_review_reply_does_not_bring_back_the_grant_that_was_taken_back(
-    served: Served,  # noqa: F811
-) -> None:
-    """S5-S3-2.4: the reviewer was lost, its call parked and its grant taken back. Its
-    reply arrives before anybody has claimed the work again. The grant stays taken back,
-    as it would had the claim come first, and the review is done again."""
-    await served.worker("qa", Reviewer())
-    one = served.sessions[-1]
-    owed = await served.owed("qa")
-    grant = await served.world.claims.claim(one.principal, owed["assignment_id"], one.worker_id)
-    call = await served.task.prepare(owed, grant, None)
-    admission = await served.invocations.admit(one, owed["assignment_id"], grant, call.prepared)
+async def lost_reviewer(on: Served) -> Any:
+    """A reviewer whose call was admitted, who was then lost: the pass has found the call
+    uncertain, parked the work and taken its grant back."""
+    await on.worker("qa", Reviewer())
+    one = on.sessions[-1]
+    owed = await on.owed("qa")
+    grant = await on.world.claims.claim(one.principal, owed["assignment_id"], one.worker_id)
+    call = await on.task.prepare(owed, grant, None)
+    admission = await on.invocations.admit(one, owed["assignment_id"], grant, call.prepared)
     assert admission.invocation_id is not None
     await one.stop()
-    await served.invocations.recover(PROJECT)
-    assert (await served.owed("qa"))["grant_id"] is None
+    await on.invocations.recover(PROJECT)
+    assert (await on.owed("qa"))["grant_id"] is None
+    return admission.invocation_id
 
-    late = replying({"findings": [], "carried": []})
-    assert await served.invocations.record(admission.invocation_id, late) == "returned"
+
+A_REVIEW = {"findings": [], "carried": []}
+
+
+async def test_a_late_review_of_a_checkout_whose_grant_was_taken_back_is_kept_and_unusable(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-2.4 and 3.3: its reply arrives before anybody has claimed the work again. It
+    is kept as evidence, overtaken from the moment it is recorded, and the person is
+    still asked. Their retry has the review done again, by one launch."""
+    lost = await lost_reviewer(served)
+
+    assert await served.invocations.record(lost, replying(A_REVIEW)) == "overtaken"
 
     now = await served.owed("qa")
-    assert now["state"] == "wanted" and now["grant_id"] is None
+    assert (now["state"], now["grant_id"]) == ("wanted", None) and now["parked"] is not None
+    [asked] = await served.invocations.parked(PROJECT)
+    assert asked.invocation_id == lost
+    await served.invocations.decide(HumanAction(PRODUCT_OWNER, "again", str(lost), "retry", {}))
+    provider = Reviewer(NOTHING_FOUND)
+    second = await served.worker("qa", provider)
+    assert await second.carry_out(await served.owed("qa")) == "applied"
+    assert len(provider.asked) == 1
+
+
+async def test_a_late_review_leaves_a_set_aside_as_the_person_left_it(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-3.1: set aside, and then its reply arrives. No further call is launched."""
+    lost = await lost_reviewer(served)
+    await served.invocations.decide(
+        HumanAction(PRODUCT_OWNER, "leave-it", str(lost), "set_aside", {})
+    )
+
+    assert await served.invocations.record(lost, replying(A_REVIEW)) == "overtaken"
     await served.invocations.recover(PROJECT)
+
+    assert (await served.owed("qa"))["parked"] is not None
+    provider = Reviewer(NOTHING_FOUND)
+    second = await served.worker("qa", provider)
+    assert (await second.carry_out(await served.owed("qa"))).startswith("refused")
+    assert provider.asked == []
+
+
+async def test_a_retrys_own_lost_review_buys_no_call_without_another_decision(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-3.2: the call a retry allowed loses its worker too, and its reply arrives
+    late. The person is still asked about it; nothing is launched until they say."""
+    first = await lost_reviewer(served)
+    await served.invocations.decide(HumanAction(PRODUCT_OWNER, "again", str(first), "retry", {}))
+    retry = await lost_reviewer(served)
+    assert retry != first
+
+    assert await served.invocations.record(retry, replying(A_REVIEW)) == "overtaken"
+    await served.invocations.recover(PROJECT)
+
+    assert (await served.owed("qa"))["parked"] is not None
+    provider = Reviewer(NOTHING_FOUND)
+    another = await served.worker("qa", provider)
+    assert (await another.carry_out(await served.owed("qa"))).startswith("refused")
+    assert provider.asked == []
+
+
+async def test_a_reviewers_late_question_is_put_whichever_side_of_the_claim_it_arrives(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-3.4: a question needs no checkout. Arriving before any claim, it is used as
+    any late reply is, and put to the Product Owner."""
+    lost = await lost_reviewer(served)
+    question = {
+        "question": {
+            "text": "Is VAT shown to two decimal places?",
+            "why": "the criteria do not say",
+            "options": ["yes", "no"],
+        }
+    }
+
+    assert await served.invocations.record(lost, replying(question)) == "returned"
+    await served.invocations.recover(PROJECT)
+
+    assert len(await served.world.decisions.open_questions(PROJECT)) == 1
+
+
+async def test_a_review_stored_under_a_grant_the_ledger_says_was_taken_back_is_not_submitted(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-3.5: what the build before could leave: the late reply recorded as returned
+    and its revoked grant put back on the work. The pass does not submit it."""
+    lost = await lost_reviewer(served)
+    async with served.world.database.connection() as connection:
+        # As that build's `record` left it.
+        await connection.execute(
+            "UPDATE invocations SET state = 'returned', reply = %s WHERE invocation_id = %s",
+            (Jsonb(replying(A_REVIEW).terminal.structured_output), lost),  # type: ignore[union-attr]
+        )
+        await connection.execute(
+            "UPDATE assignments a SET state = 'granted', parked = NULL, grant_id = v.grant_id, "
+            "granted_worker = v.worker_id, granted_to = 'qa@' || v.worker_id "
+            "FROM invocations v WHERE v.invocation_id = %s AND a.assignment_id = v.assignment_id",
+            (lost,),
+        )
+
+    await served.invocations.recover(PROJECT)
+
     assert await served.world.column("SELECT state FROM invocations") == ["overtaken"]
-    assert (await served.owed("qa"))["state"] == "wanted"
+    assert (await served.owed("qa"))["state"] != "done"
 
 
 async def test_doctor_names_relay_up_for_the_control_planes_own_carrier(

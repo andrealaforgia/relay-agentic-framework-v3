@@ -519,7 +519,22 @@ class Invocations:
             # been, the work is that call's now: this one settles its own record and
             # nothing of the assignment, its grant, its park or what a person was asked.
             succeeded = late and await _has_a_successor(connection, invocation)
-            live = live and not succeeded
+            # A review that is to be submitted is of a checkout made under its grant. A
+            # late one's grant was taken back when its call was found uncertain, and a
+            # grant taken back stays so: the review cannot be submitted, whichever comes
+            # first, it or the next claim. It is unusable from here, kept as evidence
+            # with what it used, and changes nothing a person decided or is being asked:
+            # not a set-aside, not a retry, not a park (S5-S3-2.4, S5-S3-3.1 to 3.3). A
+            # reviewer's question needs no checkout, and is used as any reply is
+            # (S5-S3-3.4).
+            unusable = (
+                late
+                and state == "returned"
+                and assignment["kind"] == "review"
+                and not asked
+                and assignment["grant_id"] != invocation["grant_id"]
+            )
+            live = live and not succeeded and not unusable
             if state == "not_started":
                 # Known now: nothing was launched and nothing was paid. That is what it
                 # is on record as, whatever was admitted in its place meanwhile: a call
@@ -530,6 +545,11 @@ class Invocations:
                 # Another call was admitted in its place. What this one returned is kept
                 # as evidence, with what it used, and applied to nothing.
                 state, reason = "overtaken", "its result arrived after another call was admitted"
+            elif unusable:
+                state, reason = (
+                    "overtaken",
+                    "it is a review of a checkout made under a grant that was taken back",
+                )
             usage, observed, estimated = self._usage(result)
             adopted_under = None
             if late and live and state == "returned" and assignment["state"] == "granted":
@@ -595,10 +615,7 @@ class Invocations:
                 # The result is known after all: the work is no longer waiting on a
                 # person, and if nobody has taken it up since, it is this call's again.
                 await _unpark(connection, assignment)
-            if late and live and state == "returned" and assignment["kind"] != "review":
-                # Not for a review: its reply is of a checkout made under the grant that
-                # was taken back, and a grant taken back stays so, whichever comes first,
-                # the reply or the next claim. The review is done again (S5-S3-2.4).
+            if late and live and state == "returned":
                 await connection.execute(
                     "UPDATE assignments SET state = 'granted', grant_id = %s, granted_to = %s, "
                     "granted_worker = %s, first_effect_at = now() "

@@ -1338,7 +1338,7 @@ async def test_doctor_shows_a_live_workers_fault_and_a_gone_workers_as_history(
     await bench.session.stop()
     bench.session = None
     [gone] = await doctor._faults(bench.world.database)
-    assert gone.ok and gone.saw.endswith("that worker has stopped")
+    assert gone.ok and gone.saw.endswith("that worker's lock is not held: gone to Relay")
 
 
 def test_a_counterparts_remedy_names_its_own_suite_and_review() -> None:

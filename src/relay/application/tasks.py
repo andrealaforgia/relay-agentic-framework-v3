@@ -453,6 +453,21 @@ class ReviewTask:
                 "the review was written from a checkout made under a grant that no longer "
                 "holds the work"
             )
+        async with self._pool.connection() as connection:
+            taken_back = await (
+                await connection.execute(
+                    "SELECT 1 FROM events WHERE event_type = 'assignment.grant_revoked' "
+                    "AND payload ->> 'grant_id' = %s LIMIT 1",
+                    (str(run.grant_id),),
+                )
+            ).fetchone()
+        if taken_back is not None:
+            # On the ledger as taken back, whatever the assignment says now: a build
+            # before this one could put such a grant back on the work when its late
+            # reply arrived, and leave the reply to be applied (S5-S3-3.5).
+            raise Overtaken(
+                "the review was written from a checkout made under a grant that was taken back"
+            )
         review = review_from(plain(run.invocation["reply"]))
         silent = sorted(set(run.invocation["evidence"].get("earlier", ())) - set(review.carried))
         if silent:
