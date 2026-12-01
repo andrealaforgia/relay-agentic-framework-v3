@@ -27,7 +27,7 @@ from relay.application.leadership import (
     term_for_share,
 )
 from relay.application.worker import Provider, Worker
-from relay.application.workers import WorkerSession
+from relay.application.workers import LostIdentity, WorkerSession
 from relay.persistence.outbox import OutboxPublisher
 from relay.runtime import Relay, channel, wake
 
@@ -45,10 +45,6 @@ def _marker(installation: str) -> str:
 
 class CannotListen(Exception):
     """The control plane could not start listening for wakes."""
-
-
-class LostIdentity(Exception):
-    """A worker no longer holds the lock that says it is alive."""
 
 
 def _say(what: str) -> None:
@@ -323,7 +319,13 @@ async def worker(
                     ).fetchall()
                 for project in projects:
                     try:
-                        did += len(await serving.serve_once(relay.streams, project["project_id"]))
+                        left = await serving.serve_once(relay.streams, project["project_id"])
+                        did += len(left)
+                        for each in left:
+                            if each.startswith(("failed:", "dead-lettered:")):
+                                # Said where the worker is watched; the ledger has the
+                                # burial, and PostgreSQL each failure.
+                                _say(f"relay: {role} on {project['project_id']}: {each}")
                     except LostIdentity:
                         raise
                     except Exception as failure:  # noqa: BLE001 - one project's trouble is its own

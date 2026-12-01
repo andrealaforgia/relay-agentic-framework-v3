@@ -36,6 +36,7 @@ from relay.application.usage import (
     live_usage,
     summary_text,
 )
+from relay.application.workers import LostIdentity
 from relay.cli import deciding, doctor, journal, reading, terminal, watching
 from relay.cli.enrolment import DEFAULT_IMAGE, Asked, CannotEnrol, enrol
 from relay.cli.selection import NoProject, select_project
@@ -135,7 +136,7 @@ async def _worker(role: str) -> int:
                 # launched.
                 stated=stated_policy,
             )
-        except processes.LostIdentity as lost:
+        except LostIdentity as lost:
             print(f"relay: {lost}", file=sys.stderr)
             return 1
         finally:
@@ -188,7 +189,7 @@ async def _counterpart_worker() -> int:
                 digest_of=lambda _, runtime: codex_boundary_digest(runtime),
                 host=host,
             )
-        except processes.LostIdentity as lost:
+        except LostIdentity as lost:
             print(f"relay: {lost}", file=sys.stderr)
             return 1
         finally:

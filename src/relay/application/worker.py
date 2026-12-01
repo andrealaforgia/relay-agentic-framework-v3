@@ -20,8 +20,9 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
+from relay.application.dead_letters import HANDLING_FAILURES, DeadLetters
 from relay.application.invocations import BOUNDS_NOT_SHOWN, Invocations, Prepared, reply_problem
-from relay.application.workers import WorkerSession
+from relay.application.workers import LostIdentity, WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
 from relay.persistence.database import Connection
@@ -34,7 +35,7 @@ from relay.providers.claude import (
     Request,
 )
 from relay.providers.confinement import boundary_digest
-from relay.transport.streams import Streams
+from relay.transport.streams import Delivery, Streams, Unreadable
 
 # How often a call is prepared again because what it was prepared from moved.
 _PREPARATIONS = 3
@@ -145,6 +146,7 @@ class Worker:
             if (serving_as := getattr(task, "serving_as", None)) is not None:
                 serving_as(session.worker_id)
         self._claims = claims
+        self._letters = DeadLetters(invocations.pool)
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -169,39 +171,143 @@ class Worker:
         has lain long enough."""
         stream = f"relay:{project_id}:cmd:{self._session.role}"
         group, consumer = self._session.role, str(self._session.worker_id)
-        deliveries = [
-            *await streams.claim_abandoned(
-                stream, group=group, consumer=consumer, idle_for_ms=abandoned_after_ms
-            ),
+        reclaimed = await streams.claim_abandoned(
+            stream, group=group, consumer=consumer, idle_for_ms=abandoned_after_ms
+        )
+        for taken in reclaimed:
+            await self._letters.reclaimed(
+                project_id,
+                streams.key(stream),
+                group,
+                taken.entry.entry_id,
+                previous=taken.previous,
+                idle_ms=taken.idle_ms,
+                consumer=consumer,
+            )
+        entries = [
+            *(taken.entry for taken in reclaimed),
             *await streams.read(stream, group=group, consumer=consumer),
         ]
         left = []
-        for delivery in deliveries:
+        for entry in entries:
             if self._may_launch is not None and await self._may_launch(None) is not None:
                 # Read, and not dealt with: left unacknowledged, for whichever worker
                 # reads next after it has lain long enough. What it announces is owed
                 # in PostgreSQL whatever becomes of the delivery.
                 break
-            left.append(await self._serve(delivery.envelope))
-            await streams.acknowledge(stream, group, delivery)
+            left.append(await self._handle(streams, stream, project_id, entry))
         return left
 
-    async def _serve(self, command: Mapping[str, Any]) -> str:
+    async def _handle(
+        self, streams: Streams, stream: str, project_id: str, entry: Delivery | Unreadable
+    ) -> str:
+        """Deal with one entry, and acknowledge it once dealt with, whatever came of it.
+        One whose handling raised is not acknowledged, so that it is handled again,
+        until it has failed often enough to be buried."""
+        group, key = self._session.role, streams.key(stream)
+        if await self._letters.buried(key, group, entry.entry_id):
+            # Buried by a handling whose acknowledgement was lost (S5-1.1).
+            await streams.acknowledge(stream, group, entry)
+            return "dead-lettered already"
+        if isinstance(entry, Unreadable):
+            return await self._bury(
+                streams, stream, project_id, entry, f"it cannot be read: {entry.why}"
+            )
+        held: list[uuid.UUID] = []
         try:
-            assignment_id = uuid.UUID(str(command.get("payload", {}).get("assignment_id")))
-        except ValueError:
-            return "not a command for work"
-        assignment = await self._claims.of(assignment_id)
-        if assignment is None or assignment["kind"] not in self._tasks:
-            return "not work this worker does"
-        return await self.carry_out(assignment)
+            routed = await self._route(entry.envelope, project_id)
+            if isinstance(routed, str):
+                return await self._bury(streams, stream, project_id, entry, routed)
+            left = (
+                await self.carry_out(routed, held)
+                if routed["kind"] in self._tasks
+                else "not work this worker does"
+            )
+        except LostIdentity:
+            raise
+        except Exception as failed:  # noqa: BLE001 - whatever it was, the entry is not dealt with
+            return await self._failed(streams, stream, project_id, entry, held, failed)
+        await streams.acknowledge(stream, group, entry)
+        return left
 
-    async def carry_out(self, assignment: Mapping[str, Any]) -> str:
+    async def _route(self, command: Mapping[str, Any], project_id: str) -> Mapping[str, Any] | str:
+        """The work a command announces, or why it is not one this stream may carry: a
+        stream is one project's and one role's, and so is all it announces."""
+        payload = command.get("payload")
+        try:
+            assignment_id = uuid.UUID(str((payload or {}).get("assignment_id")))
+        except ValueError, AttributeError:
+            return "it is not a command for work"
+        assignment = await self._claims.of(assignment_id)
+        if assignment is None:
+            return "it names no work"
+        if assignment["project_id"] != project_id:
+            return "it names work of another project"
+        if assignment["role"] != self._session.role:
+            return "it names work of another role"
+        return assignment
+
+    async def _failed(
+        self,
+        streams: Streams,
+        stream: str,
+        project_id: str,
+        entry: Delivery,
+        held: list[uuid.UUID],
+        failed: Exception,
+    ) -> str:
+        """Leave the work where something will take it up, at this failure and not the
+        last (S5-2.1): the grant this handler held, and no other, is given back if it
+        owns nothing. One that owns a known result keeps it, and the pass applies it;
+        one whose call has an unknown end stays as the call left it."""
+        grant = held[-1] if held else None
+        if grant is not None:
+            assignment_id = uuid.UUID(str(entry.envelope["payload"]["assignment_id"]))
+            await asyncio.shield(self._claims.give_back(assignment_id, grant))
+        failures = await self._letters.failed(
+            streams.key(stream),
+            self._session.role,
+            entry.entry_id,
+            grant_id=grant,
+            worker_id=self._session.worker_id,
+            why=repr(failed),
+        )
+        if failures >= HANDLING_FAILURES:
+            why = f"its handling failed {failures} times: {failed!r}"
+            return await self._bury(streams, stream, project_id, entry, why)
+        return f"failed: {failed!r}"
+
+    async def _bury(
+        self,
+        streams: Streams,
+        stream: str,
+        project_id: str,
+        entry: Delivery | Unreadable,
+        why: str,
+    ) -> str:
+        """Kept in PostgreSQL first, acknowledged after: a crash between the two leaves
+        the burial on record, and the next handling of the entry only acknowledges it."""
+        await self._letters.bury(
+            project_id,
+            streams.key(stream),
+            self._session.role,
+            entry.entry_id,
+            fields=list(entry.fields),
+            why=why,
+            worker_id=self._session.worker_id,
+            message_id=entry.message_id if isinstance(entry, Delivery) else None,
+        )
+        await streams.acknowledge(stream, self._session.role, entry)
+        return f"dead-lettered: {why}"
+
+    async def carry_out(
+        self, assignment: Mapping[str, Any], held: list[uuid.UUID] | None = None
+    ) -> str:
         """Do what can be done for this work now, and say where that left it: `applied`,
         or the state its last call ended in, or `refused: ...` if nothing could start.
         What was applied may leave something for the control plane to do by itself, and
         that is done before this returns."""
-        left = await self._carry_out(assignment)
+        left = await self._carry_out(assignment, [] if held is None else held)
         if self._then is not None and (
             left in ("applied", "finished", "handed_on")
             or left == "refused: this work is no longer wanted"
@@ -214,15 +320,19 @@ class Worker:
             await self._then(str(assignment["project_id"]))
         return left
 
-    async def _carry_out(self, assignment: Mapping[str, Any]) -> str:
+    async def _carry_out(self, assignment: Mapping[str, Any], held: list[uuid.UUID]) -> str:
         assignment_id: uuid.UUID = assignment["assignment_id"]
         task = self._tasks[assignment["kind"]]
+        # Chosen before asking, so that a grant whose commit this worker never heard of
+        # can still be named, and given back (S5-3.2).
+        held.append(uuid.uuid7())
         try:
             grant = await self._claims.claim(
-                self._session.principal, assignment_id, self._session.worker_id
+                self._session.principal, assignment_id, self._session.worker_id, held[-1]
             )
         except ActionRefused as refused:
             return f"refused: {refused}"
+        held.append(grant)
         # A call for this work may already have given nothing, under this grant or an
         # earlier one: the next briefing says what was wrong with it.
         problem = await self._invocations.last_problem(assignment_id)

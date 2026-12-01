@@ -18,6 +18,10 @@ from relay.domain.story import Principal, PrincipalKind
 from relay.persistence.database import Connection, Pool
 
 
+class LostIdentity(Exception):
+    """A worker no longer holds the lock that says it is alive."""
+
+
 @dataclass
 class WorkerSession:
     worker_id: uuid.UUID

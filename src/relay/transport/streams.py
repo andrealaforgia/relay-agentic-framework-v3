@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import redis.asyncio as redis
+from redis.client import NEVER_DECODE
 from redis.exceptions import ResponseError
-
-type _Entry = tuple[str, dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -19,6 +18,48 @@ class Delivery:
     entry_id: str
     message_id: uuid.UUID
     envelope: dict[str, Any]
+    # The entry's fields as Redis held them, name and value in turn.
+    fields: tuple[bytes, ...] = ()
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    """An entry that is not a message: kept as Redis held it, for a person to read."""
+
+    entry_id: str
+    fields: tuple[bytes, ...]
+    why: str
+
+
+@dataclass(frozen=True)
+class Reclaimed:
+    """An entry taken over from the consumer that had it, and how long it had lain
+    there, both as found in the same step as the claim."""
+
+    entry: Delivery | Unreadable
+    previous: str
+    idle_ms: int
+
+
+# Entries are read undecoded, each made sense of on its own: one that is not text, or
+# not a message, is then one entry to set aside and not a read that fails for the batch.
+_READ = (
+    "return redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2], 'COUNT', ARGV[3], "
+    "'STREAMS', KEYS[1], '>')"
+)
+# Who had each entry and for how long, and the claim, in one step Redis runs whole: so
+# what is recorded of the claim is true of it, whatever another consumer does meanwhile.
+_RECLAIM = """
+local out = {}
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], 'IDLE', ARGV[3], '-', '+', ARGV[4])
+for _, held in ipairs(pending) do
+  local claimed = redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], ARGV[3], held[1])
+  if claimed[1] then
+    table.insert(out, {claimed[1][1], claimed[1][2], held[2], held[3]})
+  end
+end
+return out
+"""
 
 
 class Streams:
@@ -36,45 +77,37 @@ class Streams:
 
     async def read(
         self, stream: str, *, group: str, consumer: str, count: int = 10
-    ) -> list[Delivery]:
+    ) -> list[Delivery | Unreadable]:
         await self._ensure_group(stream, group)
-        response: Any = await self._client.xreadgroup(
-            group, consumer, {self._key(stream): ">"}, count=count
-        )
-        return [_delivery(entry) for _, entries in response for entry in entries]
+        response: Any = await self._raw(_READ, stream, group, consumer, count)
+        return [
+            _entry(entry_id, fields)
+            for _, entries in response or []
+            for entry_id, fields in entries
+        ]
 
     async def claim_abandoned(
-        self,
-        stream: str,
-        *,
-        group: str,
-        consumer: str,
-        idle_for_ms: int,
-        count: int = 10,
-        page_size: int = 100,
-    ) -> list[Delivery]:
+        self, stream: str, *, group: str, consumer: str, idle_for_ms: int, count: int = 10
+    ) -> list[Reclaimed]:
         """Take over deliveries another consumer received but never acknowledged."""
         await self._ensure_group(stream, group)
-        claimed_entries: list[_Entry] = []
-        cursor = "0-0"
-        while len(claimed_entries) < count:
-            # One page may hold only entries that are not idle long enough; keep scanning.
-            page: Any = await self._client.xautoclaim(
-                self._key(stream),
-                group,
-                consumer,
-                min_idle_time=idle_for_ms,
-                start_id=cursor,
-                count=min(page_size, count - len(claimed_entries)),
-            )
-            cursor = page[0]
-            claimed_entries += page[1]
-            if cursor == "0-0":
-                break
-        return [_delivery(entry) for entry in claimed_entries]
+        response: Any = await self._raw(_RECLAIM, stream, group, consumer, idle_for_ms, count)
+        return [
+            Reclaimed(_entry(entry_id, fields), previous.decode(), int(idle))
+            for entry_id, fields, previous, idle in response or []
+        ]
 
-    async def acknowledge(self, stream: str, group: str, delivery: Delivery) -> None:
+    async def acknowledge(self, stream: str, group: str, delivery: Delivery | Unreadable) -> None:
         await self._client.xack(self._key(stream), group, delivery.entry_id)
+
+    def key(self, stream: str) -> str:
+        """The stream's key in Redis, as dead letters and the ledger name it."""
+        return self._key(stream)
+
+    async def _raw(self, script: str, stream: str, *arguments: Any) -> Any:
+        return await self._client.execute_command(  # type: ignore[no-untyped-call]
+            "EVAL", script, 1, self._key(stream), *arguments, **{NEVER_DECODE: True}
+        )
 
     async def _ensure_group(self, stream: str, group: str) -> None:
         try:
@@ -87,10 +120,21 @@ class Streams:
         return f"{self._prefix}:{stream}" if self._prefix else stream
 
 
-def _delivery(entry: _Entry) -> Delivery:
-    entry_id, fields = entry
-    return Delivery(
-        entry_id=entry_id,
-        message_id=uuid.UUID(fields["message_id"]),
-        envelope=json.loads(fields["envelope"]),
-    )
+def _entry(entry_id: bytes, raw: list[bytes]) -> Delivery | Unreadable:
+    identity, fields = entry_id.decode(), tuple(raw)
+    try:
+        text = [field.decode() for field in fields]
+    except UnicodeDecodeError as error:
+        return Unreadable(identity, fields, f"it is not UTF-8: {error}")
+    named = dict(zip(text[::2], text[1::2], strict=False))
+    try:
+        message_id = uuid.UUID(named["message_id"])
+    except KeyError, ValueError:
+        return Unreadable(identity, fields, "it has no message identity")
+    try:
+        envelope = json.loads(named["envelope"])
+    except KeyError, ValueError:
+        return Unreadable(identity, fields, "its envelope is not JSON")
+    if not isinstance(envelope, dict):
+        return Unreadable(identity, fields, "its envelope is not an object")
+    return Delivery(identity, message_id, envelope, fields)

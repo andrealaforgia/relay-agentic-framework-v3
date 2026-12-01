@@ -453,10 +453,16 @@ class Assignments:
             ).fetchone()
 
     async def claim(
-        self, principal: Principal, assignment_id: uuid.UUID, worker: uuid.UUID | None = None
+        self,
+        principal: Principal,
+        assignment_id: uuid.UUID,
+        worker: uuid.UUID | None = None,
+        grant_id: uuid.UUID | None = None,
     ) -> uuid.UUID:
         """Grant a wanted assignment of an open feature to this worker, and return the
-        grant. The same worker asking again is given the same grant. `worker` is the
+        grant. The same worker asking again is given the same grant. `grant_id` is the
+        identity a new grant is to have, chosen by the caller before asking, so that a
+        caller that never hears whether it committed can still name it (S5-3.2). `worker` is the
         worker process the grant belongs to, which has to be alive: when it is gone, the
         pass deals with what it left. A grant with no worker is one made by a caller in
         the control plane's own process, and ends with that process."""
@@ -551,7 +557,7 @@ class Assignments:
                 return granted
             if assignment["state"] != "wanted":
                 raise ActionRefused("this work is no longer wanted")
-            grant_id = uuid.uuid7()
+            grant_id = grant_id or uuid.uuid7()
             await connection.execute(
                 "UPDATE assignments SET state = 'granted', grant_id = %s, granted_to = %s, "
                 "granted_worker = %s WHERE assignment_id = %s",

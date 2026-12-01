@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import json
 import shutil
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from psycopg_pool import AsyncConnectionPool
 from relay.application import authority
 from relay.application.boundaries import Boundaries
 from relay.application.boundary_runs import Attempt, BoundaryRuns
+from relay.application.dead_letters import DeadLetters
 from relay.application.leadership import Leadership, installation_of
 from relay.cli import doctor
 from relay.cli.enrolment import Asked, enrol
@@ -95,6 +97,37 @@ async def test_doctor_names_each_thing_that_stands_in_the_way_and_what_to_do(
     assert not found["the oracle's image"].ok and "docker pull" in found["the oracle's image"].do
     assert "the bounds of a qa" not in found  # nothing to try them against until it is stated
     assert "to put right" in doctor.report(list(found.values()))
+    assert found["dead letters"].ok and found["dead letters"].saw == "none in the last day"
+
+
+async def test_doctor_says_what_the_streams_could_not_carry_in_the_last_day(
+    enrolled: AsyncConnectionPool, broker: redis.Redis
+) -> None:
+    async with enrolled.connection() as connection:
+        (project,) = await (await connection.execute("SELECT project_id FROM projects")).fetchall()
+        await connection.execute(
+            "INSERT INTO dead_letters (stream, consumer_group, entry_id, project_id, fields, why, "
+            "buried_at) VALUES ('old', 'qa', '1-0', %s, %s, 'long ago', now() - interval '2 days')",
+            (project["project_id"], [b"envelope", b"{}"]),
+        )
+    letters = DeadLetters(enrolled)
+    for entry in ("2-0", "3-0"):
+        await letters.bury(
+            project["project_id"],
+            "relay:vat:cmd:qa",
+            "qa",
+            entry,
+            fields=[b"message_id", b"\xff"],
+            why="it cannot be read",
+            worker_id=uuid.uuid7(),
+        )
+
+    found = (await examined(enrolled, broker))["dead letters"]
+
+    assert not found.ok
+    assert found.saw.startswith("2 in the last day; the latest, on relay:vat:cmd:qa")
+    assert "it cannot be read (message_id=\\xff)" in found.saw
+    assert "announced again" in found.do
 
 
 async def test_doctor_says_whose_bounds_have_not_been_seen_to_hold_and_a_run_puts_that_right(

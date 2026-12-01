@@ -15,7 +15,7 @@ from psycopg_pool import AsyncConnectionPool
 from relay.persistence.outbox import OutboxPublisher, enqueue, pending_messages
 from relay.persistence.receipts import act_once
 from relay.transport.envelope import Envelope, MessageKind
-from relay.transport.streams import Streams
+from relay.transport.streams import Delivery, Streams
 
 PROJECT = "vat-calculator"
 STREAM = f"relay:{PROJECT}:cmd:builder"
@@ -72,12 +72,16 @@ async def consume(
 ) -> None:
     """A fresh consumer each call: nothing is remembered between calls except PostgreSQL."""
     if reclaim:
-        deliveries = await streams.claim_abandoned(
-            STREAM, group="builder", consumer=consumer, idle_for_ms=0
-        )
+        entries = [
+            taken.entry
+            for taken in await streams.claim_abandoned(
+                STREAM, group="builder", consumer=consumer, idle_for_ms=0
+            )
+        ]
     else:
-        deliveries = await streams.read(STREAM, group="builder", consumer=consumer)
-    for delivery in deliveries:
+        entries = await streams.read(STREAM, group="builder", consumer=consumer)
+    for delivery in entries:
+        assert isinstance(delivery, Delivery)
         async with database.connection() as connection, connection.transaction():
             if await act_once(connection, "builder", delivery.message_id):
                 await connection.execute(
@@ -186,10 +190,11 @@ async def test_abandoned_work_is_found_beyond_the_first_page_of_pending_entries(
     assert len(received) == 6
 
     claimed = await streams.claim_abandoned(
-        STREAM, group="builder", consumer="worker-2", idle_for_ms=0, count=6, page_size=2
+        STREAM, group="builder", consumer="worker-2", idle_for_ms=0, count=6
     )
 
-    assert {delivery.message_id for delivery in claimed} == {d.message_id for d in received}
+    assert [taken.entry for taken in claimed] == received
+    assert {taken.previous for taken in claimed} == {"worker-1"}
 
 
 async def test_looking_for_abandoned_work_when_there_is_none_terminates(
@@ -214,7 +219,7 @@ async def test_recent_deliveries_are_skipped_and_the_scan_still_ends(
 
     async with asyncio.timeout(5):
         claimed = await streams.claim_abandoned(
-            STREAM, group="builder", consumer="worker-2", idle_for_ms=3_600_000, page_size=1
+            STREAM, group="builder", consumer="worker-2", idle_for_ms=3_600_000
         )
 
     assert claimed == []

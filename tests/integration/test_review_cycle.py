@@ -28,7 +28,7 @@ from relay.persistence.ledger import read_events
 from relay.persistence.outbox import OutboxPublisher, pending_messages
 from relay.persistence.receipts import act_once
 from relay.testing.oracle import ContainerIsolation, ProcessOracle
-from relay.transport.streams import Streams
+from relay.transport.streams import Delivery, Streams
 from tests.integration.fixtures import (
     BUILDER,
     CONTRACT,
@@ -515,13 +515,14 @@ async def test_a_task_announced_again_is_the_same_message_and_takes_effect_once(
     async def sentinel_worker() -> list[dict[str, Any]]:
         deliveries = await streams.read(stream, group="sentinel", consumer="worker-1")
         for delivery in deliveries:
+            assert isinstance(delivery, Delivery)
             async with world.database.connection() as connection, connection.transaction():
                 if await act_once(connection, "sentinel", delivery.message_id):
                     await connection.execute(
                         "INSERT INTO reviews_started VALUES (%s)", (delivery.message_id,)
                     )
             await streams.acknowledge(stream, "sentinel", delivery)
-        return [delivery.envelope for delivery in deliveries]
+        return [delivery.envelope for delivery in deliveries if isinstance(delivery, Delivery)]
 
     await OutboxPublisher(world.database, streams).publish_pending()
     [first] = await sentinel_worker()

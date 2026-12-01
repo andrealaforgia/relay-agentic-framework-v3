@@ -21,6 +21,7 @@ import redis.asyncio as redis
 from relay.application import authority
 from relay.application.boundaries import Boundaries
 from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
+from relay.application.dead_letters import DeadLetters
 from relay.application.leadership import installation_of, lock_key
 from relay.application.workers import is_alive
 from relay.git.checkout import resolve_ref
@@ -186,6 +187,7 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
             )
         )
     found += await counterpart_findings(pool, alive)
+    found.append(await _dead_letters(pool))
 
     # What the installation has been told.
     missing = [name for name in NEEDED if not settings.get(name)]
@@ -520,3 +522,21 @@ async def counterpart_findings(pool: Pool, alive: list[str]) -> list[Finding]:
         )
     )
     return found
+
+
+async def _dead_letters(pool: Pool) -> Finding:
+    """What the roles' streams could not carry in the last day. Each entry is kept with
+    its fields as Redis held them, and what it announced is still owed: it is announced
+    again. One that keeps coming back says, in the latest, why."""
+    buried = await DeadLetters(pool).recent()
+    if not buried:
+        return Finding("dead letters", True, "none in the last day")
+    latest = buried[0]
+    return Finding(
+        "dead letters",
+        False,
+        f"{len(buried)} in the last day; the latest, on {latest['stream']} for "
+        f"{latest['project_id']}: {latest['why']} ({latest['fields']})"[:400],
+        "what each announced is still owed, and is announced again; if they keep coming, "
+        "put right what the latest names (each is kept in the `dead_letters` table)",
+    )
