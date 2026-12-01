@@ -310,6 +310,18 @@ async def worker(
     try:
         while not stop.is_set():
             did = 0
+            try:
+                # What failed handlings left in the database is finished whether or not
+                # this worker's Redis may be read (S5-S1-2.2).
+                await serving.settle()
+            except LostIdentity:
+                raise
+            except Exception as failure:  # noqa: BLE001 - said, and tried again next turn
+                if said_of.get("") != repr(failure):
+                    _say(f"relay: {role} could not finish what a failure left: {failure!r}")
+                said_of[""] = repr(failure)
+            else:
+                said_of.pop("", None)
             if await may_launch() is None:
                 async with relay.pool.connection() as connection:
                     projects = await (

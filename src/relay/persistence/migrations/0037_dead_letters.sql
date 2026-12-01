@@ -14,14 +14,18 @@ CREATE TABLE dead_letters (
     PRIMARY KEY (stream, consumer_group, entry_id)
 );
 
--- Each time this Relay's handling of an entry raised, with the grant the handler held
--- or was asking for: given back at that failure if it owned nothing (S5-3.1).
+-- Each time this Relay's handling of an entry raised, with the grant the handler held:
+-- given back at that failure if it owned nothing (S5-3.1). A failure has its identity
+-- before it is written, so a write whose outcome was not seen is made again as itself.
+-- A claim whose answer was never seen names only the identity proposed for its grant,
+-- kept apart from any grant found (S5-S1-2.6).
 CREATE TABLE handling_failures (
     failure_id uuid PRIMARY KEY,
     stream text NOT NULL,
     consumer_group text NOT NULL,
     entry_id text NOT NULL,
     grant_id uuid,
+    grant_proposed uuid,
     worker_id uuid NOT NULL,
     why text NOT NULL,
     failed_at timestamptz NOT NULL DEFAULT now()

@@ -95,7 +95,9 @@ class Streams:
         await self._ensure_group(stream, group)
         response: Any = await self._raw(_RECLAIM, stream, group, consumer, idle_for_ms, count)
         return [
-            Reclaimed(_entry(entry_id, fields), previous.decode(), int(idle))
+            Reclaimed(
+                _entry(entry_id, fields), previous.decode("utf-8", "backslashreplace"), int(idle)
+            )
             for entry_id, fields, previous, idle in response or []
         ]
 
@@ -124,14 +126,26 @@ class Streams:
 
 def _entry(entry_id: bytes, raw: list[bytes]) -> Delivery | Unreadable:
     identity, fields = entry_id.decode(), tuple(raw)
+    # The message identity is read from its own field, whatever else the entry holds,
+    # so that an entry set aside still names its message (S5-S1-2.5). Two fields of
+    # that name are no identity.
+    named_raw = [
+        value
+        for name, value in zip(fields[::2], fields[1::2], strict=False)
+        if name == b"message_id"
+    ]
+    message_id: uuid.UUID | None = None
+    if len(named_raw) == 1:
+        try:
+            message_id = uuid.UUID(named_raw[0].decode("ascii"))
+        except ValueError:
+            message_id = None
     try:
         text = [field.decode() for field in fields]
     except UnicodeDecodeError as error:
-        return Unreadable(identity, fields, f"it is not UTF-8: {error}")
+        return Unreadable(identity, fields, f"it is not UTF-8: {error}", message_id)
     named = dict(zip(text[::2], text[1::2], strict=False))
-    try:
-        message_id = uuid.UUID(named["message_id"])
-    except KeyError, ValueError:
+    if message_id is None:
         return Unreadable(identity, fields, "it has no message identity")
     try:
         envelope = json.loads(named["envelope"])

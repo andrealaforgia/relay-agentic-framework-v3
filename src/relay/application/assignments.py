@@ -410,7 +410,7 @@ class Assignments:
 
     async def give_back(
         self, assignment_id: uuid.UUID, grant_id: uuid.UUID, held_by: uuid.UUID | None = None
-    ) -> None:
+    ) -> uuid.UUID | None:
         """A worker that will not, for now, do anything under its grant hands it back: the
         work is wanted again and is announced again.
 
@@ -432,8 +432,15 @@ class Assignments:
                 )
             ).fetchone()
             if known is None:
-                return
+                return None
             await lock_gate(connection, known["project_id"])
+            found = await (
+                await connection.execute(
+                    "SELECT grant_id FROM assignments WHERE assignment_id = %s "
+                    "AND state = 'granted' AND (grant_id = %s OR granted_worker = %s)",
+                    (assignment_id, grant_id, held_by),
+                )
+            ).fetchone()
             await _revoke(
                 connection,
                 known["project_id"],
@@ -449,6 +456,9 @@ class Assignments:
                 "AND state = 'wanted' AND parked IS NULL)",
                 (assignment_id,),
             )
+        # The grant this named, whether or not it was taken back: one that owns a
+        # result keeps it.
+        return None if found is None else found["grant_id"]
 
     async def of(self, assignment_id: uuid.UUID) -> dict[str, Any] | None:
         """The work a command announces, as it stands now; None if there is none."""

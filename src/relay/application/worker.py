@@ -36,6 +36,7 @@ from relay.providers.claude import (
     Request,
 )
 from relay.providers.confinement import boundary_digest
+from relay.transport.envelope import SCHEMA_VERSION
 from relay.transport.streams import Delivery, Streams, Unreadable
 
 # How often a call is prepared again because what it was prepared from moved.
@@ -149,6 +150,9 @@ class Worker:
         self._claims = claims
         self._letters = DeadLetters(invocations.pool)
         self._owed_back: dict[uuid.UUID, list[uuid.UUID]] = {}
+        # Failures whose record was not seen to be written, kept as they were to be
+        # written, to be written again as themselves.
+        self._unrecorded: dict[uuid.UUID, dict[str, Any]] = {}
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -171,10 +175,7 @@ class Worker:
         worker has dealt with it, whatever came of it; one whose worker failed part-way
         stays unacknowledged, and is taken over by whichever worker reads next after it
         has lain long enough."""
-        for assignment_id, held in list(self._owed_back.items()):
-            # Grants a failed handling could not give back, given back first: until they
-            # are, the work is held by a worker that is alive and not doing it.
-            await self._give_back(assignment_id, held)
+        await self.settle()
         stream = f"relay:{project_id}:cmd:{self._session.role}"
         group, consumer = self._session.role, str(self._session.worker_id)
         reclaimed = await streams.claim_abandoned(
@@ -201,8 +202,23 @@ class Worker:
                 # reads next after it has lain long enough. What it announces is owed
                 # in PostgreSQL whatever becomes of the delivery.
                 break
+            # Before each entry: one handled earlier in the batch may have left something.
+            await self.settle()
             left.append(await self._handle(streams, stream, project_id, entry))
         return left
+
+    async def settle(self) -> None:
+        """Finish what failed handlings left undone in the database: grants not yet
+        given back, and failures not yet seen recorded. Asked before any entry is taken
+        up, and by the worker's loop whether or not its Redis may be read: none of it
+        needs Redis, and until it is done the work may be held by a worker that is alive
+        and not doing it, or an entry owed a burial may be handled again (S5-S1-2.1,
+        S5-S1-2.2). Raises while the database does not take it."""
+        for assignment_id, held in list(self._owed_back.items()):
+            await self._give_back(assignment_id, held)
+        for failure_id, failure in list(self._unrecorded.items()):
+            await self._letters.failed(**failure)
+            self._unrecorded.pop(failure_id)
 
     async def _handle(
         self, streams: Streams, stream: str, project_id: str, entry: Delivery | Unreadable
@@ -213,10 +229,16 @@ class Worker:
         counts as handling: an acknowledgement lost is not the handling failing
         (S5-S1-1.5), and the next handling finds the entry dealt with."""
         group, key = self._session.role, streams.key(stream)
-        if await self._letters.buried(key, group, entry.entry_id):
+        buried, owed = await self._letters.disposed(key, group, entry.entry_id)
+        if buried:
             # Buried by a handling whose acknowledgement was lost (S5-1.1).
             await streams.acknowledge(stream, group, entry)
             return "dead-lettered already"
+        if owed is not None:
+            # Failed often enough, and never buried: what a build before the failure and
+            # its burial were one commit could leave (S5-S1-2.3). Buried now from the
+            # fields Redis still holds; the work is left to its fresh announcement.
+            return await self._bury(streams, stream, project_id, entry, owed)
         if isinstance(entry, Unreadable):
             return await self._bury(
                 streams, stream, project_id, entry, f"it cannot be read: {entry.why}"
@@ -244,6 +266,13 @@ class Worker:
         stream is one project's and one role's, and carries only the commands that
         announced their work (S5-S1-1.4)."""
         command = entry.envelope
+        if command.get("schema_version") != SCHEMA_VERSION:
+            return (
+                f"it is of schema version {command.get('schema_version')!r}, not {SCHEMA_VERSION}"
+            )
+        if command.get("message_id") != str(entry.message_id):
+            # The outbox writes one identity in both places (S5-S1-2.4).
+            return "its envelope names another message than its entry does"
         if command.get("message_kind") != "command":
             return "it is not a command for work"
         if command.get("project_id") != project_id:
@@ -265,15 +294,16 @@ class Worker:
             return "it is not the command that announced this work"
         return assignment
 
-    async def _give_back(self, assignment_id: uuid.UUID, held: list[uuid.UUID]) -> None:
-        """Give back the grant a failed handling held, and no other. One whose claim was
-        answered is named by the answer. One whose answer never came is named by the
-        identity chosen for it, and by this worker: asking again would have answered
-        with a grant this worker already held (S5-S1-1.2). Until the database takes it,
-        this worker keeps it to give back, before it handles anything else."""
+    async def _give_back(self, assignment_id: uuid.UUID, held: list[uuid.UUID]) -> uuid.UUID | None:
+        """Give back the grant a failed handling held, and no other, and say which grant
+        that was. One whose claim was answered is named by the answer. One whose answer
+        never came is named by the identity chosen for it, and by this worker: asking
+        again would have answered with a grant this worker already held (S5-S1-1.2).
+        Until the database takes it, this worker keeps it to give back, before it
+        handles anything else."""
         answered = held[1] if len(held) > 1 else None
         try:
-            await asyncio.shield(
+            found = await asyncio.shield(
                 self._claims.give_back(
                     assignment_id,
                     answered or held[0],
@@ -284,6 +314,7 @@ class Worker:
             self._owed_back[assignment_id] = held
             raise
         self._owed_back.pop(assignment_id, None)
+        return found
 
     async def _failed(
         self,
@@ -299,23 +330,35 @@ class Worker:
         owns nothing. One that owns a known result keeps it, and the pass applies it;
         one whose call has an unknown end stays as the call left it. The failure is
         counted, and the third buried with it, in one commit (S5-S1-1.1)."""
+        answered = held[1] if len(held) > 1 else None
+        found = None
         if held:
             assignment_id = uuid.UUID(str(entry.envelope["payload"]["assignment_id"]))
             # A grant this worker could not give back is kept to give back later; the
             # failure is counted all the same.
             with contextlib.suppress(Exception):
-                await self._give_back(assignment_id, held)
-        buried = await self._letters.failed(
-            project_id,
-            streams.key(stream),
-            self._session.role,
-            entry.entry_id,
-            grant_id=held[-1] if held else None,
-            worker_id=self._session.worker_id,
-            why=repr(failed),
-            fields=list(entry.fields),
-            message_id=entry.message_id,
-        )
+                found = await self._give_back(assignment_id, held)
+        failure: dict[str, Any] = {
+            "project_id": project_id,
+            "stream": streams.key(stream),
+            "group": self._session.role,
+            "entry_id": entry.entry_id,
+            "failure_id": uuid.uuid7(),
+            # The grant found, or the one the claim answered with; where neither is
+            # known, only the identity proposed for it (S5-S1-2.6).
+            "grant_id": found or answered,
+            "grant_proposed": held[0] if held and answered is None else None,
+            "worker_id": self._session.worker_id,
+            "why": repr(failed),
+            "fields": list(entry.fields),
+            "message_id": entry.message_id,
+        }
+        try:
+            buried = await self._letters.failed(**failure)
+        except Exception:
+            # Written again as itself before anything else is handled.
+            self._unrecorded[failure["failure_id"]] = failure
+            raise
         if buried is None:
             return f"failed: {failed!r}"
         await streams.acknowledge(stream, self._session.role, entry)

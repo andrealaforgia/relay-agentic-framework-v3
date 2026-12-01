@@ -24,16 +24,28 @@ class DeadLetters:
     def __init__(self, pool: Pool) -> None:
         self._pool = pool
 
-    async def buried(self, stream: str, group: str, entry_id: str) -> bool:
+    async def disposed(self, stream: str, group: str, entry_id: str) -> tuple[bool, str | None]:
+        """Whether the entry is buried already, and if not, why it is owed a burial: its
+        handling has failed often enough, and its burial was never made (S5-S1-2.3)."""
         async with self._pool.connection() as connection:
             row = await (
                 await connection.execute(
-                    "SELECT 1 FROM dead_letters WHERE stream = %s AND consumer_group = %s "
-                    "AND entry_id = %s",
-                    (stream, group, entry_id),
+                    "SELECT EXISTS (SELECT 1 FROM dead_letters WHERE stream = %s "
+                    "AND consumer_group = %s AND entry_id = %s) AS buried, "
+                    "(SELECT count(*) FROM handling_failures WHERE stream = %s "
+                    "AND consumer_group = %s AND entry_id = %s) AS failures, "
+                    "(SELECT why FROM handling_failures WHERE stream = %s "
+                    "AND consumer_group = %s AND entry_id = %s "
+                    "ORDER BY failed_at DESC, failure_id DESC LIMIT 1) AS why",
+                    (stream, group, entry_id) * 3,
                 )
             ).fetchone()
-        return row is not None
+        assert row is not None
+        if row["buried"]:
+            return True, None
+        if row["failures"] >= HANDLING_FAILURES:
+            return False, f"its handling failed {row['failures']} times: {row['why']}"
+        return False, None
 
     async def failed(
         self,
@@ -42,7 +54,9 @@ class DeadLetters:
         group: str,
         entry_id: str,
         *,
+        failure_id: uuid.UUID,
         grant_id: uuid.UUID | None,
+        grant_proposed: uuid.UUID | None,
         worker_id: uuid.UUID,
         why: str,
         fields: list[bytes],
@@ -51,7 +65,9 @@ class DeadLetters:
         """Record that handling the entry raised. The failure that reaches the limit
         buries the entry in the same commit, and says why; None if it is not buried.
         Failures of one entry are counted one at a time, so two handlers failing at once
-        are two failures, and no failure is counted without its burial (S5-S1-1.1)."""
+        are two failures, and no failure is counted without its burial (S5-S1-1.1). The
+        failure is named by its caller, so a write whose outcome the caller did not see is
+        made again as the same failure, and counted once (S5-S1-2.1)."""
         async with self._pool.connection() as connection, connection.transaction():
             await connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
@@ -59,8 +75,9 @@ class DeadLetters:
             )
             await connection.execute(
                 "INSERT INTO handling_failures (failure_id, stream, consumer_group, entry_id, "
-                "grant_id, worker_id, why) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (uuid.uuid7(), stream, group, entry_id, grant_id, worker_id, why),
+                "grant_id, grant_proposed, worker_id, why) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (failure_id) DO NOTHING",
+                (failure_id, stream, group, entry_id, grant_id, grant_proposed, worker_id, why),
             )
             counted = await (
                 await connection.execute(

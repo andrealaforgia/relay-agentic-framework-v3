@@ -155,15 +155,13 @@ async def put(broker: redis.Redis, on: Served, stream: str, message: Any, envelo
     )
 
 
-def command_for(owed: dict[str, Any], **changed: Any) -> dict[str, Any]:
-    """The command that announced this work, as the outbox sends it, with changes."""
-    return {
-        "message_kind": "command",
-        "project_id": owed["project_id"],
-        "recipient": owed["role"],
-        "payload": {"assignment_id": str(owed["assignment_id"])},
-        **changed,
-    }
+async def command_for(on: Served, owed: dict[str, Any], **changed: Any) -> dict[str, Any]:
+    """The command that announced this work, as the outbox holds it, with changes."""
+    (row,) = await rows(
+        on, "SELECT envelope FROM outbox WHERE message_id = %s", owed["command_message_id"]
+    )
+    envelope: dict[str, Any] = row["envelope"]
+    return envelope | changed
 
 
 async def test_an_announcement_naming_another_projects_work_takes_no_grant(
@@ -175,7 +173,7 @@ async def test_an_announcement_naming_another_projects_work_takes_no_grant(
             "INSERT INTO projects (project_id, repository) VALUES ('elsewhere', 'unused')"
         )
     owed = await served.owed("qa")
-    command = command_for(owed, project_id="elsewhere")
+    command = await command_for(served, owed, project_id="elsewhere")
     await put(broker, served, "relay:elsewhere:cmd:qa", owed["command_message_id"], command)
     worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
 
@@ -190,6 +188,9 @@ async def test_an_announcement_naming_another_projects_work_takes_no_grant(
     assert len(await events(served, "delivery.dead_lettered", "elsewhere")) == 1
 
 
+ANOTHER = "01a2e9a4-0000-7000-8000-000000000000"
+
+
 @pytest.mark.parametrize(
     ("change", "why"),
     [
@@ -197,12 +198,15 @@ async def test_an_announcement_naming_another_projects_work_takes_no_grant(
         ({"project_id": "elsewhere"}, "it is addressed to another project"),
         ({"recipient": "sentinel"}, "it is addressed to another role"),
         ({"payload": {}}, "it is not a command for work"),
+        ({"payload": {"assignment_id": ANOTHER}}, "it names no work"),
+        ({"schema_version": 2}, "it is of schema version 2, not 1"),
+        ({"message_id": ANOTHER}, "its envelope names another message than its entry does"),
+        ({"entry": ANOTHER}, "its envelope names another message than its entry does"),
         (
-            {"payload": {"assignment_id": "01a2e9a4-0000-7000-8000-000000000000"}},
-            "it names no work",
+            {"entry": ANOTHER, "message_id": ANOTHER},
+            "it is not the command that announced this work",
         ),
-        ({"message_id": "another"}, "it is not the command that announced this work"),
-        ({"of": "sentinel"}, "it names work of another role"),
+        ({"of": "sentinel", "recipient": "qa"}, "it names work of another role"),
     ],
 )
 async def test_only_the_command_that_announced_this_roles_work_is_carried_out(
@@ -211,12 +215,15 @@ async def test_only_the_command_that_announced_this_roles_work_is_carried_out(
     change: dict[str, Any],
     why: str,
 ) -> None:
-    """S5-S1-1.4: an event, or a command addressed elsewhere, or one that is not the
-    command stored with the work it names, takes no grant, whatever work it names."""
+    """S5-S1-1.4 and 2.4: from the command the outbox holds, one thing changed. An event,
+    a command addressed elsewhere or of another version, one whose two identities
+    disagree, or one that is not the command stored with the work it names, takes no
+    grant, whatever work it names."""
     await broker.delete(served.streams.key(STREAM))
+    change = dict(change)
     owed = await served.owed(change.pop("of", "qa"))
-    message = uuid.uuid7() if change.pop("message_id", None) else owed["command_message_id"]
-    await put(broker, served, STREAM, message, command_for(owed, recipient="qa") | change)
+    entry = change.pop("entry", owed["command_message_id"])
+    await put(broker, served, STREAM, entry, await command_for(served, owed, **change))
     worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
 
     assert await worker.serve_once(served.streams, PROJECT) == [f"dead-lettered: {why}"]
@@ -481,7 +488,9 @@ async def test_failures_of_one_entry_at_the_same_moment_are_counted_one_at_a_tim
             "s",
             "qa",
             "1-0",
+            failure_id=uuid.uuid7(),
             grant_id=None,
+            grant_proposed=None,
             worker_id=worker_id,
             why="it raised",
             fields=[],
@@ -553,7 +562,8 @@ async def test_a_routed_refusal_whose_acknowledgement_was_lost_is_no_handling_fa
     """S5-S1-1.5."""
     await broker.delete(served.streams.key(STREAM))
     owed = await served.owed("qa")
-    await put(broker, served, STREAM, owed["command_message_id"], command_for(owed, payload={}))
+    command = await command_for(served, owed, payload={})
+    await put(broker, served, STREAM, owed["command_message_id"], command)
     worker = await served.worker("qa", Reviewer())
     acknowledge = served.streams.acknowledge
 
@@ -660,3 +670,202 @@ async def test_a_handler_failing_after_its_grant_was_taken_over_leaves_the_new_o
     assert now["state"] == "granted" and [now["grant_id"]] == taken
     assert await holder.carry_out(now) == "applied"
     assert owed["assignment_id"] == now["assignment_id"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_a_failure_whose_record_was_not_seen_written_is_written_again_as_itself(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
+) -> None:
+    """S5-S1-2.1: the third failure's record is rolled back, or commits with its reply
+    lost. The worker writes it again, as the same failure, before handling anything
+    else: three failures, one burial, one event."""
+    worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
+    worker._invocations = Broken(worker._invocations, "last_problem")  # type: ignore[assignment]
+    await worker.serve_once(served.streams, PROJECT)
+    await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+    real = DeadLetters.failed
+
+    async def unseen(*arguments: Any, **named: Any) -> str | None:
+        if committed:
+            await real(*arguments, **named)
+        raise ConnectionError("the database did not answer")
+
+    monkeypatch.setattr(DeadLetters, "failed", unseen)
+    with pytest.raises(ConnectionError):
+        await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+    monkeypatch.setattr(DeadLetters, "failed", real)
+
+    await worker.settle()
+
+    assert len(await rows(served, "SELECT * FROM handling_failures")) == 3
+    assert len(await rows(served, "SELECT * FROM dead_letters")) == 1
+    assert len(await events(served, "delivery.dead_lettered")) == 1
+    assert await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0) == [
+        "dead-lettered already"
+    ]
+    assert await pending(broker, served) == 0
+
+
+async def test_a_grant_owed_back_is_given_back_without_reading_any_stream(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S1-2.2: the worker's loop finishes what a failure left whether or not its
+    Redis may be read. The worker that failed stays alive; another finishes the work."""
+    first = await served.worker("qa", Reviewer())
+    first._invocations = Broken(first._invocations, "last_problem")  # type: ignore[assignment]
+    real = served.world.claims.give_back
+    failing = [True]
+
+    async def give_back(*arguments: Any, **named: Any) -> uuid.UUID | None:
+        if failing:
+            failing.pop()
+            raise ConnectionError("the database did not answer")
+        return await real(*arguments, **named)
+
+    first._claims = Broken(first._claims, "nothing")  # type: ignore[assignment]
+    first._claims._real.give_back = give_back  # type: ignore[attr-defined]
+    await first.serve_once(served.streams, PROJECT)
+    assert (await served.owed("qa"))["state"] == "granted"
+
+    await first.settle()  # as the loop does, with no stream read
+
+    assert (await served.owed("qa"))["state"] == "wanted"
+    provider = Reviewer(NOTHING_FOUND)
+    second = await served.worker("qa", provider)
+    assert await second.serve_once(served.streams, PROJECT, abandoned_after_ms=0) == ["applied"]
+    assert len(provider.asked) == 1
+
+
+async def test_an_entry_that_failed_often_enough_and_was_never_buried_is_buried_when_read(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+) -> None:
+    """S5-S1-2.3: what an earlier build could leave: three failures and no burial. The
+    entry is buried from the fields Redis still holds, and the work is done from its
+    fresh announcement."""
+    (entry,) = await served.streams.read(STREAM, group="qa", consumer="gone")
+    async with served.world.database.connection() as connection:
+        for attempt in range(3):
+            await connection.execute(
+                "INSERT INTO handling_failures (failure_id, stream, consumer_group, entry_id, "
+                "worker_id, why) VALUES (%s, %s, 'qa', %s, %s, %s)",
+                (
+                    uuid.uuid7(),
+                    served.streams.key(STREAM),
+                    entry.entry_id,
+                    uuid.uuid7(),
+                    f"failure {attempt}",
+                ),
+            )
+    provider = Reviewer(NOTHING_FOUND)
+    worker = await served.worker("qa", provider)
+
+    assert await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0) == [
+        "dead-lettered: its handling failed 3 times: failure 2"
+    ]
+    (letter,) = await rows(served, "SELECT fields FROM dead_letters")
+    assert letter["fields"] == list(entry.fields)
+    assert provider.asked == []
+    await announce_again(served)
+    assert await worker.serve_once(served.streams, PROJECT) == ["applied"]
+
+
+async def test_an_entry_set_aside_for_a_field_that_is_not_text_still_names_its_message(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+) -> None:
+    """S5-S1-2.5."""
+    await broker.delete(served.streams.key(STREAM))
+    message_id = uuid.uuid7()
+    await broker.xadd(
+        served.streams.key(STREAM), {"message_id": str(message_id), "envelope": b"\xff{"}
+    )
+    worker = await served.worker("qa", Reviewer())
+
+    (left,) = await worker.serve_once(served.streams, PROJECT)
+
+    assert left.startswith("dead-lettered: it cannot be read: it is not UTF-8")
+    (letter,) = await rows(served, "SELECT message_id FROM dead_letters")
+    assert letter["message_id"] == message_id
+    (event,) = await events(served, "delivery.dead_lettered")
+    assert event["message_id"] == str(message_id)
+
+
+async def test_a_failure_names_the_grant_found_and_apart_from_it_the_identity_proposed(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S1-2.6: asking again answered with the grant already held, and the answer was
+    lost. The failure names the grant that was found and given back, and keeps the
+    identity proposed for the claim apart."""
+    worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
+    session = served.sessions[-1]
+    owed = await served.owed("qa")
+    held = await served.world.claims.claim(
+        session.principal, owed["assignment_id"], session.worker_id
+    )
+    worker._claims = Broken(worker._claims, "claim", after=True)  # type: ignore[assignment]
+
+    await worker.serve_once(served.streams, PROJECT)
+
+    (failure,) = await rows(served, "SELECT grant_id, grant_proposed FROM handling_failures")
+    assert failure["grant_id"] == held
+    assert failure["grant_proposed"] not in (None, held)
+
+
+async def test_a_reclaim_from_a_consumer_whose_name_is_not_text_goes_on(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+) -> None:
+    """The reservation of the second review: another client held the entry under a name
+    that is not text. Its name is kept escaped, and the entry is handled."""
+    key = served.streams.key(STREAM)
+    await served.streams.read(STREAM, group="qa", consumer="nobody-yet")  # makes the group
+    await announce_again(served)
+    await broker.xreadgroup("qa", b"\xff", {key: ">"})
+    provider = Reviewer(NOTHING_FOUND)
+    worker = await served.worker("qa", provider)
+
+    left = await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+
+    assert "applied" in left
+    previous = {event["previous_consumer"] for event in await events(served, "delivery.reclaimed")}
+    assert "\\xff" in previous
+
+
+async def test_a_grant_owed_back_is_given_back_before_the_next_entry_of_the_same_batch(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S5-S1-2.2: a failure whose give-back did not go through, and another entry behind
+    it in the batch. The grant is given back before that entry is taken up."""
+    await broker.xadd(served.streams.key(STREAM), {"message_id": b"\xff", "envelope": b"{}"})
+    worker = await served.worker("qa", Reviewer())
+    worker._invocations = Broken(worker._invocations, "last_problem")  # type: ignore[assignment]
+    real = served.world.claims.give_back
+    failing = [True]
+
+    async def give_back(*arguments: Any, **named: Any) -> uuid.UUID | None:
+        if failing:
+            failing.pop()
+            raise ConnectionError("the database did not answer")
+        return await real(*arguments, **named)
+
+    worker._claims = Broken(worker._claims, "nothing")  # type: ignore[assignment]
+    worker._claims._real.give_back = give_back  # type: ignore[attr-defined]
+    seen: list[str] = []
+    bury = DeadLetters.bury
+
+    async def seeing(*arguments: Any, **named: Any) -> bool:
+        seen.append((await served.owed("qa"))["state"])
+        return await bury(*arguments, **named)
+
+    monkeypatch.setattr(DeadLetters, "bury", seeing)
+
+    left = await worker.serve_once(served.streams, PROJECT)
+
+    assert left[0].startswith("failed:") and left[1].startswith("dead-lettered:")
+    assert seen == ["wanted"]
