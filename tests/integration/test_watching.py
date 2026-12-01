@@ -216,7 +216,10 @@ async def test_the_tokens_view_and_costs_are_the_live_account_with_estimates_sai
         assert costs["estimated_by_relay"] == [
             {"price_table": "2026-11", "usd": "0.28", "calls": 1}
         ]
-        assert "charged by the provider: 0.3 USD over 1 call(s)" in text
+        assert (
+            "reported by the provider, at API prices (on a subscription, not a bill): 0.3 USD over 1 call(s)"
+            in text
+        )
         assert "estimated by Relay (an estimate, price table 2026-11): 0.28 USD" in text
         assert "cache written unknown" in text
         assert desk.read("costs", "F1")["calls"] == 1

@@ -30,6 +30,16 @@ COUNTED = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_to
 UNKNOWN = "unknown"
 
 
+# How the provider's per-call figure is labelled wherever it is shown: what it reports, at
+# API prices. On a subscription it is counted against the plan's limits and is not a bill;
+# Relay cannot see a bill (S4-S4-3.8, D-20).
+LABEL = "reported by the provider, at API prices (on a subscription, not a bill)"
+PROVIDER_FIGURE = (
+    "the provider's own report of each call, at API prices: on a subscription it counts "
+    "against the plan's limits and is not a bill; Relay sees no bill"
+)
+
+
 def _usd(amount: Decimal) -> str:
     # To a hundred-millionth of a dollar: what a provider reports as a binary fraction is
     # not shown with the noise of one.
@@ -80,6 +90,10 @@ def _totals(ended: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             for counted in COUNTED
         },
         "charged_by_the_provider": _charged(ended),
+        # What that figure is: the provider's own report, at API prices. On a subscription
+        # it counts against the plan's limits and is not a bill (S4-S4-3.8, D-20). The key
+        # keeps its name: summaries already frozen are read by it.
+        "what_the_provider_figure_is": PROVIDER_FIGURE,
         # Relay's own, each by the table of prices that made it.
         "estimated_by_relay": [
             {"price_table": table, "usd": _usd(sum(amounts, Decimal(0))), "calls": len(amounts)}
@@ -307,7 +321,7 @@ def _totals_text(totals: Mapping[str, Any], indent: str) -> list[str]:
             if totals["calls_with_no_use_reported"]
             else ""
         ),
-        f"{indent}charged by the provider: {_charged_text(totals['charged_by_the_provider'])}",
+        f"{indent}{LABEL}: {_charged_text(totals['charged_by_the_provider'])}",
     ]
     for estimate in totals["estimated_by_relay"]:
         lines.append(
@@ -485,7 +499,7 @@ def summary_text(frozen: Mapping[str, Any] | None) -> str:
                 else ""
             )
         )
-        lines.append(f"    charged by the provider: {totals['charged_by_the_provider_usd']}")
+        lines.append(f"    {LABEL}: {totals['charged_by_the_provider_usd']}")
         for each in totals["estimated_by_relay"]:
             if each["price_table"] == NOT_ON_RECORD:
                 lines.append(

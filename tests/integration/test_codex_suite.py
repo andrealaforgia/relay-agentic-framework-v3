@@ -225,6 +225,7 @@ def test_a_canonical_agent_is_read_as_it_is_installed_for_codex(tmp_path: Path) 
         find_codex_definition("../evil", [tmp_path])
 
 
+@pytest.mark.real("codex")
 @pytest.mark.skipif(
     os.environ.get("RELAY_REAL_CODEX") != "1", reason="makes a call to the real Codex CLI"
 )

@@ -151,41 +151,66 @@ BILLED_PER_CALL = (
 )
 
 
-def subscription_problem(environ: Any = os.environ) -> str | None:
-    """Why a run with the real providers could be billed beyond the subscriptions, or None:
-    a per-call credential set, or a CLI signed in otherwise than to its subscription."""
+def subscription_problem(
+    providers: Any = ("claude", "codex"), environ: Any = os.environ
+) -> str | None:
+    """Why a run with these real providers could be billed beyond the subscriptions, or
+    None. A credential billed per call set; a CLI not signed in, or signed in otherwise
+    than to its subscription, by its own status command, which has to succeed. And since
+    a subscription can be set to buy usage beyond its plan, which no CLI says, nothing is
+    run until the person has confirmed that it is not (`RELAY_WITHIN_SUBSCRIPTIONS=1`):
+    only then does reaching a plan's limit stop the run (S4-S4-3.2)."""
     billed = [name for name in BILLED_PER_CALL if environ.get(name)]
     if billed:
         return f"a credential billed per call is set: {', '.join(billed)}"
+    if environ.get("RELAY_WITHIN_SUBSCRIPTIONS") != "1":
+        return (
+            "nobody has confirmed that the subscriptions buy no usage beyond their plans "
+            "(extra usage on claude.ai, credits on ChatGPT): set RELAY_WITHIN_SUBSCRIPTIONS=1 "
+            "once they are confirmed off"
+        )
     import json as _json
 
-    try:
-        claude = subprocess.run(
-            ["claude", "auth", "status"], capture_output=True, text=True, timeout=30, check=False
-        )
-        said = _json.loads(claude.stdout or "{}")
-    except OSError, subprocess.TimeoutExpired, ValueError:
-        said = {}
-    if said.get("authMethod") != "claude.ai" or said.get("apiProvider") != "firstParty":
-        return "the Claude CLI is not signed in with a claude.ai subscription"
-    if environ.get("RELAY_REAL_CODEX") == "1":
+    if "claude" in providers:
+        try:
+            claude = subprocess.run(
+                ["claude", "auth", "status"], capture_output=True, text=True, timeout=30,
+                check=False, env=dict(environ),
+            )  # fmt: skip
+            said = _json.loads(claude.stdout or "{}") if claude.returncode == 0 else {}
+        except OSError, subprocess.TimeoutExpired, ValueError:
+            said = {}
+        if not (
+            said.get("loggedIn") is True
+            and said.get("authMethod") == "claude.ai"
+            and said.get("apiProvider") == "firstParty"
+        ):
+            return "the Claude CLI is not signed in with a claude.ai subscription"
+    if "codex" in providers:
         try:
             codex = subprocess.run(
                 ["codex", "login", "status"], capture_output=True, text=True, timeout=30,
-                check=False,
+                check=False, env=dict(environ),
             )  # fmt: skip
         except OSError, subprocess.TimeoutExpired:
             return "the Codex CLI could not say how it is signed in"
-        if "Logged in using ChatGPT" not in codex.stdout + codex.stderr:
+        if codex.returncode != 0 or "Logged in using ChatGPT" not in codex.stdout + codex.stderr:
             return "the Codex CLI is not signed in with a ChatGPT plan"
     return None
 
 
 @pytest.fixture(autouse=True)
 def within_the_subscriptions(request: pytest.FixtureRequest) -> None:
-    """Every test that calls the real providers runs only through the subscriptions, or
-    not at all (D-20)."""
-    if not request.node.path.name.endswith("_real.py"):
+    """Every test marked as calling real providers runs only within the subscriptions, or
+    not at all, before anything is launched (D-20, S4-S4-3.1)."""
+    stop_unless_within(request.node)
+
+
+def stop_unless_within(node: Any, environ: Any = os.environ) -> None:
+    """Skip the test before anything is launched if it calls real providers and could
+    then be billed beyond the subscriptions."""
+    marked = node.get_closest_marker("real")
+    if marked is None:
         return
-    if (problem := subscription_problem()) is not None:
+    if (problem := subscription_problem(marked.args, environ)) is not None:
         pytest.skip(f"would not stay within the subscriptions: {problem}")

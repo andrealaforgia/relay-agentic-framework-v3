@@ -194,10 +194,12 @@ async def test_a_conversation_is_turns_of_one_provider_session_each_a_call_on_re
     assert str(one["provider_session"]) == first["session"] == str(two["provider_session"])
     assert one["reply"] == "Turn 1: nothing yet." and one["provider_cost_usd"] == Decimal("0.002")
     assert one["usage"][0]["model"] == MODEL and one["estimated_cost_usd"] is not None
-    assert any("0.002 USD charged by the provider" in each for each in talk.heard)
+    assert any("0.002 USD reported by the provider, at API prices" in each for each in talk.heard)
     # As an amount, and not with the noise of the binary fraction it arrived as.
     noisy = host.Ran("applied", terminal=host.Terminal({"total_cost_usd": 0.0011075000000000002}))
-    assert "0.0011075 USD charged by the provider" in host.cost_line(noisy, talk.launch.prices)
+    assert "0.0011075 USD reported by the provider, at API prices" in host.cost_line(
+        noisy, talk.launch.prices
+    )
     assert any("an estimate, price table" in each for each in talk.heard)
     account = await live_usage(talk.world.database, PROJECT)
     assert account["by_role"]["interpreter"]["calls"] == 2
@@ -461,7 +463,10 @@ async def test_a_resume_that_ends_without_saying_how_is_one_call_and_not_two(tal
     assert three["usage"] and three["continued"] is True
     costs = talk.desk.anyone("costs", "--project", PROJECT).out
     assert "the interpreter: 4 call(s), and 1 whose end is not known" in costs
-    assert "charged by the provider: 0.014 USD over 4 call(s)" in costs
+    assert (
+        "reported by the provider, at API prices (on a subscription, not a bill): 0.014 USD over 4 call(s)"
+        in costs
+    )
 
 
 def test_only_the_whole_of_the_providers_refusal_is_a_refusal() -> None:
@@ -930,7 +935,7 @@ def test_relay_session_is_a_conversation_with_a_person_at_a_terminal(talk: Talk)
     assert ran.code == 0, ran.printed
     assert "it decides nothing" in ran.shown and ran.shown.count("you: ") == 2
     assert "Nothing\\x1b[2J yet." in ran.printed and "\x1b[2J" not in ran.printed
-    assert "0.002 USD charged by the provider" in ran.printed
+    assert "0.002 USD reported by the provider, at API prices" in ran.printed
     assert "ended after 1 turn(s)" in ran.printed
     [launched] = talk.launched()
     assert launched["told"].endswith("where are we?") and flag(launched["argv"], "--model") == MODEL
@@ -982,8 +987,9 @@ async def test_a_feature_is_started_from_an_analysis_only_by_the_person_naming_i
     assert await world.column("SELECT problem FROM features") == ["VAT is added twice on export."]
 
 
+@pytest.mark.real("claude")
 @pytest.mark.skipif(
-    os.environ.get("RELAY_REAL_CLAUDE") != "1", reason="makes paid calls to the real CLI"
+    os.environ.get("RELAY_REAL_CLAUDE") != "1", reason="calls the real CLI: set RELAY_REAL_CLAUDE=1"
 )
 async def test_the_real_cli_holds_a_conversation_through_relays_server(talk: Talk) -> None:
     """Opt-in, paid, on the cheapest model. What step 4 rests on, against the real CLI:

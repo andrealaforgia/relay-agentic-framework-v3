@@ -30,10 +30,13 @@ from tests.integration.completion_world import CompletionWorld
 from tests.integration.test_processes import Running
 from tests.integration.test_smoke_cli import PASSPHRASE, Operator
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAY_REAL_CLAUDE") != "1" or os.environ.get("RELAY_REAL_CODEX") != "1",
-    reason="makes paid calls of Claude and Codex: set RELAY_REAL_CLAUDE=1 RELAY_REAL_CODEX=1",
-)
+pytestmark = [
+    pytest.mark.real("claude", "codex"),
+    pytest.mark.skipif(
+        os.environ.get("RELAY_REAL_CLAUDE") != "1" or os.environ.get("RELAY_REAL_CODEX") != "1",
+        reason="makes paid calls of Claude and Codex: set RELAY_REAL_CLAUDE=1 RELAY_REAL_CODEX=1",
+    ),
+]
 
 CLAUDE_AGENTS = Path.home() / ".claude" / "agents"
 CODEX_AGENTS = Path.home() / ".codex" / "agents"
@@ -167,7 +170,11 @@ async def test_a_real_counterpart_reviews_a_real_analysts_roadmap_before_it_reac
                     "SELECT gate_material FROM exchanges WHERE exchange_id = %s", (exchange,)
                 )
             ).fetchone()
-        assert len(rounds) == len(mine), (rounds, mine)
+        # Each reply shown is the reply on record, in order: its round, the revision it was
+        # of, and what it said (S4-S4-3.6).
+        assert [(each["round"], each["roadmap_revision"], each["said"]) for each in mine] == [
+            (each["number"], each["roadmap_revision"], each["disposition"]) for each in rounds
+        ], (mine, rounds)
         # The material `relay show` gave is the material on record for the gate, every word
         # of it: its stories and its decisions among it.
         from relay.application.exchanges import digest_of
@@ -188,6 +195,18 @@ async def test_a_real_counterpart_reviews_a_real_analysts_roadmap_before_it_reac
             assert (
                 review["outstanding"] or review["asked"] or review.get("accepted_other_material")
             ), review
+            # A question shown open is the question on record, as asked.
+            async with database.connection() as connection:
+                open_ = await (
+                    await connection.execute(
+                        "SELECT asked FROM exchange_requests WHERE exchange_id = %s "
+                        "AND state IN ('unanswered', 'answered') ORDER BY request_id",
+                        (exchange,),
+                    )
+                ).fetchall()
+            assert sorted(each["asked"] for each in review["asked"]) == sorted(
+                each["asked"] for each in open_
+            )
         print(operator.sees("costs", "F1"))
         print(operator.sees("watch", "--once"))
     finally:

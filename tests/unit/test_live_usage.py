@@ -151,8 +151,9 @@ def test_a_charge_nobody_reported_is_unknown_and_a_part_of_it_is_said_to_be_a_pa
     reported_as_nothing = account_of([call(usage=[billed("opus")], charged="0")])
 
     assert none_reported["charged_by_the_provider"]["usd"] == UNKNOWN
-    assert "charged by the provider: unknown (it gave a cost for none of 1 call(s))" in shown(
-        none_reported
+    assert (
+        "reported by the provider, at API prices (on a subscription, not a bill): unknown (it gave a cost for none of 1 call(s))"
+        in shown(none_reported)
     )
     assert some_reported["charged_by_the_provider"] == {
         "usd": "0.1",
@@ -163,7 +164,10 @@ def test_a_charge_nobody_reported_is_unknown_and_a_part_of_it_is_said_to_be_a_pa
         some_reported
     )
     assert reported_as_nothing["charged_by_the_provider"]["usd"] == "0"
-    assert "charged by the provider: 0 USD over 1 call(s)" in shown(reported_as_nothing)
+    assert (
+        "reported by the provider, at API prices (on a subscription, not a bill): 0 USD over 1 call(s)"
+        in shown(reported_as_nothing)
+    )
 
 
 def test_a_launch_that_never_happened_is_said_in_text_as_it_is_in_json() -> None:
@@ -383,7 +387,10 @@ def test_a_frozen_account_says_the_same_in_text_and_in_json() -> None:
     assert "price table A): 0.04 USD over 1 call(s)" in text
     assert "price table B): 0.08 USD over 1 call(s)" in text
     assert "0.12" not in text and "calls Relay could not estimate: 1" in text
-    assert "cache read 9, cache written 0" in text and "charged by the provider: 0.13" in text
+    assert (
+        "cache read 9, cache written 0" in text
+        and "reported by the provider, at API prices (on a subscription, not a bill): 0.13" in text
+    )
     assert "calls whose use was not known then: 1" in text
     # What is stored is not changed by being shown.
     assert summary["usage"]["by_role"]["builder"]["estimated_cost_usd"] == "unknown"
@@ -542,3 +549,14 @@ def test_a_claude_call_and_a_codex_call_in_one_account_are_not_added_to_each_oth
     assert account_of([call(usage=[billed("opus")])])["by_provider"] == {
         UNKNOWN: {"calls": 1, "by_model_asked_for": {UNKNOWN: 1}}
     }
+
+
+def test_the_providers_figure_is_said_to_be_a_report_at_api_prices_and_not_a_bill() -> None:
+    """S4-S4-3.8, D-20: on a subscription the figure counts against the plan's limits."""
+    account = account_of([call(usage=[billed("opus")], charged="0.10")])
+
+    assert "not a bill" in account["what_the_provider_figure_is"]
+    assert "reported by the provider, at API prices (on a subscription, not a bill)" in shown(
+        account
+    )
+    assert "charged by the provider" not in shown(account)

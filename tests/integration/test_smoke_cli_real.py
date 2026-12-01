@@ -26,9 +26,13 @@ from tests.integration.completion_world import CompletionWorld
 from tests.integration.test_processes import Running
 from tests.integration.test_smoke_cli import PASSPHRASE, Operator
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAY_REAL_CLAUDE") != "1", reason="makes paid calls: set RELAY_REAL_CLAUDE=1"
-)
+pytestmark = [
+    pytest.mark.real("claude"),
+    pytest.mark.skipif(
+        os.environ.get("RELAY_REAL_CLAUDE") != "1",
+        reason="makes paid calls: set RELAY_REAL_CLAUDE=1",
+    ),
+]
 
 INSTALLED = Path.home() / ".claude" / "agents"
 CANONICAL = sorted(set(DEFAULT_DEFINITIONS.values()))

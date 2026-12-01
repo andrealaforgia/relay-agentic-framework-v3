@@ -2626,3 +2626,88 @@ async def test_the_counterpart_is_told_to_give_only_the_lists_it_is_offered(
     assert "Give verdicts, findings, asks, each a list" in told_second
     assert "verdicts" not in first.asked[0].schema["properties"]
     assert "verdicts" in second.asked[0].schema["properties"]
+
+
+async def test_a_verdict_that_took_effect_is_not_marked_when_its_round_is_later_overtaken(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-3.3: round 2 resolves A and raises B, and its effects are applied; then the
+    basis moves and reconfirmation overtakes the response it owed. A's resolution in
+    round 2 took effect, and is not marked as evidence only."""
+    await reviewing.with_counterpart(rounds=4)
+    await reviewing.propose(STANDARD_RATE)
+    first = await reviewing.owed()
+    await reviewing.reply(first, **challenge("A"))
+    [a] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+    await reviewing.respond(first["round_id"], restate=True,
+                            findings=[{"finding": a, "verdict": "rebutted", "why": "no"}])  # fmt: skip
+    await reviewing.reply(
+        await reviewing.owed(),
+        **{**challenge("B"), "verdicts": [{"finding": a, "verdict": "resolved", "why": "fair"}]},
+    )
+    question = await reviewing.world.ask(None)
+    await reviewing.world.answer(question, "exports are zero-rated")
+    await reviewing.reconfirm()
+    [b] = await reviewing.world.column(
+        "SELECT finding_id::text FROM exchange_findings WHERE state = 'outstanding'"
+    )
+    await reviewing.reply(await reviewing.owed(), disposition="ACCEPT",
+                          verdicts=[{"finding": b, "verdict": "resolved", "why": "now"}])  # fmt: skip
+
+    resolved = {
+        each["claim"]: each for each in (await reviewing.gate())["manifest"]["review"]["resolved"]
+    }
+    [fair] = [each for each in resolved["A"]["what_was_said"] if each.get("why") == "fair"]
+    assert "took_no_effect" not in fair
+
+
+async def test_a_reservation_is_shown_with_its_evidence_and_proposed_resolution(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-3.4."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+
+    await reviewing.reply(
+        await reviewing.owed(), disposition="ACCEPT_WITH_RESERVATIONS",
+        findings=[{"claim": "rounding is unstated", "evidence": "the problem says whole numbers",
+                   "resolution": "ask the Product Owner", "blocking": False}],
+    )  # fmt: skip
+
+    [reservation] = (await reviewing.gate())["manifest"]["review"]["reservations"]
+    assert (reservation["claim"], reservation["evidence"], reservation["proposed"]) == (
+        "rounding is unstated", "the problem says whole numbers", "ask the Product Owner"
+    )  # fmt: skip
+
+
+async def test_a_request_carried_by_the_build_before_recovers_where_it_was_answered(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-3.5: the copy has no answering round, as the build before made it; the request
+    it was carried from has one."""
+    await reviewing.with_counterpart(rounds=2)
+    await reviewing.propose(STANDARD_RATE)
+    first = await reviewing.owed()
+    await reviewing.reply(first, disposition="REQUEST_INFORMATION", asks=["Gross or net?"])
+    [request] = await reviewing.world.column("SELECT request_id::text FROM exchange_requests")
+    await reviewing.respond(first["round_id"], restate=True,
+                            requests=[{"request": request, "answer": "gross"}])  # fmt: skip
+    await reviewing.unavailable()
+    await reviewing.world.decide((await reviewing.gate())["gate_id"], "request_changes", reason="b")
+    [work] = await reviewing.world.column(
+        "SELECT assignment_id FROM assignments WHERE kind IN ('plan', 'revise') "
+        "AND state = 'wanted' ORDER BY created_at DESC LIMIT 1"
+    )
+    await reviewing.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=work,  # type: ignore[arg-type]
+    )  # fmt: skip
+    async with reviewing.db.connection() as connection:
+        await connection.execute(
+            "UPDATE exchange_requests SET answered_in = NULL WHERE inherited_of IS NOT NULL"
+        )
+
+    await reviewing.reply(await reviewing.owed(), disposition="ACCEPT")
+
+    [closed] = (await reviewing.gate())["manifest"]["review"]["answered_and_closed"]
+    assert closed["answered_in"]["round"] == 1

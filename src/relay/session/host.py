@@ -478,7 +478,11 @@ def cost_line(ran: Ran, prices: PriceTable) -> str:
     estimated = None if estimated is None else _amount(estimated)
     return (
         "this turn: "
-        + (f"{charged} USD charged by the provider" if charged is not None else "charge unknown")
+        + (
+            f"{charged} USD reported by the provider, at API prices (on a subscription, not a bill)"
+            if charged is not None
+            else "the provider's figure unknown"
+        )
         + "; "
         + (
             f"{estimated} USD estimated by Relay (an estimate, price table {prices.version})"

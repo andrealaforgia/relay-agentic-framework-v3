@@ -70,6 +70,13 @@ with open(HERE / "script.lock", "w") as lock:
     reply = script[line][given.get(line, 0)]
     given[line] = given.get(line, 0) + 1
     state_file.write_text(json.dumps(given))
+if isinstance(reply, dict) and "__wait_for__" in reply:
+    # Held until the test says to go on: a barrier, outside the script's lock.
+    import time
+
+    while not Path(reply["__wait_for__"]).exists():
+        time.sleep(0.1)
+    reply = reply["reply"]
 if isinstance(reply, dict) and "__files__" in reply:
     for name, content in reply["__files__"].items():
         Path(name).write_text(content)

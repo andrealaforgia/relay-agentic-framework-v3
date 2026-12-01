@@ -441,7 +441,10 @@ async def _review(
             "SELECT q.request_id, q.asked, q.answer, q.history, a.number AS answered_in, "
             "a.exchange_id AS answered_in_review, c.number AS closed_in, "
             "c.exchange_id AS closed_in_review FROM exchange_requests q "
-            "LEFT JOIN exchange_rounds a ON a.round_id = q.answered_in "
+            # Carried by the build before without where it was answered: where the request
+            # it was carried from was answered (S4-S4-3.5).
+            "LEFT JOIN exchange_requests o ON o.request_id = q.inherited_of "
+            "LEFT JOIN exchange_rounds a ON a.round_id = coalesce(q.answered_in, o.answered_in) "
             "LEFT JOIN exchange_rounds c ON c.round_id = q.closed_in "
             "WHERE q.exchange_id = %s AND q.state = 'closed' ORDER BY q.request_id",
             (exchange["exchange_id"],),
@@ -492,8 +495,14 @@ async def _review(
             for each in findings
             if each["state"] == "outstanding"
         ],
+        # Why each reservation was raised and what change it suggests (S4-S4-3.4).
         "reservations": [
-            {"finding": str(each["finding_id"]), "claim": each["claim"]}
+            {
+                "finding": str(each["finding_id"]),
+                "claim": each["claim"],
+                "evidence": each["evidence"],
+                "proposed": each["resolution"],
+            }
             for each in findings
             if each["state"] == "reservation"
         ],
@@ -1367,7 +1376,7 @@ async def _what_was_said(
             "WITH RECURSIVE chain AS (SELECT exchange_id, inherits_from FROM exchanges "
             "WHERE exchange_id = %s UNION ALL SELECT e.exchange_id, e.inherits_from "
             "FROM exchanges e JOIN chain c ON e.exchange_id = c.inherits_from) "
-            "SELECT r.exchange_id, r.number, r.state, r.reply, r.response FROM exchange_rounds r "
+            "SELECT r.exchange_id, r.number, r.late_reply, r.reply, r.response FROM exchange_rounds r "
             "JOIN chain USING (exchange_id) WHERE r.number >= 1 ORDER BY r.issued_at",
             (exchange["exchange_id"],),
         )
@@ -1375,7 +1384,9 @@ async def _what_was_said(
     history: list[dict[str, Any]] = []
     for turn in said:
         where = {"review": str(turn["exchange_id"]), "round": turn["number"]}
-        kept_only = turn["state"] == "abandoned"
+        # Kept as evidence when it arrived, and applied to nothing: a reply that took effect
+        # is never kept so, whatever later happened to its round (S4-S4-3.3).
+        kept_only = turn["late_reply"] is not None
         for verdict in (turn["reply"] or {}).get("verdicts", []):
             if isinstance(verdict, dict) and str(verdict.get("finding")) in lineage:
                 history.append(

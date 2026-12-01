@@ -39,6 +39,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: needs the real PostgreSQL and Redis from compose.yaml",
+    "real(*providers): calls these real providers' CLIs; runs only within the subscriptions (D-20)",
 ]
 
 [tool.mypy]

@@ -28,9 +28,13 @@ from tests.integration.fixtures import PRODUCT_OWNER
 from tests.integration.test_workers_deliver import Delivering
 from tests.integration.trunk_world import PROJECT
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAY_REAL_CLAUDE") != "1", reason="makes paid calls: set RELAY_REAL_CLAUDE=1"
-)
+pytestmark = [
+    pytest.mark.real("claude"),
+    pytest.mark.skipif(
+        os.environ.get("RELAY_REAL_CLAUDE") != "1",
+        reason="makes paid calls: set RELAY_REAL_CLAUDE=1",
+    ),
+]
 
 MODEL = "claude-haiku-5-5"
 INSTALLED = Path.home() / ".claude" / "agents"

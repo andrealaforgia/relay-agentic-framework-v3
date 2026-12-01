@@ -12,9 +12,13 @@ import pytest
 
 from relay.providers.boundary_suite import run_suite
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RELAY_REAL_CLAUDE") != "1", reason="makes paid calls: set RELAY_REAL_CLAUDE=1"
-)
+pytestmark = [
+    pytest.mark.real("claude"),
+    pytest.mark.skipif(
+        os.environ.get("RELAY_REAL_CLAUDE") != "1",
+        reason="makes paid calls: set RELAY_REAL_CLAUDE=1",
+    ),
+]
 
 
 @pytest.mark.timeout(600)

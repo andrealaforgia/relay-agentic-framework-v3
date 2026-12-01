@@ -75,8 +75,12 @@ async def test_a_dispute_reaches_its_gate_across_a_restart_of_every_process(
     world = running.world
     # The Analyst: a proposal, and a rebuttal naming the finding it is shown.
     # The response's briefing has the roadmap's words in it too: its own come first.
+    go_on = tmp_path / "the-analyst-may-answer"
     script = {
-        "was reviewed by an independent counterpart": [REBUTTED],
+        # Held before it answers, until the first counterpart has been stopped (S4-S4-3.7).
+        "was reviewed by an independent counterpart": [
+            {"__wait_for__": str(go_on), "reply": REBUTTED}
+        ],
         **json.loads((running.cli / "script.json").read_text()),
         "You propose the roadmap": [proposing(S1)],
     }
@@ -140,6 +144,7 @@ async def test_a_dispute_reaches_its_gate_across_a_restart_of_every_process(
     first_counterpart.terminate()
     first_counterpart.wait(timeout=20)
     [gone] = await world.column("SELECT worker_id FROM workers WHERE role = 'counterpart'")
+    go_on.touch()  # the Analyst may answer now
     await until(running, "SELECT state FROM exchange_rounds WHERE number = 1", "responded", 240)
     # At the restart: the rebuttal durable, round 2 owed, and no gate.
     assert await world.column("SELECT state FROM exchange_rounds WHERE number = 2") == ["owed"]
