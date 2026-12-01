@@ -6,6 +6,9 @@ work waits between them on the database's clock. A person's retry buys exactly o
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,6 +35,8 @@ from tests.integration.test_invocations import (  # noqa: F401 - the fixture
     said,
 )
 from tests.integration.trunk_world import PROJECT
+
+MIGRATIONS = Path(__file__).parents[2] / "src" / "relay" / "persistence" / "migrations"
 
 
 def throttled() -> ProviderResult:
@@ -301,3 +306,220 @@ async def test_throttled_calls_are_not_among_the_three_after_which_a_person_is_a
     await elapse(calling)
     await calling.invocations.record(await calling.admitted(worker), errored)
     assert (await waiting(calling))["parked"] == "3 calls gave nothing that could be used"
+
+
+async def retried(on: Calling) -> Any:
+    """Eight throttles, a park, and a person's retry: the work is the retry's to make."""
+    worker, parked = await parked_after_eight(on)
+    await on.invocations.decide(on.person(parked, "retry"))
+    await elapse(on)
+    return worker, parked
+
+
+async def test_a_retry_spent_on_a_result_the_work_moved_past_is_parked_again(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.1: the one call returns a valid reply, and what it was about changes
+    before it is applied. The work is not released for another call."""
+    worker, _ = await retried(calling)
+    again = await calling.admitted(worker)
+    await calling.invocations.record(again, said(), retained=KEPT)
+    await calling.world.answer(await calling.world.ask("S1"))
+    await calling.world.reconfirm_everything()
+
+    assert await calling.invocations.apply(again, worker) == "overtaken"
+
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+    with pytest.raises(ActionRefused, match="parked"):
+        await calling.claimed(worker)
+
+
+async def test_a_retry_whose_worker_was_stopped_before_launching_keeps_its_one_call(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.1: stopped after admission and before launch, which spends nothing. The
+    next admission is the retry's call still, and if it gives nothing the work is parked
+    again: one launch for the retry."""
+    worker, parked = await retried(calling)
+    stopped = ProviderResult(Outcome.NOT_STARTED, reason=STOPPED_BEFORE_THE_CALL)
+    await calling.invocations.record(await calling.admitted(worker), stopped)
+    other = await calling.worker()
+
+    again = await calling.admitted(other)
+    await calling.invocations.record(again, throttled())
+
+    [retry_of] = await calling.world.column(
+        f"SELECT retry_of FROM invocations WHERE invocation_id = '{again}'"
+    )
+    assert retry_of == parked
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+
+
+async def test_a_late_throttle_of_a_call_set_aside_leaves_it_set_aside(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.2: the call's end was not known, the person set it aside, and then the
+    provider's refusal arrives. It is kept, and nothing is taken up again."""
+    first = await calling.worker()
+    lost = await calling.admitted(first)
+    await first.stop()
+    await calling.invocations.recover(PROJECT)
+    await calling.invocations.decide(calling.person(lost, "set_aside"))
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+
+    assert await calling.invocations.record(lost, limited("rejected", float(resets))) == (
+        "throttled"
+    )
+
+    now = await waiting(calling)
+    assert now["parked"] is not None and now["not_before"] is None
+    await elapse(calling)
+    with pytest.raises(ActionRefused, match="parked"):
+        await calling.claimed(await calling.worker())
+    assert await calling.world.column("SELECT limits IS NOT NULL FROM invocations") == [True]
+
+
+async def test_a_late_never_launched_retry_leaves_one_item_for_its_call(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.3: the retry's call is uncertain, and a person is asked about it; then
+    it is found never to have launched. One open item for it, whatever follows."""
+    worker, _ = await retried(calling)
+    again = await calling.admitted(worker)
+    await worker.stop()
+    await calling.invocations.recover(PROJECT)
+
+    await calling.invocations.record(again, NOT_STARTED)
+
+    assert await calling.world.column(
+        f"SELECT count(*) FROM inbox_items WHERE invocation_id = '{again}' AND state = 'open'"
+    ) == [1]
+
+
+async def test_a_retry_admitted_before_retry_of_was_kept_is_found_by_the_upgrade(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.4: the statement 0039 runs on calls admitted by the build before it."""
+    worker, _ = await retried(calling)
+    again = await calling.admitted(worker)
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE invocations SET retry_of = NULL")
+        migration = (MIGRATIONS / "0039_calls_that_give_nothing.sql").read_text()
+        [backfill] = [each for each in migration.split(";") if "SET retry_of" in each]
+        await connection.execute(backfill)
+    await calling.invocations.record(again, said(), retained=KEPT)
+    calling.applying.settling_refused.append("the contract names no observation")
+
+    assert await calling.invocations.apply(again, worker) == "rejected"
+
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+    assert len(await calling.states()) == CALLS_THAT_GIVE_NOTHING + 1
+
+
+def limited(status: str, resets_at: float) -> ProviderResult:
+    return replace(
+        throttled(),
+        limits=({"status": status, "rateLimitType": "five_hour", "resetsAt": resets_at},),
+    )
+
+
+async def test_a_refusal_whose_window_resets_later_is_waited_out_to_then(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-1.5: the provider said which window refused the run, and when it resets."""
+    worker = await calling.worker()
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+
+    await calling.invocations.record(
+        await calling.admitted(worker), limited("rejected", float(resets))
+    )
+
+    now = await waiting(calling)
+    assert 7190 <= now["waits"] <= 7210
+    assert now["waiting_because"].endswith("(the provider's window resets then)")
+
+
+async def test_a_window_the_provider_allowed_puts_no_wait_beyond_the_usual(
+    calling: Calling,  # noqa: F811
+) -> None:
+    worker = await calling.worker()
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+
+    await calling.invocations.record(
+        await calling.admitted(worker), limited("allowed", float(resets))
+    )
+
+    assert 29 <= (await waiting(calling))["waits"] <= 31
+
+
+async def test_a_park_carries_the_reset_so_a_retry_does_not_launch_into_a_shut_window(
+    calling: Calling,  # noqa: F811
+) -> None:
+    worker = await calling.worker()
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+    for each in range(CALLS_THAT_GIVE_NOTHING):
+        await elapse(calling)
+        invocation = await calling.admitted(worker)
+        last = each == CALLS_THAT_GIVE_NOTHING - 1
+        await calling.invocations.record(
+            invocation, limited("rejected", float(resets)) if last else throttled()
+        )
+    await calling.invocations.decide(calling.person(invocation, "retry"))
+
+    with pytest.raises(ActionRefused, match="waits until"):
+        await calling.claimed(worker)
+
+
+async def test_a_wait_that_commits_during_a_publication_comes_after_it(
+    calling: Calling,  # noqa: F811
+    broker: redis.Redis,
+    namespace: str,
+) -> None:
+    """S5-S2A-1.8: the publisher has chosen the work's command and is about to append it
+    when a throttle is recorded for the work. The throttle waits for the publication, so
+    nothing is published after the wait has committed."""
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE outbox SET published_at = now() WHERE message_id NOT IN "
+            "(SELECT command_message_id FROM assignments WHERE kind = 'build')"
+        )
+        await connection.execute(
+            "UPDATE outbox SET published_at = NULL WHERE message_id IN "
+            "(SELECT command_message_id FROM assignments WHERE kind = 'build')"
+        )
+    appending, go_on = asyncio.Event(), asyncio.Event()
+
+    class Held(Streams):
+        async def append(self, *arguments: Any) -> None:
+            appending.set()
+            await go_on.wait()
+            await super().append(*arguments)
+
+    publisher = OutboxPublisher(calling.world.database, Held(broker, prefix=namespace))
+    publishing = asyncio.create_task(publisher.publish_pending())
+    await appending.wait()
+
+    recording = asyncio.create_task(calling.invocations.record(invocation, throttled()))
+    await asyncio.sleep(0.5)
+    assert not recording.done()  # held by the publication
+
+    go_on.set()
+    assert await publishing == 1
+    assert await recording == "throttled"
+    async with calling.world.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT o.published_at < (SELECT ended_at FROM invocations) AS before "
+                "FROM outbox o JOIN assignments a ON a.command_message_id = o.message_id "
+                "WHERE a.kind = 'build'"
+            )
+        ).fetchone()
+    assert row is not None and row["before"]

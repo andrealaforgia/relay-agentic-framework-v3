@@ -224,6 +224,9 @@ async def test_a_notice_of_limits_in_a_run_that_succeeded_or_was_cut_off_changes
 
     assert succeeded.outcome is Outcome.RETURNED
     assert cut_off.outcome is Outcome.UNCERTAIN
+    # Kept as evidence, whatever the end (S5-S2A-1.5).
+    for each in (succeeded, cut_off):
+        assert [limit["status"] for limit in each.limits] == ["allowed"]
 
 
 async def test_a_stream_that_ends_without_a_terminal_event_is_uncertain(tmp_path: Path) -> None:

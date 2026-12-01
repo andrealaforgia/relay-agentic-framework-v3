@@ -138,7 +138,16 @@ class Terminal:
         )
 
 
-Event = Started | ToolCall | ToolOutcome | Said | Terminal
+@dataclass(frozen=True)
+class Limit:
+    """What the provider said of its limits during a run, as it said it: which window,
+    whether it allowed or refused, and when it resets. Evidence, and what a definite
+    refusal for the rate limit is waited out by."""
+
+    info: dict[str, Any]
+
+
+Event = Started | ToolCall | ToolOutcome | Said | Terminal | Limit
 
 
 def read_stream(lines: Iterable[str]) -> list[Event]:
@@ -155,6 +164,9 @@ def read_line(line: str) -> list[Event]:
     kind = event.get("type")
     if kind == "result":
         return [Terminal(event)]
+    if kind == "rate_limit_event":
+        info = event.get("rate_limit_info")
+        return [Limit(info if isinstance(info, dict) else {})]
     if kind == "system" and event.get("subtype") == "init":
         return [
             Started(

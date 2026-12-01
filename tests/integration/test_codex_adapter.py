@@ -427,6 +427,7 @@ async def test_a_working_directory_that_cannot_be_made_is_nothing_launched(
         ("unexpected status 429 Too Many Requests", True),
         ("The service is overloaded, please try again", True),
         ("rate-limited", True),
+        ("The '429' model is not supported when using Codex with a ChatGPT account.", False),
         (None, False),
     ],
 )

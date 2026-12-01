@@ -352,6 +352,12 @@ class Invocations:
             retry_of = (
                 latest["invocation_id"]
                 if latest is not None and latest["retry_authorised_by"] is not None
+                # One that its worker was stopped before launching spent nothing of the
+                # authority it was admitted under: the next carries it (S5-S2A-1.1).
+                else latest["retry_of"]
+                if latest is not None
+                and latest["state"] == "not_started"
+                and not _gave_nothing(latest["state"], latest["reason"])
                 else None
             )
             admitted_on = {**stands, "grant_id": str(grant_id), "attempt": attempt}
@@ -500,7 +506,7 @@ class Invocations:
                 "UPDATE invocations SET state = %s, reason = %s, envelope = %s, reply = %s, "
                 "retained = %s, usage = %s, provider_cost_usd = %s, estimated_cost_usd = %s, "
                 "price_table = %s, retry_authorised_by = NULL, applied_under = %s, "
-                "ended_at = clock_timestamp() WHERE invocation_id = %s",
+                "limits = %s, ended_at = clock_timestamp() WHERE invocation_id = %s",
                 (
                     state,
                     reason,
@@ -520,6 +526,7 @@ class Invocations:
                     estimated,
                     self._prices.version if estimated is not None else None,
                     adopted_under,
+                    Jsonb([dict(each) for each in result.limits]) if result.limits else None,
                     invocation_id,
                 ),
             )
@@ -531,6 +538,9 @@ class Invocations:
                 # authorises nothing: the person's decision about the park stands
                 # (S4-3.6, S4-S3B-2.2).
                 and not (state == "not_started" and assignment["kind"] == "counterpart")
+                # A call that gave nothing changes nothing a person has decided: work
+                # they set aside stays set aside (S5-S2A-1.2).
+                and (state == "returned" or await _asked_about(connection, invocation_id))
             ):
                 # The result is known after all: the work is no longer waiting on a
                 # person, and if nobody has taken it up since, it is this call's again.
@@ -547,7 +557,17 @@ class Invocations:
                         assignment["assignment_id"],
                     ),
                 )
+            parked_now = await (
+                await connection.execute(
+                    "SELECT parked IS NOT NULL AS parked FROM assignments WHERE assignment_id = %s",
+                    (assignment["assignment_id"],),
+                )
+            ).fetchone()
             if not live:
+                pass
+            elif parked_now is not None and parked_now["parked"] and state != "uncertain":
+                # A person is being asked about this work, or has set it aside: what they
+                # are asked, or decided, stands, and is not asked again (S5-S2A-1.3).
                 pass
             elif _gave_nothing(state, reason) and invocation["retry_of"] is not None:
                 # The one call a person's retry allowed gave nothing: they are asked again,
@@ -561,7 +581,14 @@ class Invocations:
                 # Only for the work as this call left it: a late report of a call whose
                 # grant has gone puts no wait on whoever holds the work now. It counts
                 # among the calls in a row all the same.
-                await _wait_or_park(connection, assignment, invocation, invocation_id, reason)
+                await _wait_or_park(
+                    connection,
+                    assignment,
+                    invocation,
+                    invocation_id,
+                    reason,
+                    _resets(result) if state == "throttled" else None,
+                )
             elif state == "not_started" and assignment["grant_id"] == invocation["grant_id"]:
                 # Its own grant, and nobody else's: the work may have been claimed again
                 # since, by a worker that has not yet been admitted a call of its own.
@@ -1320,6 +1347,17 @@ def _gave_nothing(state: str, reason: str | None) -> bool:
     return state in ("throttled", "errored", "rejected")
 
 
+def _resets(result: ProviderResult) -> float | None:
+    """When the latest window the provider said it refused this run for resets, if it
+    said: a window it allowed puts no wait on anything."""
+    times = [
+        float(each["resetsAt"])
+        for each in result.limits
+        if each.get("status") == "rejected" and isinstance(each.get("resetsAt"), int | float)
+    ]
+    return max(times) if times else None
+
+
 async def _given_nothing_in_a_row(connection: Connection, assignment_id: uuid.UUID) -> int:
     """Calls throttled or never launched, mixed in any order, since the last call that
     ended otherwise: counted over the assignment, across its grants."""
@@ -1343,26 +1381,38 @@ async def _wait_or_park(
     invocation: dict[str, Any],
     invocation_id: uuid.UUID,
     reason: str | None,
+    resets: float | None = None,
 ) -> None:
     """After a call that gave nothing and cost nothing: the work waits before it is
     taken up again, longer each time, and after enough of them a person is asked. Its
     grant is given back either way, so that whoever is alive when the wait is over takes
-    it up."""
+    it up. A refusal whose window the provider said resets at a time is waited out to
+    then at least, and a park carries that time: a person's retry does not launch into
+    a window still shut (S5-S2A-1.5)."""
     in_a_row = await _given_nothing_in_a_row(connection, assignment["assignment_id"])
-    if in_a_row >= CALLS_THAT_GIVE_NOTHING:
+    parking = in_a_row >= CALLS_THAT_GIVE_NOTHING
+    if parking:
         await _park(
             connection,
             assignment,
             invocation_id,
             f"{in_a_row} calls in a row gave nothing: {reason}",
         )
+    wait = 0 if parking else min(FIRST_WAIT_SECONDS * 2 ** (in_a_row - 1), LONGEST_WAIT_SECONDS)
+    if wait or resets is not None:
+        await connection.execute(
+            "UPDATE assignments SET not_before = greatest("
+            "clock_timestamp() + make_interval(secs => %s), to_timestamp(%s)), "
+            "waiting_because = %s WHERE assignment_id = %s",
+            (
+                wait,
+                resets if resets is not None else 0,
+                reason if resets is None else f"{reason} (the provider's window resets then)",
+                assignment["assignment_id"],
+            ),
+        )
+    if parking:
         return
-    wait = min(FIRST_WAIT_SECONDS * 2 ** (in_a_row - 1), LONGEST_WAIT_SECONDS)
-    await connection.execute(
-        "UPDATE assignments SET not_before = clock_timestamp() + make_interval(secs => %s), "
-        "waiting_because = %s WHERE assignment_id = %s",
-        (wait, reason, assignment["assignment_id"]),
-    )
     if assignment["grant_id"] == invocation["grant_id"]:
         await _release(connection, assignment)
 
@@ -1485,6 +1535,11 @@ async def _overtake(
     )
     under = invocation["applied_under"] or invocation["grant_id"]
     if assignment["state"] != "granted" or assignment["grant_id"] != under:
+        return
+    if invocation["retry_of"] is not None:
+        # The one call a person allowed was spent on a result the work had moved past:
+        # they are asked again, and no other call is made in its place (S5-S2A-1.1).
+        await _park(connection, assignment, invocation["invocation_id"], _RETRIED_IN_VAIN)
         return
     if await _calls_made(connection, assignment["assignment_id"]) >= ATTEMPTS_BEFORE_ASKING:
         await _park(

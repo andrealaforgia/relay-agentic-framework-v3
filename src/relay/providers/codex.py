@@ -528,8 +528,11 @@ def launch_identity(arguments_: Sequence[str]) -> list[str]:
 
 # What a failed Codex turn says when it was refused for the rate limit or the service's
 # load. Read from the provider's own words: a failure said otherwise is an ordinary error.
+# A status is read only as a status: a model, a path or a name that happens to be 429 is
+# not one (S5-S2A-1.7).
 _THROTTLED = re.compile(
-    r"rate.?limit|usage limit|too many requests|overloaded|\b429\b", re.IGNORECASE
+    r"rate.?limit|usage limit|too many requests|overloaded|status:? ?429\b|\b429 too many",
+    re.IGNORECASE,
 )
 
 

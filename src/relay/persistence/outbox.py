@@ -60,27 +60,52 @@ class OutboxPublisher:
 
     async def publish_pending(self) -> int:
         published = 0
-        while await self._publish_next():
-            published += 1
+        while (sent := await self._publish_next()) is not None:
+            published += sent
         return published
 
-    async def _publish_next(self) -> bool:
+    async def _publish_next(self) -> int | None:
+        """Publish the first pending message that may go: 1 if it was sent, 0 if it was
+        found held back after all, None if there is nothing to send now."""
         async with self._pool.connection() as connection, connection.transaction():
             # A control plane that has been replaced may be on another Redis than its
             # successor. It appends nothing and marks nothing published: the share lock
             # this takes holds a new term off until the mark has committed.
             await require_term(connection)
+            candidate = await (
+                await connection.execute(
+                    "SELECT position, message_id FROM outbox o "
+                    f"WHERE published_at IS NULL AND NOT EXISTS ({_HELD_BACK}) "
+                    "ORDER BY position LIMIT 1"
+                )
+            ).fetchone()
+            if candidate is None:
+                return None
+            # The work a command announces is locked before the message, in the order
+            # its recorder locks them, and held until the message is marked: a wait
+            # that commits for it comes after this publication, or before it and is
+            # seen here (S5-S2A-1.8).
+            announced = await (
+                await connection.execute(
+                    "SELECT not_before > clock_timestamp() AS waits FROM assignments "
+                    "WHERE command_message_id = %s FOR SHARE",
+                    (candidate["message_id"],),
+                )
+            ).fetchall()
+            if any(each["waits"] for each in announced):
+                return 0
             row = await (
                 await connection.execute(
-                    "SELECT position, message_id, stream, envelope FROM outbox o "
-                    f"WHERE published_at IS NULL AND NOT EXISTS ({_HELD_BACK}) "
-                    "ORDER BY position LIMIT 1 FOR UPDATE OF o SKIP LOCKED"
+                    "SELECT position, message_id, stream, envelope FROM outbox "
+                    "WHERE position = %s AND published_at IS NULL FOR UPDATE SKIP LOCKED",
+                    (candidate["position"],),
                 )
             ).fetchone()
             if row is None:
-                return False
+                # Another publisher has it: this one leaves the rest to the next pass.
+                return None
             await self._streams.append(row["stream"], row["message_id"], row["envelope"])
             await connection.execute(
                 "UPDATE outbox SET published_at = now() WHERE position = %s", (row["position"],)
             )
-            return True
+            return 1

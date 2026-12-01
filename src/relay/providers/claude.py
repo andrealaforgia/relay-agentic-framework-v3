@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from relay.providers.definitions import AgentDefinition
-from relay.providers.stream import Ended, Event, Started, Terminal, read_line
+from relay.providers.stream import Ended, Event, Limit, Started, Terminal, read_line
 
 # The tool the CLI adds for itself when a reply has to satisfy a schema.
 STRUCTURED_OUTPUT = "StructuredOutput"
@@ -113,6 +113,8 @@ class ProviderResult:
     # an outcome. A result with this and no terminal is still a call whose end is not
     # known, whoever brings it and however late.
     partial: Mapping[str, Any] | None = None
+    # What the provider said of its limits during the run, in order (S5-S2A-1.5).
+    limits: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,7 @@ class ClaudeAdapter:
             terminal: Terminal | None = None
             result: ProviderResult | None = None
             reason = ""
+            limits: list[dict[str, Any]] = []
             try:
                 try:
                     async with asyncio.timeout(request.timeout):
@@ -283,6 +286,8 @@ class ClaudeAdapter:
                                     reason = _beyond(event, request)
                                 elif isinstance(event, Terminal):
                                     terminal = event
+                                elif isinstance(event, Limit):
+                                    limits.append(event.info)
                             if terminal is not None or reason:
                                 break
                 except TimeoutError:
@@ -290,7 +295,7 @@ class ClaudeAdapter:
                 if terminal is not None:
                     # Said before the process is waited for: a caller that is cut short
                     # while waiting has the result as it was classified, not the raw event.
-                    result = _classified(terminal, group, started)
+                    result = _classified(terminal, group, started, tuple(limits))
                     if on_result is not None:
                         on_result(result)
                     with contextlib.suppress(TimeoutError):
@@ -310,6 +315,7 @@ class ClaudeAdapter:
                 reason=f"{reason}: {said}" if said else reason,
                 process_group=group,
                 started=started,
+                limits=tuple(limits),
             )
 
     async def _require_flags(self, request: Request) -> None:
@@ -333,7 +339,12 @@ class ClaudeAdapter:
 THROTTLING_STATUSES = (429, 529)
 
 
-def _classified(terminal: Terminal, group: int, started: Started | None) -> ProviderResult:
+def _classified(
+    terminal: Terminal,
+    group: int,
+    started: Started | None,
+    limits: tuple[Mapping[str, Any], ...] = (),
+) -> ProviderResult:
     return ProviderResult(
         Outcome.RETURNED
         if terminal.succeeded
@@ -344,6 +355,7 @@ def _classified(terminal: Terminal, group: int, started: Started | None) -> Prov
         terminal,
         process_group=group,
         started=started,
+        limits=limits,
         # A result from a run that never said what it had is kept, with what it used, and
         # is not a reply.
         unusable=""

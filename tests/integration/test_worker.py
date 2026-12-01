@@ -1118,3 +1118,20 @@ async def test_a_control_plane_started_on_another_redis_while_a_call_is_prepared
         for broker in (the_workers, the_successors):
             await broker.delete(processes._marker(installation))
             await broker.aclose()
+
+
+async def test_a_call_that_could_not_be_set_up_is_one_that_gave_nothing(bench: Bench) -> None:
+    """S5-S2A-1.6: admitted, and failed before launch for want of something the call
+    needed here. It is waited after and counted, unlike a worker being stopped."""
+    provider = Scripted(OSError("no space left for the run's files"))
+    worker = await bench.worker(provider)
+
+    with pytest.raises(OSError):
+        await worker.carry_out(await bench.owed())
+
+    assert await bench.world.column("SELECT reason FROM invocations") == [
+        'the call could not be set up: OSError("no space left for the run\'s files")'
+    ]
+    assert await bench.world.column(
+        "SELECT not_before > clock_timestamp() FROM assignments WHERE kind = 'build'"
+    ) == [True]

@@ -1982,6 +1982,8 @@ async def test_a_late_not_started_gives_the_slot_back_and_authorises_no_call(
     assert await reviewing.world.column("SELECT used FROM exchanges") == [0]
     [work] = await reviewing.rows("SELECT parked FROM assignments WHERE kind = 'counterpart'")
     assert work["parked"] is not None
+    # One item for the call, and no second one (S5-S2A-1.3).
+    assert len(await reviewing.rows("SELECT 1 FROM inbox_items WHERE state = 'open'")) == 1
     provider = Counterpart(accepting)
     assert (await (await reviewing.counterpart(provider)).carry_out(
         await reviewing.work("counterpart")

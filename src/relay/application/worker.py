@@ -657,9 +657,17 @@ class Worker:
                 known = ProviderResult(
                     Outcome.UNCERTAIN, reason=f"the call was cut short: {cut_short!r}"
                 )
+            elif isinstance(cut_short, Exception):
+                # Failed before anything was launched, in setting the call up: nothing was
+                # spent, and it is one of the calls that gave nothing, waited after and
+                # counted towards a person being asked (S5-S2A-1.6).
+                known = ProviderResult(
+                    Outcome.NOT_STARTED, reason=f"the call could not be set up: {cut_short!r}"
+                )
             else:
-                # Cut short before the provider said it had launched anything: nothing
-                # was spent, and nobody needs asking.
+                # Cancelled, or stopped, before the provider said it had launched
+                # anything: nothing was spent, nobody needs asking, and it says nothing
+                # of the provider.
                 known = ProviderResult(
                     Outcome.NOT_STARTED, reason=f"{CUT_SHORT_BEFORE_THE_CALL}: {cut_short!r}"
                 )
