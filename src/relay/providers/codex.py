@@ -538,8 +538,10 @@ _THROTTLED = re.compile(
 
 # What a diagnostic quotes (a model's name, a path) is its argument and not its words: a
 # model named `overloaded` is not an overload (S5-S2A-2.9).
-# A quote opens and closes outside a word: the apostrophe of "you've" is neither.
-_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"|`[^`]*`")
+# A diagnostic's arguments are quoted singly or in backticks, and a quote opens and closes
+# outside a word: the apostrophe of "you've" is neither. What is in double quotes is a
+# message the CLI passes on, the provider's own explanation, and is read (S5-S2A-3.8).
+_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|`[^`]*`")
 
 
 def throttled(reason: str | None) -> bool:

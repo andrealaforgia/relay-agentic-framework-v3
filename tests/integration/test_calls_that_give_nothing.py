@@ -619,7 +619,7 @@ async def test_the_latest_window_refused_is_waited_out_wherever_the_notice_names
     assert 7190 <= (await waiting(calling))["waits"] <= 7210
 
 
-@pytest.mark.parametrize("resets", [10**400 // 10**380, 10**30, True, "soon", float("nan")])
+@pytest.mark.parametrize("resets", [10**400, 10**30, True, "soon", float("nan")])
 async def test_a_reset_time_that_cannot_be_used_is_kept_and_the_usual_wait_applies(
     calling: Calling,  # noqa: F811
     resets: Any,
@@ -692,3 +692,99 @@ async def test_a_command_whose_work_is_busy_is_passed_over_and_those_behind_it_g
         f"SELECT published_at IS NULL FROM outbox WHERE position = {first['position']}"
     ) == [True]
     assert await publisher.publish_pending() == 1
+
+
+async def uncertain_then_retried(on: Calling) -> Any:
+    """A call whose end was not known, and a person's retry of it."""
+    first = await on.worker()
+    lost = await on.admitted(first)
+    await first.stop()
+    await on.invocations.recover(PROJECT)
+    await on.invocations.decide(on.person(lost, "retry"))
+    return lost
+
+
+async def test_a_late_reply_refused_when_applied_leaves_the_retry_one_call(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-3.1: after the retry, the first call's reply arrives and satisfies its
+    schema, and the service refuses it when it is applied. The retry is still to be
+    made, and is one call."""
+    lost = await uncertain_then_retried(calling)
+    assert await calling.invocations.record(lost, said(), retained=KEPT) == "returned"
+    calling.applying.settling_refused.append("the contract names no observation")
+    other = await calling.worker()
+    await calling.invocations.apply(lost, other)
+    await calling.invocations.recover(PROJECT)
+    await elapse(calling)
+
+    again = await calling.admitted(await calling.worker())
+    await calling.invocations.record(again, throttled())
+
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+    assert len(await calling.states()) == 2
+
+
+async def test_a_late_throttle_of_a_retried_retry_honours_the_newer_decision(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-3.2: the call a retry allowed became uncertain itself, the person retried
+    it too, and its throttle arrives before the newer retry is made. The newer decision
+    stands, with the provider's window, and its one call is made then."""
+    lost = await uncertain_then_retried(calling)
+    second = await calling.worker()
+    retry = await calling.admitted(second)
+    await second.stop()
+    await calling.invocations.recover(PROJECT)
+    await calling.invocations.decide(calling.person(retry, "retry"))
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+
+    await calling.invocations.record(retry, limited("rejected", float(resets)))
+
+    now = await waiting(calling)
+    assert now["parked"] is None and 7190 <= now["waits"] <= 7210
+    await elapse(calling)
+    again = await calling.admitted(await calling.worker())
+    [retry_of] = await calling.world.column(
+        f"SELECT retry_of FROM invocations WHERE invocation_id = '{again}'"
+    )
+    assert retry_of == retry and lost != retry
+
+
+async def test_a_window_reported_shut_after_another_worker_claimed_is_shut_to_it(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-3.3: worker B holds the work, not yet admitted a call, when A's call is
+    refused with a reset. B keeps its grant, and its call is not admitted until then."""
+    await uncertain_then_retried(calling)
+    [lost] = await calling.world.column("SELECT invocation_id FROM invocations")
+    b = await calling.worker()
+    assignment, grant = await calling.claimed(b)
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+
+    await calling.invocations.record(lost, limited("rejected", float(resets)))
+
+    assert (await calling.assignment())[0] == "granted"
+    admission = await calling.invocations.admit(b, assignment, grant, await calling.prepared())
+    assert admission.outcome == "refused"
+    assert admission.reason is not None and "waits until" in admission.reason
+
+
+async def test_the_upgrade_restores_a_retry_not_yet_made_whose_marker_was_cleared(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-3.5: on the build before, the late result cleared the marker, and no call
+    had been admitted since. 0041 restores it from the decision's event."""
+    lost = await uncertain_then_retried(calling)
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE invocations SET retry_authorised_by = NULL")
+        await connection.execute((MIGRATIONS / "0041_outstanding_retries.sql").read_text())
+
+    again = await calling.admitted(await calling.worker())
+
+    [retry_of] = await calling.world.column(
+        f"SELECT retry_of FROM invocations WHERE invocation_id = '{again}'"
+    )
+    assert retry_of == lost

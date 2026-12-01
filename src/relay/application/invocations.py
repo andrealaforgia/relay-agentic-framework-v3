@@ -532,7 +532,9 @@ class Invocations:
                     # A person's retry of this call, not yet spent, stands through a late
                     # result that gave nothing: the call it authorises is still to be made,
                     # and is still the one call (S5-S2A-2.1).
-                    late and state != "returned",
+                    # Through a late reply as well: it may yet be refused when it is
+                    # applied, and the retry is then still to be made (S5-S2A-3.1).
+                    late,
                     adopted_under,
                     invocation_id,
                 ),
@@ -577,6 +579,13 @@ class Invocations:
                 # A person is being asked about this work, or has set it aside: what they
                 # are asked, or decided, stands, and is not asked again (S5-S2A-1.3).
                 pass
+            elif _gave_nothing(state, reason) and late and invocation["retry_authorised_by"]:
+                # A person has already decided on this call, and the call they authorised
+                # in its place has not been made: their decision stands as it is, the one
+                # call it allows still to be made (S5-S2A-3.2). Only a window the provider
+                # said it is shut until is kept shut to it.
+                if state == "throttled" and (resets := _resets(result)) is not None:
+                    await _shut_until(connection, assignment, resets, reason)
             elif _gave_nothing(state, reason) and invocation["retry_of"] is not None:
                 # The one call a person's retry allowed gave nothing: they are asked again,
                 # whatever any count says (S5-2.4), and a window the provider said it is
@@ -591,7 +600,9 @@ class Invocations:
             ):
                 # Only for the work as this call left it: a late report of a call whose
                 # grant has gone puts no wait on whoever holds the work now. It counts
-                # among the calls in a row all the same.
+                # among the calls in a row all the same. (A late throttle reaches a call
+                # parked as uncertain, which another holds only by a person's retry: the
+                # branch above keeps the provider's window shut to them, S5-S2A-3.3.)
                 await _wait_or_park(
                     connection,
                     assignment,
@@ -1381,7 +1392,9 @@ _EARLIEST, _LATEST = 1e9, 1e10
 def _usable_time(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    if not math.isfinite(value) or not _EARLIEST <= value < _LATEST:
+    # The range first: compared as it is, an integer too large for a float is simply out
+    # of it, and NaN is in no range (S5-S2A-3.6).
+    if not _EARLIEST <= value < _LATEST:
         return None
     return float(value)
 

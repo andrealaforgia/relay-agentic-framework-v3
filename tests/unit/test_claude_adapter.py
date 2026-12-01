@@ -229,6 +229,30 @@ async def test_a_notice_of_limits_in_a_run_that_succeeded_or_was_cut_off_changes
         assert [limit["status"] for limit in each.limits] == ["allowed"]
 
 
+async def test_a_stream_that_cannot_be_read_on_is_uncertain_with_what_it_said_of_its_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S5-S2A-3.7: the output pipe fails after the limit notice was read."""
+    from relay.providers import claude
+
+    real = claude.read_line
+    seen: list[str] = []
+
+    def failing_after_the_notice(line: str) -> Any:
+        if seen and "rate_limit_event" in seen[-1]:
+            raise OSError("the pipe broke")
+        seen.append(line)
+        return real(line)
+
+    monkeypatch.setattr(claude, "read_line", failing_after_the_notice)
+
+    result = await adapter(tmp_path, "success.jsonl").invoke(request(tmp_path))
+
+    assert result.outcome is Outcome.UNCERTAIN
+    assert "its output could not be read: the pipe broke" in result.reason
+    assert [limit["status"] for limit in result.limits] == ["allowed"]
+
+
 async def test_a_stream_that_ends_without_a_terminal_event_is_uncertain(tmp_path: Path) -> None:
     result = await adapter(tmp_path, "cut_off.jsonl", STUB_STDERR="socket hang up").invoke(
         request(tmp_path)

@@ -34,6 +34,11 @@ class WorkerSession:
     # it go, whatever cut it short.
     running: dict[tuple[uuid.UUID, str], object] = field(default_factory=dict)
 
+    @property
+    def pool(self) -> Pool:
+        """The pool this worker's process works through, beside the connection it holds."""
+        return self._pool
+
     @classmethod
     async def start(cls, pool: Pool, role: str, host: str | None = None) -> WorkerSession:
         """`host`: what the worker's host is known as where passes of its bounds are

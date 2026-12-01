@@ -277,19 +277,24 @@ class ClaudeAdapter:
                     async with asyncio.timeout(request.timeout):
                         await _say(process, request.briefing)
                         assert process.stdout is not None
-                        async for raw in process.stdout:
-                            for event in read_line(raw.decode(errors="replace")):
-                                if on_event is not None:
-                                    on_event(event)
-                                if isinstance(event, Started):
-                                    started = event
-                                    reason = _beyond(event, request)
-                                elif isinstance(event, Terminal):
-                                    terminal = event
-                                elif isinstance(event, Limit):
-                                    limits.append(event.info)
-                            if terminal is not None or reason:
-                                break
+                        try:
+                            async for raw in process.stdout:
+                                for event in read_line(raw.decode(errors="replace")):
+                                    if on_event is not None:
+                                        on_event(event)
+                                    if isinstance(event, Started):
+                                        started = event
+                                        reason = _beyond(event, request)
+                                    elif isinstance(event, Terminal):
+                                        terminal = event
+                                    elif isinstance(event, Limit):
+                                        limits.append(event.info)
+                                if terminal is not None or reason:
+                                    break
+                        except OSError as unreadable:
+                            # Its output could not be read on: how it ended is not known,
+                            # and what it said of its limits so far is kept (S5-S2A-3.7).
+                            reason = f"its output could not be read: {unreadable}"
                 except TimeoutError:
                     reason = f"no result within {request.timeout} seconds"
                 if terminal is not None:

@@ -155,7 +155,8 @@ class Worker:
             if (serving_as := getattr(task, "serving_as", None)) is not None:
                 serving_as(session.worker_id)
         self._claims = claims
-        self._letters = DeadLetters(invocations.pool)
+        # Through the session's pool: a worker always has one, whatever else it was given.
+        self._letters = DeadLetters(session.pool)
         # Grants a failed handling could not give back yet, with the failure that held them.
         self._owed_back: dict[uuid.UUID, tuple[list[uuid.UUID], uuid.UUID]] = {}
         # Failures whose record was not seen to be written, kept as they were to be

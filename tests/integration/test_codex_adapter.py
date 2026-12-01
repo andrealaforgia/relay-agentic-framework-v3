@@ -431,6 +431,7 @@ async def test_a_working_directory_that_cannot_be_made_is_nothing_launched(
         ("The '429' model is not supported when using Codex with a ChatGPT account.", False),
         ("The 'overloaded' model is not supported when using Codex with a ChatGPT account.", False),
         ("You've hit your usage limit. It's reset at noon.", True),
+        ('upstream error: {"message":"You have hit your usage limit"}', True),
         (None, False),
     ],
 )
