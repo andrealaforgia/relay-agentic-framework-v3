@@ -69,7 +69,7 @@ async def test_a_gate_is_approved_under_a_cost_limit_only_if_every_calls_cost_is
     assert (await standing(calling))[2] == (True, "")
 
     invocation = await calling.admitted(worker)
-    policy, counted, would = await standing(calling)
+    _, counted, would = await standing(calling)
     assert counted["calls_of_unknown_cost"] == 1
     assert would[0] is False and "have not ended" in would[1]
     assert await calling.invocations.record(invocation, UNCERTAIN) == "uncertain"
