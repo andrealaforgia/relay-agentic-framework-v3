@@ -137,3 +137,55 @@ def shell(namespace: str, tmp_path: Path) -> dict[str, str]:
         "RELAY_DATABASE_SCHEMA": namespace,
         "RELAY_STATE_DIR": str(tmp_path / "state"),
     }
+
+
+# Credentials that bill per call. A call made with any of them could cost more than the
+# Product Owner's subscriptions, which no run of these tests may do (D-20).
+BILLED_PER_CALL = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+)
+
+
+def subscription_problem(environ: Any = os.environ) -> str | None:
+    """Why a run with the real providers could be billed beyond the subscriptions, or None:
+    a per-call credential set, or a CLI signed in otherwise than to its subscription."""
+    billed = [name for name in BILLED_PER_CALL if environ.get(name)]
+    if billed:
+        return f"a credential billed per call is set: {', '.join(billed)}"
+    import json as _json
+
+    try:
+        claude = subprocess.run(
+            ["claude", "auth", "status"], capture_output=True, text=True, timeout=30, check=False
+        )
+        said = _json.loads(claude.stdout or "{}")
+    except OSError, subprocess.TimeoutExpired, ValueError:
+        said = {}
+    if said.get("authMethod") != "claude.ai" or said.get("apiProvider") != "firstParty":
+        return "the Claude CLI is not signed in with a claude.ai subscription"
+    if environ.get("RELAY_REAL_CODEX") == "1":
+        try:
+            codex = subprocess.run(
+                ["codex", "login", "status"], capture_output=True, text=True, timeout=30,
+                check=False,
+            )  # fmt: skip
+        except OSError, subprocess.TimeoutExpired:
+            return "the Codex CLI could not say how it is signed in"
+        if "Logged in using ChatGPT" not in codex.stdout + codex.stderr:
+            return "the Codex CLI is not signed in with a ChatGPT plan"
+    return None
+
+
+@pytest.fixture(autouse=True)
+def within_the_subscriptions(request: pytest.FixtureRequest) -> None:
+    """Every test that calls the real providers runs only through the subscriptions, or
+    not at all (D-20)."""
+    if not request.node.path.name.endswith("_real.py"):
+        return
+    if (problem := subscription_problem()) is not None:
+        pytest.skip(f"would not stay within the subscriptions: {problem}")
