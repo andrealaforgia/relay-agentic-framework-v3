@@ -60,13 +60,16 @@ class OutboxPublisher:
 
     async def publish_pending(self) -> int:
         published = 0
-        while (sent := await self._publish_next()) is not None:
+        # Commands found busy this pass, passed over so that the ones behind them go out
+        # (S5-S2A-2.8). They are tried again on the next pass.
+        busy: list[int] = []
+        while (sent := await self._publish_next(busy)) is not None:
             published += sent
         return published
 
-    async def _publish_next(self) -> int | None:
-        """Publish the first pending message that may go: 1 if it was sent, 0 if it was
-        found held back after all, None if there is nothing to send now."""
+    async def _publish_next(self, busy: list[int]) -> int | None:
+        """Publish the first pending message that may go and is not busy: 1 if it was
+        sent, 0 if it was passed over, None if there is nothing more to try now."""
         async with self._pool.connection() as connection, connection.transaction():
             # A control plane that has been replaced may be on another Redis than its
             # successor. It appends nothing and marks nothing published: the share lock
@@ -76,7 +79,8 @@ class OutboxPublisher:
                 await connection.execute(
                     "SELECT position, message_id FROM outbox o "
                     f"WHERE published_at IS NULL AND NOT EXISTS ({_HELD_BACK}) "
-                    "ORDER BY position LIMIT 1"
+                    "AND NOT (position = ANY(%s)) ORDER BY position LIMIT 1",
+                    (busy,),
                 )
             ).fetchone()
             if candidate is None:
@@ -84,14 +88,25 @@ class OutboxPublisher:
             # The work a command announces is locked before the message, in the order
             # its recorder locks them, and held until the message is marked: a wait
             # that commits for it comes after this publication, or before it and is
-            # seen here (S5-S2A-1.8).
+            # seen here (S5-S2A-1.8). Work locked by its recorder at this moment is
+            # passed over, not waited for.
+            announcing = await (
+                await connection.execute(
+                    "SELECT count(*) AS n FROM assignments WHERE command_message_id = %s",
+                    (candidate["message_id"],),
+                )
+            ).fetchone()
             announced = await (
                 await connection.execute(
                     "SELECT not_before > clock_timestamp() AS waits FROM assignments "
-                    "WHERE command_message_id = %s FOR SHARE",
+                    "WHERE command_message_id = %s FOR SHARE SKIP LOCKED",
                     (candidate["message_id"],),
                 )
             ).fetchall()
+            assert announcing is not None
+            if len(announced) < announcing["n"]:
+                busy.append(candidate["position"])
+                return 0
             if any(each["waits"] for each in announced):
                 return 0
             row = await (
@@ -102,8 +117,9 @@ class OutboxPublisher:
                 )
             ).fetchone()
             if row is None:
-                # Another publisher has it: this one leaves the rest to the next pass.
-                return None
+                # Another publisher has it.
+                busy.append(candidate["position"])
+                return 0
             await self._streams.append(row["stream"], row["message_id"], row["envelope"])
             await connection.execute(
                 "UPDATE outbox SET published_at = now() WHERE position = %s", (row["position"],)

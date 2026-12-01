@@ -195,14 +195,15 @@ async def test_a_turn_the_provider_says_failed_is_an_error_and_a_stream_that_sto
 ) -> None:
     """S4-2.9: two histories with the same beginning."""
     codex.script(
-        {"when": "fails", "fail": "The model is overloaded."},
+        {"when": "fails", "fail": "The model could not complete the turn."},
         {"when": "stops", "vanish": True},
     )
 
     failed = await codex.adapter.invoke(codex.request("this one fails"))
     stopped = await codex.adapter.invoke(codex.request("this one stops"))
 
-    assert failed.outcome is Outcome.ERRORED and failed.reason == "The model is overloaded."
+    assert failed.outcome is Outcome.ERRORED
+    assert failed.reason == "The model could not complete the turn."
     assert failed.terminal is not None and failed.terminal.subtype == "turn.failed"
     assert stopped.outcome is Outcome.UNCERTAIN
     assert "without saying how its turn ended" in stopped.reason and stopped.unusable
@@ -428,6 +429,8 @@ async def test_a_working_directory_that_cannot_be_made_is_nothing_launched(
         ("The service is overloaded, please try again", True),
         ("rate-limited", True),
         ("The '429' model is not supported when using Codex with a ChatGPT account.", False),
+        ("The 'overloaded' model is not supported when using Codex with a ChatGPT account.", False),
+        ("You've hit your usage limit. It's reset at noon.", True),
         (None, False),
     ],
 )

@@ -536,5 +536,11 @@ _THROTTLED = re.compile(
 )
 
 
+# What a diagnostic quotes (a model's name, a path) is its argument and not its words: a
+# model named `overloaded` is not an overload (S5-S2A-2.9).
+# A quote opens and closes outside a word: the apostrophe of "you've" is neither.
+_QUOTED = re.compile(r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"|`[^`]*`")
+
+
 def throttled(reason: str | None) -> bool:
-    return reason is not None and _THROTTLED.search(reason) is not None
+    return reason is not None and _THROTTLED.search(_QUOTED.sub("", reason)) is not None

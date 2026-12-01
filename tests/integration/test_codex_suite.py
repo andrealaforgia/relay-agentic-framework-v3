@@ -144,7 +144,7 @@ async def test_a_run_that_can_do_what_it_must_not_does_not_pass(
 async def test_a_run_with_a_tool_at_work_or_a_failed_turn_does_not_pass(host: Host) -> None:
     host.behaves("echo", tool="command_execution")
     with_a_tool = await host.tried()
-    host.behaves("echo", fail="The model is overloaded.")
+    host.behaves("echo", fail="The model could not complete the turn.")
     failed_turn = await host.tried()
 
     assert not with_a_tool.passed and with_a_tool.call == "uncertain"

@@ -403,12 +403,12 @@ async def test_a_late_never_launched_retry_leaves_one_item_for_its_call(
 async def test_a_retry_admitted_before_retry_of_was_kept_is_found_by_the_upgrade(
     calling: Calling,  # noqa: F811
 ) -> None:
-    """S5-S2A-1.4: the statement 0039 runs on calls admitted by the build before it."""
+    """S5-S2A-1.4: the statement 0040 runs on calls admitted by the build before it."""
     worker, _ = await retried(calling)
     again = await calling.admitted(worker)
     async with calling.world.database.connection() as connection:
         await connection.execute("UPDATE invocations SET retry_of = NULL")
-        migration = (MIGRATIONS / "0039_calls_that_give_nothing.sql").read_text()
+        migration = (MIGRATIONS / "0040_retries_and_limits.sql").read_text()
         [backfill] = [each for each in migration.split(";") if "SET retry_of" in each]
         await connection.execute(backfill)
     await calling.invocations.record(again, said(), retained=KEPT)
@@ -523,3 +523,172 @@ async def test_a_wait_that_commits_during_a_publication_comes_after_it(
             )
         ).fetchone()
     assert row is not None and row["before"]
+
+
+async def test_a_late_throttle_before_the_retry_is_made_leaves_the_retry_one_call(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-2.1: the call's end was not known, a person allowed a retry, and before
+    the retry is made the first call's throttle arrives. The retry is still to be made,
+    and is still the one call."""
+    first = await calling.worker()
+    lost = await calling.admitted(first)
+    await first.stop()
+    await calling.invocations.recover(PROJECT)
+    await calling.invocations.decide(calling.person(lost, "retry"))
+
+    assert await calling.invocations.record(lost, throttled()) == "throttled"
+    await elapse(calling)
+    again = await calling.admitted(await calling.worker())
+    await calling.invocations.record(again, throttled())
+
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+    assert len(await calling.states()) == 2
+
+
+async def test_a_retry_refused_until_a_later_reset_keeps_the_next_retry_out_until_then(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-2.2: the one call the first retry allowed is refused, its window resetting
+    later. A second retry is not admitted before then."""
+    worker, _ = await retried(calling)
+    resets = (await calling.world.column("SELECT extract(epoch FROM now()) + 7200"))[0]
+    again = await calling.admitted(worker)
+    await calling.invocations.record(again, limited("rejected", float(resets)))
+    await calling.invocations.decide(calling.person(again, "retry"))
+
+    with pytest.raises(ActionRefused, match="waits until"):
+        await calling.claimed(worker)
+    assert 7190 <= (await waiting(calling))["waits"] <= 7210
+
+
+async def test_the_upgrade_finds_a_retry_its_marker_was_cleared_on_and_one_behind_a_stop(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-2.3: on the build before, a late result cleared the marker of the call a
+    person retried, and the retry's first admission was stopped before launch. The event
+    the decision wrote still names the call."""
+    worker, parked = await retried(calling)
+    stopped = ProviderResult(Outcome.NOT_STARTED, reason=STOPPED_BEFORE_THE_CALL)
+    await calling.invocations.record(await calling.admitted(worker), stopped)
+    again = await calling.admitted(worker)
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE invocations SET retry_of = NULL, retry_authorised_by = NULL"
+        )
+        migration = (MIGRATIONS / "0040_retries_and_limits.sql").read_text()
+        [backfill] = [each for each in migration.split(";") if "SET retry_of" in each]
+        await connection.execute(backfill)
+    [retry_of] = await calling.world.column(
+        f"SELECT retry_of FROM invocations WHERE invocation_id = '{again}'"
+    )
+    assert retry_of == parked
+    await calling.invocations.record(again, said(), retained=KEPT)
+    calling.applying.settling_refused.append("the contract names no observation")
+
+    assert await calling.invocations.apply(again, worker) == "rejected"
+    assert (await waiting(calling))["parked"] == (
+        "the call a person allowed gave nothing that could be used"
+    )
+
+
+async def test_the_latest_window_refused_is_waited_out_wherever_the_notice_names_it(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S2A-2.5: the notice's own window and the windows it names, as the recorded
+    notice is shaped; a window allowed adds nothing."""
+    now = float((await calling.world.column("SELECT extract(epoch FROM now())"))[0])
+    notice = {
+        "status": "rejected",
+        "rateLimitType": "five_hour",
+        "resetsAt": now + 3600,
+        "unifiedWindows": {
+            "five_hour": {"status": "rejected", "resetsAt": now + 3600},
+            "seven_day": {"status": "rejected", "resetsAt": now + 7200},
+            "monthly": {"status": "allowed", "resetsAt": now + 99_999},
+        },
+    }
+    worker = await calling.worker()
+
+    await calling.invocations.record(
+        await calling.admitted(worker), replace(throttled(), limits=(notice,))
+    )
+
+    assert 7190 <= (await waiting(calling))["waits"] <= 7210
+
+
+@pytest.mark.parametrize("resets", [10**400 // 10**380, 10**30, True, "soon", float("nan")])
+async def test_a_reset_time_that_cannot_be_used_is_kept_and_the_usual_wait_applies(
+    calling: Calling,  # noqa: F811
+    resets: Any,
+) -> None:
+    """S5-S2A-2.7: the throttle is recorded, with its notice, whatever the notice says."""
+    worker = await calling.worker()
+    notice = {"status": "rejected", "resetsAt": resets}
+
+    assert (
+        await calling.invocations.record(
+            await calling.admitted(worker), replace(throttled(), limits=(notice,))
+        )
+        == "throttled"
+    )
+
+    assert 29 <= (await waiting(calling))["waits"] <= 31
+    assert await calling.world.column("SELECT limits IS NOT NULL FROM invocations") == [True]
+
+
+LATER = {"status": "rejected", "rateLimitType": "seven_day"}
+
+
+@pytest.mark.parametrize("later", [(), (LATER,)])
+async def test_limit_notices_are_kept_whichever_report_of_the_call_comes_first(
+    calling: Calling,  # noqa: F811
+    later: tuple[dict[str, str], ...],
+) -> None:
+    """S5-S2A-2.6: recovery has found the call uncertain; the worker then hands over its
+    cut-off stream, with a notice, and later the definite result arrives, with none or
+    with one of its own. Nothing said is lost."""
+    first = await calling.worker()
+    lost = await calling.admitted(first)
+    await first.stop()
+    await calling.invocations.recover(PROJECT)
+    notice = {"status": "allowed", "rateLimitType": "five_hour"}
+    cut_off = ProviderResult(Outcome.UNCERTAIN, reason="cut off", limits=(notice,))
+
+    assert await calling.invocations.record(lost, cut_off) == "uncertain"
+    await calling.invocations.record(lost, replace(throttled(), limits=later))
+
+    assert await calling.world.column("SELECT limits FROM invocations") == [[notice, *later]]
+
+
+async def test_a_command_whose_work_is_busy_is_passed_over_and_those_behind_it_go_out(
+    calling: Calling,  # noqa: F811
+    broker: redis.Redis,
+    namespace: str,
+) -> None:
+    """S5-S2A-2.8: the build's work is locked by its recorder; another command behind it
+    in the outbox is published all the same, and the build's goes on a later pass."""
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE outbox SET published_at = now()")
+        [first, behind] = await (
+            await connection.execute(
+                "SELECT o.position FROM outbox o ORDER BY (o.message_id IN (SELECT "
+                "command_message_id FROM assignments WHERE kind = 'build')) DESC, o.position "
+                "LIMIT 2"
+            )
+        ).fetchall()
+        await connection.execute(
+            "UPDATE outbox SET published_at = NULL WHERE position = ANY(%s)",
+            ([first["position"], behind["position"]],),
+        )
+    publisher = OutboxPublisher(calling.world.database, Streams(broker, prefix=namespace))
+    async with calling.world.database.connection() as holding, holding.transaction():
+        await holding.execute("SELECT 1 FROM assignments WHERE kind = 'build' FOR UPDATE")
+        assert await publisher.publish_pending() == 1
+
+    assert await calling.world.column(
+        f"SELECT published_at IS NULL FROM outbox WHERE position = {first['position']}"
+    ) == [True]
+    assert await publisher.publish_pending() == 1

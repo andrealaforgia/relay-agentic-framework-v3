@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -457,6 +458,8 @@ class Invocations:
                         "AND envelope IS NULL",
                         (Jsonb({"partial": dict(result.partial)}), invocation_id),
                     )
+                # What it said of the provider's limits is evidence too (S5-S2A-2.6).
+                await _keep_limits(connection, invocation_id, result)
                 return "uncertain"
             asked = (
                 result.terminal is not None
@@ -505,8 +508,9 @@ class Invocations:
             await connection.execute(
                 "UPDATE invocations SET state = %s, reason = %s, envelope = %s, reply = %s, "
                 "retained = %s, usage = %s, provider_cost_usd = %s, estimated_cost_usd = %s, "
-                "price_table = %s, retry_authorised_by = NULL, applied_under = %s, "
-                "limits = %s, ended_at = clock_timestamp() WHERE invocation_id = %s",
+                "price_table = %s, retry_authorised_by = CASE WHEN %s "
+                "THEN retry_authorised_by END, applied_under = %s, "
+                "ended_at = clock_timestamp() WHERE invocation_id = %s",
                 (
                     state,
                     reason,
@@ -525,11 +529,15 @@ class Invocations:
                     observed,
                     estimated,
                     self._prices.version if estimated is not None else None,
+                    # A person's retry of this call, not yet spent, stands through a late
+                    # result that gave nothing: the call it authorises is still to be made,
+                    # and is still the one call (S5-S2A-2.1).
+                    late and state != "returned",
                     adopted_under,
-                    Jsonb([dict(each) for each in result.limits]) if result.limits else None,
                     invocation_id,
                 ),
             )
+            await _keep_limits(connection, invocation_id, result)
             if (
                 late
                 and live
@@ -571,8 +579,11 @@ class Invocations:
                 pass
             elif _gave_nothing(state, reason) and invocation["retry_of"] is not None:
                 # The one call a person's retry allowed gave nothing: they are asked again,
-                # whatever any count says (S5-2.4).
+                # whatever any count says (S5-2.4), and a window the provider said it is
+                # shut until stays shut to their next retry (S5-S2A-2.2).
                 await _park(connection, assignment, invocation_id, _RETRIED_IN_VAIN)
+                if state == "throttled" and (resets := _resets(result)) is not None:
+                    await _shut_until(connection, assignment, resets, reason)
             elif (
                 _gave_nothing(state, reason)
                 and state in ("throttled", "not_started")
@@ -1349,13 +1360,68 @@ def _gave_nothing(state: str, reason: str | None) -> bool:
 
 def _resets(result: ProviderResult) -> float | None:
     """When the latest window the provider said it refused this run for resets, if it
-    said: a window it allowed puts no wait on anything."""
-    times = [
-        float(each["resetsAt"])
-        for each in result.limits
-        if each.get("status") == "rejected" and isinstance(each.get("resetsAt"), int | float)
-    ]
+    said: at the top of a notice, or among the windows it names (S5-S2A-2.5). A window
+    it allowed puts no wait on anything, and a time that is not a usable one is not
+    used, while the notice itself is kept (S5-S2A-2.7)."""
+    times = []
+    for notice in result.limits:
+        windows = notice.get("unifiedWindows")
+        for each in [notice, *(windows.values() if isinstance(windows, dict) else ())]:
+            if isinstance(each, dict) and each.get("status") == "rejected":
+                at = _usable_time(each.get("resetsAt"))
+                if at is not None:
+                    times.append(at)
     return max(times) if times else None
+
+
+# Seconds since the epoch Relay will wait until: none before 2001, none after 2286.
+_EARLIEST, _LATEST = 1e9, 1e10
+
+
+def _usable_time(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or not _EARLIEST <= value < _LATEST:
+        return None
+    return float(value)
+
+
+async def _shut_until(
+    connection: Connection, assignment: dict[str, Any], resets: float, reason: str | None
+) -> None:
+    await connection.execute(
+        "UPDATE assignments SET not_before = greatest(coalesce(not_before, "
+        "clock_timestamp()), to_timestamp(%s)), waiting_because = %s WHERE assignment_id = %s",
+        (resets, f"{reason} (the provider's window resets then)", assignment["assignment_id"]),
+    )
+
+
+def _storable(value: Any) -> Any:
+    """As it was said, where JSON can hold it: a number that is not finite, which a
+    provider's notice can carry and PostgreSQL cannot, is kept as its text."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, dict):
+        return {key: _storable(each) for key, each in value.items()}
+    if isinstance(value, list):
+        return [_storable(each) for each in value]
+    return value
+
+
+async def _keep_limits(
+    connection: Connection, invocation_id: uuid.UUID, result: ProviderResult
+) -> None:
+    """Add what this result says of the provider's limits to what the call has on record,
+    in whichever order they come: a later report without notices erases nothing
+    (S5-S2A-2.6)."""
+    if not result.limits:
+        return
+    said = Jsonb([_storable(dict(each)) for each in result.limits])
+    await connection.execute(
+        "UPDATE invocations SET limits = CASE WHEN limits IS NULL OR limits = %s THEN %s "
+        "ELSE limits || %s END WHERE invocation_id = %s",
+        (said, said, said, invocation_id),
+    )
 
 
 async def _given_nothing_in_a_row(connection: Connection, assignment_id: uuid.UUID) -> int:
