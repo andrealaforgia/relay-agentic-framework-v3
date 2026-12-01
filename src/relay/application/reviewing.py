@@ -339,7 +339,8 @@ def _counterpart_briefing(about: Mapping[str, Any]) -> list[str]:
             "Give exactly one verdict on each of these, by its identity: resolved, or stands."
         )
     else:
-        lines += ["", "No finding is outstanding: verdicts is an empty list."]
+        # Said as the schema offers it: there is no verdicts field to give (S4-S4-2.5).
+        lines += ["", "No finding is outstanding: you give no verdicts."]
     if about["answered"]:
         lines += ["", "What you asked before, and the Analyst's answers:"]
         lines += [
@@ -362,7 +363,18 @@ def _counterpart_briefing(about: Mapping[str, Any]) -> list[str]:
         "  REQUEST_INFORMATION: something asked, and no findings of your own.",
         (
             "Each new finding has a claim, the evidence for it in the material, the resolution "
-            "you propose, and whether it blocks. Every list is given, empty if it has nothing."
+            "you propose, and whether it blocks. Give "
+            + ", ".join(
+                name
+                for name, offered in (
+                    ("verdicts", bool(about["findings"])),
+                    ("findings", True),
+                    ("asks", True),
+                    ("repeats", bool(about["answered"])),
+                )
+                if offered
+            )
+            + ", each a list, empty if it has nothing, and no other."
         ),
     ]
     return lines

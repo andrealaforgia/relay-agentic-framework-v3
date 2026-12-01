@@ -284,8 +284,9 @@ async def _carry_on(connection: Connection, old: uuid.UUID, new: uuid.UUID) -> N
     )
     await connection.execute(
         "INSERT INTO exchange_requests (request_id, exchange_id, raised_in, inherited_of, "
-        "asked, state, answer, history) SELECT gen_random_uuid(), %s, %s, "
-        "coalesce(inherited_of, request_id), asked, state, answer, history "
+        "asked, state, answer, history, answered_in) SELECT gen_random_uuid(), %s, %s, "
+        # Where it was answered goes with the answer (S4-S4-2.3).
+        "coalesce(inherited_of, request_id), asked, state, answer, history, answered_in "
         "FROM exchange_requests WHERE exchange_id = %s AND state IN ('unanswered', 'answered')",
         (new, anchor, old),
     )
@@ -438,7 +439,8 @@ async def _review(
     closed = [dict(each) for each in await (
         await connection.execute(
             "SELECT q.request_id, q.asked, q.answer, q.history, a.number AS answered_in, "
-            "c.number AS closed_in FROM exchange_requests q "
+            "a.exchange_id AS answered_in_review, c.number AS closed_in, "
+            "c.exchange_id AS closed_in_review FROM exchange_requests q "
             "LEFT JOIN exchange_rounds a ON a.round_id = q.answered_in "
             "LEFT JOIN exchange_rounds c ON c.round_id = q.closed_in "
             "WHERE q.exchange_id = %s AND q.state = 'closed' ORDER BY q.request_id",
@@ -483,6 +485,9 @@ async def _review(
                 "carried_on": each["inherited_of"] is not None,
                 "the_analyst_answered": each["answer"]
                 or "nothing: there was no round left in which to answer",
+                # Why it still stands, as the counterpart said it, beside the Analyst's
+                # answer (S4-S4-2.1).
+                "what_was_said": await _what_was_said(connection, exchange, each),
             }
             for each in findings
             if each["state"] == "outstanding"
@@ -501,8 +506,16 @@ async def _review(
                 "asked": each["asked"],
                 "answered_before_and_asked_again": list(each["history"] or []),
                 "answer": each["answer"],
-                "answered_in_round": each["answered_in"],
-                "closed_by_the_reply_of_round": each["closed_in"],
+                "answered_in": (
+                    {"review": str(each["answered_in_review"]), "round": each["answered_in"]}
+                    if each["answered_in"] is not None
+                    else None
+                ),
+                "closed_by_the_reply_of": (
+                    {"review": str(each["closed_in_review"]), "round": each["closed_in"]}
+                    if each["closed_in"] is not None
+                    else None
+                ),
             }
             for each in closed
         ],
@@ -797,9 +810,11 @@ async def record_reply(
     for repeated in reply.get("repeats", []):
         await connection.execute(
             "UPDATE exchange_requests SET history = history || jsonb_build_array("
-            "jsonb_build_object('answer', answer, 'seen_in_round', %s::int)), answer = NULL, "
+            "jsonb_build_object('answer', answer, 'seen_in_round', %s::int, "
+            # Round numbers start again in each review: named with it (S4-S4-2.3).
+            "'seen_in_review', %s::text)), answer = NULL, "
             "state = 'unanswered' WHERE request_id = %s",
-            (turn["number"], uuid.UUID(repeated)),
+            (turn["number"], str(turn["exchange_id"]), uuid.UUID(repeated)),
         )
     await connection.execute(
         "UPDATE exchange_requests SET state = 'closed', closed_in = %s WHERE exchange_id = %s "
@@ -1319,13 +1334,75 @@ async def issue_round(
     return round_id
 
 
+async def _lineage(connection: Connection, finding: Mapping[str, Any]) -> tuple[list[str], str]:
+    """Every copy of a finding, across every review it was carried through, and the one
+    first raised: copies name that one, however many reviews lie between (S4-S4-2.2)."""
+    origin = str(finding.get("inherited_of") or finding["finding_id"])
+    copies = {origin}
+    while True:
+        found = {
+            str(each["finding_id"])
+            for each in await (
+                await connection.execute(
+                    "SELECT finding_id FROM exchange_findings WHERE inherited_of = ANY(%s)",
+                    ([uuid.UUID(each) for each in copies],),
+                )
+            ).fetchall()
+        }
+        if found <= copies:
+            return sorted(copies), origin
+        copies |= found
+
+
+async def _what_was_said(
+    connection: Connection, exchange: Mapping[str, Any], finding: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """What was said of a finding, round by round, in this review and every one it descends
+    from: each verdict of the counterpart's and each answer of the Analyst's, with why. A
+    reply kept as evidence, of material that had since moved on, is shown as that: it
+    took no effect (S4-S4-2.4)."""
+    lineage, _ = await _lineage(connection, finding)
+    said = await (
+        await connection.execute(
+            "WITH RECURSIVE chain AS (SELECT exchange_id, inherits_from FROM exchanges "
+            "WHERE exchange_id = %s UNION ALL SELECT e.exchange_id, e.inherits_from "
+            "FROM exchanges e JOIN chain c ON e.exchange_id = c.inherits_from) "
+            "SELECT r.exchange_id, r.number, r.state, r.reply, r.response FROM exchange_rounds r "
+            "JOIN chain USING (exchange_id) WHERE r.number >= 1 ORDER BY r.issued_at",
+            (exchange["exchange_id"],),
+        )
+    ).fetchall()
+    history: list[dict[str, Any]] = []
+    for turn in said:
+        where = {"review": str(turn["exchange_id"]), "round": turn["number"]}
+        kept_only = turn["state"] == "abandoned"
+        for verdict in (turn["reply"] or {}).get("verdicts", []):
+            if isinstance(verdict, dict) and str(verdict.get("finding")) in lineage:
+                history.append(
+                    {
+                        **where,
+                        "the_counterpart": verdict.get("verdict"),
+                        "why": verdict.get("why"),
+                        **(
+                            {"took_no_effect": "kept as evidence: the material it was of had "
+                             "moved on"}
+                            if kept_only
+                            else {}
+                        ),
+                    }
+                )  # fmt: skip
+        for answer in (turn["response"] or {}).get("findings", []):
+            if isinstance(answer, dict) and str(answer.get("finding")) in lineage:
+                history.append({**where, "the_analyst": answer.get("verdict"),
+                                "why": answer.get("why")})  # fmt: skip
+    return history
+
+
 async def _settled_findings(
     connection: Connection, exchange: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
-    """Each finding raised and resolved, with what was said of it round by round: where it
-    was raised and on what evidence (in the review it was first raised in, if it was
-    carried on), each verdict the counterpart gave and why, each answer of the Analyst's
-    and why, and where it was resolved (S4-S4-1.2, 1.3)."""
+    """Each finding raised and resolved, with what was said of it round by round, where it
+    was first raised and where it was resolved (S4-S4-1.2, 1.3, 2.2)."""
     rows = await (
         await connection.execute(
             "SELECT f.finding_id, f.claim, f.evidence, f.resolution, f.inherited_of, "
@@ -1335,51 +1412,16 @@ async def _settled_findings(
             (exchange["exchange_id"],),
         )
     ).fetchall()
-    said = await (
-        await connection.execute(
-            "WITH RECURSIVE chain AS (SELECT exchange_id, inherits_from FROM exchanges "
-            "WHERE exchange_id = %s UNION ALL SELECT e.exchange_id, e.inherits_from "
-            "FROM exchanges e JOIN chain c ON e.exchange_id = c.inherits_from) "
-            "SELECT r.exchange_id, r.number, r.reply, r.response FROM exchange_rounds r "
-            "JOIN chain USING (exchange_id) WHERE r.number >= 1 ORDER BY r.issued_at",
-            (exchange["exchange_id"],),
-        )
-    ).fetchall()
     settled = []
     for each in rows:
-        # The finding as it was first raised: followed back through every review it was
-        # carried on from.
-        lineage = [str(each["finding_id"])]
-        origin: dict[str, Any] = dict(each)
-        while origin["inherited_of"] is not None:
-            earlier = await (
-                await connection.execute(
-                    "SELECT finding_id, inherited_of FROM exchange_findings WHERE finding_id = %s",
-                    (origin["inherited_of"],),
-                )
-            ).fetchone()
-            if earlier is None:
-                break
-            lineage.append(str(earlier["finding_id"]))
-            origin = dict(earlier)
+        _, origin = await _lineage(connection, each)
         raised = await (
             await connection.execute(
                 "SELECT r.number, r.exchange_id FROM exchange_findings f JOIN exchange_rounds r "
                 "ON r.round_id = f.raised_in WHERE f.finding_id = %s",
-                (uuid.UUID(lineage[-1]),),
+                (uuid.UUID(origin),),
             )
         ).fetchone()
-        history: list[dict[str, Any]] = []
-        for turn in said:
-            where = {"review": str(turn["exchange_id"]), "round": turn["number"]}
-            for verdict in (turn["reply"] or {}).get("verdicts", []):
-                if isinstance(verdict, dict) and str(verdict.get("finding")) in lineage:
-                    history.append({**where, "the_counterpart": verdict.get("verdict"),
-                                    "why": verdict.get("why")})  # fmt: skip
-            for answer in (turn["response"] or {}).get("findings", []):
-                if isinstance(answer, dict) and str(answer.get("finding")) in lineage:
-                    history.append({**where, "the_analyst": answer.get("verdict"),
-                                    "why": answer.get("why")})  # fmt: skip
         settled.append(
             {
                 "finding": str(each["finding_id"]),
@@ -1391,7 +1433,7 @@ async def _settled_findings(
                     if raised
                     else None
                 ),
-                "what_was_said": history,
+                "what_was_said": await _what_was_said(connection, exchange, each),
                 "resolved_in": {
                     "review": str(exchange["exchange_id"]),
                     "round": each["resolved_in"],

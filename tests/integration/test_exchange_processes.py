@@ -131,16 +131,34 @@ async def test_a_dispute_reaches_its_gate_across_a_restart_of_every_process(
         running.start("worker", "start", "--role", "counterpart")
 
     start_everything()
+    first_counterpart = running.started[-1]
     await world.stories.open_feature(PRODUCT_OWNER, PROJECT, "F1", "prices need VAT")
     await wake(world.database, running.installation, PROJECT)
-    # The rebuttal is durable: round 1's response is on record.
+    # Round 1 replied: the first counterpart stops before round 2 can be anyone's
+    # (S4-S4-2.8), and the Analyst's rebuttal is made with no counterpart running.
+    await until(running, "SELECT state FROM exchange_rounds WHERE number = 1", "replied", 240)
+    first_counterpart.terminate()
+    first_counterpart.wait(timeout=20)
+    [gone] = await world.column("SELECT worker_id FROM workers WHERE role = 'counterpart'")
     await until(running, "SELECT state FROM exchange_rounds WHERE number = 1", "responded", 240)
+    # At the restart: the rebuttal durable, round 2 owed, and no gate.
+    assert await world.column("SELECT state FROM exchange_rounds WHERE number = 2") == ["owed"]
+    assert await world.column("SELECT count(*) FROM gates") == [0]
 
     running.stop_all()
     running.started.clear()
     start_everything()
 
     await until(running, "SELECT outcome FROM exchanges", "not_agreed", 240)
+    # Round 2 was served by a counterpart worker of the second start, and said it stands.
+    [served] = await world.column(
+        "SELECT v.worker_id FROM invocations v JOIN exchange_rounds r ON "
+        "v.assignment_id = r.review_by WHERE r.number = 2 AND v.state = 'applied'"
+    )
+    assert served != gone
+    assert await world.column("SELECT disposition FROM exchange_rounds WHERE number = 2") == [
+        "CHALLENGE"
+    ]
     [gate] = await world.column(
         "SELECT gate_id FROM gates WHERE kind = 'roadmap' AND state = 'open'"
     )
@@ -148,6 +166,9 @@ async def test_a_dispute_reaches_its_gate_across_a_restart_of_every_process(
     assert isinstance(manifest, dict)
     [standing] = manifest["review"]["outstanding"]
     assert standing["claim"] == CLAIM and standing["the_analyst_answered"]["why"] == "UK only"
+    # Why it still stands, beside the rebuttal (S4-S4-2.1).
+    assert [(each["round"], each.get("the_analyst") or each.get("the_counterpart"))
+            for each in standing["what_was_said"]] == [(1, "rebutted"), (2, "stands")]  # fmt: skip
 
     await running.decide(gate, "approve")
     await running.decide(gate, "approve")  # another request: the gate is decided once

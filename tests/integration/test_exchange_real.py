@@ -133,37 +133,61 @@ async def test_a_real_counterpart_reviews_a_real_analysts_roadmap_before_it_reac
         async with database.connection() as connection:
             rounds = await (
                 await connection.execute(
-                    "SELECT number, digest, disposition, reply FROM exchange_rounds "
-                    "WHERE exchange_id = %s AND disposition IS NOT NULL ORDER BY number",
+                    "SELECT number, digest, disposition, reply, roadmap_revision, review_by "
+                    "FROM exchange_rounds WHERE exchange_id = %s AND disposition IS NOT NULL "
+                    "ORDER BY number",
                     (exchange,),
                 )
             ).fetchall()
-        # Each reply named the very material its round froze, and its call was codex's,
-        # and applied.
-        for each in rounds:
-            assert each["reply"]["reviewed"] == each["digest"], each
-        applied = await world.column(
-            "SELECT v.reply->>'reviewed' FROM invocations v JOIN exchange_rounds r "
-            "ON v.assignment_id = r.review_by WHERE v.provider = 'codex' "
-            f"AND v.state = 'applied' AND r.exchange_id = '{exchange}'"
-        )
-        assert set(applied) == {each["digest"] for each in rounds}, (applied, rounds)
-        # The proposal was the Claude Analyst's, published through its own work.
-        published = await world.column(
-            "SELECT v.provider FROM roadmaps p JOIN invocations v ON v.assignment_id = "
-            "p.submitted_for WHERE p.feature_id = 'F1' AND v.state = 'applied'"
-        )
-        assert published and set(published) == {"claude"}, published
+            # Each round shown, against its own work: one applied codex call of that work,
+            # whose reply named that round's digest (S4-S4-2.6).
+            for each in rounds:
+                calls = await (
+                    await connection.execute(
+                        "SELECT provider, reply->>'reviewed' AS reviewed FROM invocations "
+                        "WHERE assignment_id = %s AND state = 'applied'",
+                        (each["review_by"],),
+                    )
+                ).fetchall()
+                assert [(c["provider"], c["reviewed"]) for c in calls] == [
+                    ("codex", each["digest"])
+                ], (each["number"], calls)
+                # The revision it was of was published through the Claude Analyst's work.
+                published = await (
+                    await connection.execute(
+                        "SELECT v.provider FROM roadmaps p JOIN invocations v ON "
+                        "v.assignment_id = p.submitted_for WHERE p.feature_id = 'F1' "
+                        "AND p.revision = %s AND v.state = 'applied'",
+                        (each["roadmap_revision"],),
+                    )
+                ).fetchall()
+                assert [c["provider"] for c in published] == ["claude"], each["roadmap_revision"]
+            stored = await (
+                await connection.execute(
+                    "SELECT gate_material FROM exchanges WHERE exchange_id = %s", (exchange,)
+                )
+            ).fetchone()
+        assert len(rounds) == len(mine), (rounds, mine)
+        # The material `relay show` gave is the material on record for the gate, every word
+        # of it: its stories and its decisions among it.
+        from relay.application.exchanges import digest_of
+
+        shown_material = {
+            name: value for name, value in gate["evidence"].items()
+            if name not in ("gate", "story", "review")
+        }  # fmt: skip
+        assert shown_material["stories"] and digest_of(shown_material) == stored["gate_material"]
         if review["outcome"] == "agreed":
             # Accepted exactly what the gate shows.
-            [shown] = await world.column(
-                f"SELECT gate_material FROM exchanges WHERE exchange_id = '{exchange}'"
-            )
             assert rounds[-1]["disposition"] in ("ACCEPT", "ACCEPT_WITH_RESERVATIONS")
-            assert rounds[-1]["digest"] == shown
+            assert rounds[-1]["digest"] == stored["gate_material"]
         else:
             assert review["outcome"] == "not_agreed", review
-            assert review["outstanding"] or review.get("accepted_other_material"), review
+            # Something stands, or was asked and is open, or the acceptance was of other
+            # material (S4-S4-2.7).
+            assert (
+                review["outstanding"] or review["asked"] or review.get("accepted_other_material")
+            ), review
         print(operator.sees("costs", "F1"))
         print(operator.sees("watch", "--once"))
     finally:

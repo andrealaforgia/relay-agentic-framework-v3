@@ -2493,4 +2493,136 @@ async def test_a_closed_request_keeps_what_was_answered_before_and_when_it_close
     assert [each["answer"] for each in closed["answered_before_and_asked_again"]] == [
         "whatever the till says"
     ]
-    assert (closed["answered_in_round"], closed["closed_by_the_reply_of_round"]) == (2, 3)
+    assert (closed["answered_in"]["round"], closed["closed_by_the_reply_of"]["round"]) == (2, 3)
+
+
+async def test_a_finding_carried_through_two_send_backs_keeps_what_was_said_in_each(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-2.2: raised in A, rebutted in B, resolved in C."""
+    await reviewing.with_counterpart(rounds=1)
+    await reviewing.propose(STANDARD_RATE)
+    await reviewing.reply(await reviewing.owed(), **challenge())
+
+    async def send_back_and_publish_again() -> None:
+        await reviewing.world.decide((await reviewing.gate())["gate_id"], "request_changes",
+                                     reason="again")  # fmt: skip
+        [work] = await reviewing.world.column(
+            "SELECT assignment_id FROM assignments WHERE kind IN ('plan', 'revise') "
+            "AND state = 'wanted' ORDER BY created_at DESC LIMIT 1"
+        )
+        await reviewing.world.stories.publish_roadmap(
+            ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+            submitted_for=work,  # type: ignore[arg-type]
+        )  # fmt: skip
+
+    await send_back_and_publish_again()
+    in_b = await reviewing.owed()
+    [carried] = await reviewing.world.column(
+        "SELECT finding_id::text FROM exchange_findings WHERE state = 'outstanding'"
+    )
+    await reviewing.reply(in_b, disposition="CHALLENGE",
+                          verdicts=[{"finding": carried, "verdict": "stands",
+                                     "why": "B says it still stands"}])  # fmt: skip
+    await send_back_and_publish_again()
+    [again] = await reviewing.world.column(
+        "SELECT finding_id::text FROM exchange_findings WHERE state = 'outstanding'"
+    )
+    await reviewing.reply(await reviewing.owed(), disposition="ACCEPT",
+                          verdicts=[{"finding": again, "verdict": "resolved",
+                                     "why": "C finds it answered"}])  # fmt: skip
+
+    [resolved] = (await reviewing.gate())["manifest"]["review"]["resolved"]
+    said = [each["why"] for each in resolved["what_was_said"]]
+    assert said == ["B says it still stands", "C finds it answered"]
+    reviews = {each["review"] for each in resolved["what_was_said"]}
+    assert len(reviews) == 2 and resolved["raised_in"]["review"] not in reviews
+
+
+async def test_a_carried_request_keeps_where_it_was_answered(reviewing: Reviewing) -> None:
+    """S4-S4-2.3: asked and answered in A, carried by an outage and a send-back, closed by
+    B's first reply: where it was answered and where it was closed, each with its review."""
+    await reviewing.with_counterpart(rounds=2)
+    await reviewing.propose(STANDARD_RATE)
+    first = await reviewing.owed()
+    await reviewing.reply(first, disposition="REQUEST_INFORMATION", asks=["Gross or net?"])
+    [request] = await reviewing.world.column("SELECT request_id::text FROM exchange_requests")
+    await reviewing.respond(first["round_id"], restate=True,
+                            requests=[{"request": request, "answer": "gross"}])  # fmt: skip
+    await reviewing.unavailable()
+    await reviewing.world.decide((await reviewing.gate())["gate_id"], "request_changes", reason="b")
+    [work] = await reviewing.world.column(
+        "SELECT assignment_id FROM assignments WHERE kind IN ('plan', 'revise') "
+        "AND state = 'wanted' ORDER BY created_at DESC LIMIT 1"
+    )
+    await reviewing.world.stories.publish_roadmap(
+        ANALYST, PROJECT, "F1", [STANDARD_RATE], basis=0,
+        submitted_for=work,  # type: ignore[arg-type]
+    )  # fmt: skip
+
+    await reviewing.reply(await reviewing.owed(), disposition="ACCEPT")
+
+    [closed] = (await reviewing.gate())["manifest"]["review"]["answered_and_closed"]
+    [origin] = await reviewing.world.column(
+        f"SELECT exchange_id::text FROM exchange_rounds WHERE round_id = '{first['round_id']}'"
+    )
+    assert closed["answered_in"] == {"review": origin, "round": 1}
+    assert closed["closed_by_the_reply_of"]["round"] == 1
+    assert closed["closed_by_the_reply_of"]["review"] != origin
+
+
+async def test_a_verdict_kept_only_as_evidence_is_shown_as_taking_no_effect(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-2.4: round 2's `resolved` arrives after the basis moved and is kept; round 3
+    resolves the finding. Both are said, and the first is marked as having taken no
+    effect."""
+    await reviewing.with_counterpart(rounds=4)
+    await reviewing.propose(STANDARD_RATE)
+    first = await reviewing.owed()
+    await reviewing.reply(first, **challenge())
+    [finding] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+    await reviewing.respond(first["round_id"], restate=True,
+                            findings=[{"finding": finding, "verdict": "rebutted", "why": "no"}])  # fmt: skip
+    second = await reviewing.owed()
+    question = await reviewing.world.ask(None)
+    await reviewing.world.answer(question, "exports are zero-rated")
+    await reviewing.reply(second, disposition="ACCEPT",
+                          verdicts=[{"finding": finding, "verdict": "resolved",
+                                     "why": "too early"}])  # fmt: skip
+    await reviewing.reconfirm()
+    await reviewing.reply(await reviewing.owed(), disposition="ACCEPT",
+                          verdicts=[{"finding": finding, "verdict": "resolved",
+                                     "why": "now"}])  # fmt: skip
+
+    [resolved] = (await reviewing.gate())["manifest"]["review"]["resolved"]
+    counterpart = [each for each in resolved["what_was_said"] if "the_counterpart" in each]
+    assert [(each["why"], "took_no_effect" in each) for each in counterpart] == [
+        ("too early", True), ("now", False)
+    ]  # fmt: skip
+
+
+async def test_the_counterpart_is_told_to_give_only_the_lists_it_is_offered(
+    reviewing: Reviewing,
+) -> None:
+    """S4-S4-2.5: a first round offers no verdicts and says so; a round with a finding to
+    give a verdict on offers it and asks for it."""
+    await reviewing.with_counterpart()
+    await reviewing.propose(STANDARD_RATE)
+    first = Counterpart(challenging)
+    await (await reviewing.counterpart(first)).carry_out(await reviewing.work("counterpart"))
+    [finding] = await reviewing.world.column("SELECT finding_id::text FROM exchange_findings")
+    await (await reviewing.analyst(Reviewer({
+        "outcome": "delivered", "assumptions": [],
+        "delivered": {"findings": [{"finding": finding, "verdict": "rebutted", "why": "UK"}],
+                      "then": "restate"},
+    }))).carry_out(await reviewing.work("respond"))  # fmt: skip
+    second = Counterpart(accepting)
+
+    await (await reviewing.counterpart(second)).carry_out(await reviewing.work("counterpart"))
+
+    told_first, told_second = first.asked[0].briefing, second.asked[0].briefing
+    assert "you give no verdicts" in told_first and "Give findings, asks, each a list" in told_first
+    assert "Give verdicts, findings, asks, each a list" in told_second
+    assert "verdicts" not in first.asked[0].schema["properties"]
+    assert "verdicts" in second.asked[0].schema["properties"]

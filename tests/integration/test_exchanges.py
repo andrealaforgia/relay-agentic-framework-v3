@@ -911,7 +911,10 @@ async def test_a_request_asked_again_keeps_the_answer_the_counterpart_saw(review
     assert done["outcome"] == "not_agreed"
     [shown] = (await review.gate())["manifest"]["review"]["asked"]
     assert shown["request"] == str(asked["request_id"]) and shown["note"] == "unanswered"
-    assert shown["answered_before_and_asked_again"] == [{"answer": "net", "seen_in_round": 2}]
+    [earlier] = shown["answered_before_and_asked_again"]
+    # Seen in round 2 of the review it was asked in: round numbers start again in each.
+    assert (earlier["answer"], earlier["seen_in_round"]) == ("net", 2)
+    assert earlier["seen_in_review"]
 
 
 async def test_an_approval_of_a_reviewed_roadmap_is_on_record_with_the_material_approved(
@@ -1015,7 +1018,10 @@ async def test_a_requests_history_is_carried_on_and_a_request_is_repeated_once_a
     )  # fmt: skip
 
     [shown] = (await review.gate())["manifest"]["review"]["asked"]
-    assert shown["answered_before_and_asked_again"] == [{"answer": "net", "seen_in_round": 2}]
+    [earlier] = shown["answered_before_and_asked_again"]
+    # Seen in round 2 of the review it was asked in: round numbers start again in each.
+    assert (earlier["answer"], earlier["seen_in_round"]) == ("net", 2)
+    assert earlier["seen_in_review"]
 
 
 async def test_an_approval_of_a_reviewed_roadmap_names_its_material_and_so_does_its_replay(
