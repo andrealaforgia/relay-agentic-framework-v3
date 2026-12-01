@@ -54,6 +54,12 @@ async def status_in(
             "SELECT a.kind, a.role, a.state, a.feature_id, a.story_id, a.behaviour_id, "
             "a.parked, a.grant_id IS NOT NULL AS taken, "
             "a.not_before > clock_timestamp() AS waits, a.not_before, a.waiting_because, "
+            # A budget that is used up stops the work of its scope, as a pause does.
+            "(SELECT string_agg(CASE b.scope WHEN 'project' THEN 'the project' "
+            "ELSE b.scope || ' ' || b.scope_id END, ', ') FROM budgets b "
+            "WHERE b.project_id = a.project_id AND b.occasion_id IS NOT NULL "
+            "AND (b.scope = 'project' OR (b.scope = 'feature' AND b.scope_id = a.feature_id) "
+            "OR (b.scope = 'story' AND b.scope_id = a.story_id))) AS budget_used_up, "
             "EXISTS (SELECT 1 FROM questions q WHERE q.asked_for = a.assignment_id "
             "AND q.state = 'open') AS asking, "
             "EXISTS (SELECT 1 FROM inbox_items i JOIN invocations v USING (invocation_id) "
@@ -111,6 +117,11 @@ async def status_in(
                     if each["parked"]
                     else "waiting on a question to the Product Owner"
                     if each["state"] == "asked"
+                    # Stopped by a budget: no worker will be given it until it is raised, whatever
+                    # else it is waiting for.
+                    else f"stopped: the budget of {each['budget_used_up']} is used up "
+                    "(`relay budget show`, `relay inbox`)"
+                    if each["budget_used_up"] and not each["taken"]
                     # Its calls have been giving nothing: why, in the provider's words,
                     # and from when it may be taken up (S5-2.5).
                     else f"waiting until {each['not_before']:%Y-%m-%d %H:%M:%S %Z} before it "
@@ -211,7 +222,9 @@ def inbox_text(items: list[Item]) -> str:
     for item in items:
         handle = item.handle or item.item_id
         lines.append(f"{handle}  {item.kind:<12}  {item.about}")
-        lines.append(f"    can be: {', '.join(item.actions)}   (`relay show {handle}`)")
+        # A kind with nothing done to the item itself says what can be done in what it shows.
+        can_be = ", ".join(item.actions) or "see what can be done"
+        lines.append(f"    can be: {can_be}   (`relay show {handle}`)")
     return "\n".join(lines)
 
 
@@ -220,7 +233,7 @@ def item_text(item: Item) -> str:
 
     return (
         f"{item.about}\n\nitem {item.item_id} ({item.kind}), waiting since {item.waiting_since}\n"
-        f"can be: {', '.join(item.actions)}\n\n"
+        f"can be: {', '.join(item.actions) or 'see what_can_be_done below'}\n\n"
         f"{json.dumps(item.evidence, indent=2, sort_keys=True, default=str)}\n\n"
         f"as shown: {item.basis}"
     )
@@ -356,3 +369,45 @@ def ledger_text(events: list[dict[str, Any]]) -> str:
         f"{json.dumps(each['payload'], sort_keys=True, default=str)}"
         for each in events
     )
+
+
+def budgets_text(found: list[dict[str, Any]]) -> str:
+    """Every budget of a project as it stands. A figure of cost is never shown without
+    what it leaves out, and never as if it were a bill (PO-9, D-20, D-22)."""
+    if not found:
+        return (
+            "no budget is set: nothing bounds what this project may use but each call's own "
+            "cap. Set one with `relay budget set --whole-project --calls N`"
+        )
+    lines = [
+        (
+            "Budgets bound use as Relay measures it. Cost is in US dollars at API prices: on a "
+            "subscription it counts against the plan's limits and is not a bill. `relay doctor`'s "
+            "boundary runs are no project's work and are not counted, here or in `relay costs`."
+        ),
+        "",
+    ]
+    for each in found:
+        of = "the project" if each["scope"] == "project" else f"{each['scope']} {each['scope_id']}"
+        limits, used = each["limits"], each["used"]
+        lines.append(
+            f"{of}: "
+            + ("USED UP (" + ", ".join(each["reached"]) + "): its work is stopped"
+               if each["exhausted"] else "available")
+            + f"   (revision {each['revision']})"
+        )  # fmt: skip
+        lines.append(f"    calls   {used['calls']} of {limits['calls']}")
+        if limits["cost_usd"] is not None or used["calls_of_unknown_cost"]:
+            lines.append(
+                f"    cost    {used['cost_usd_known']} known"
+                + (f" of {limits['cost_usd']}" if limits["cost_usd"] is not None else "")
+                + f" US dollars at API prices; {used['calls_of_unknown_cost']} call(s) of "
+                "unknown cost are not in that figure"
+            )
+        if limits["tokens"] is not None:
+            lines.append(
+                f"    tokens  {used['tokens_known']} known of {limits['tokens']}; "
+                f"{used['calls_with_incomplete_tokens']} call(s) with incomplete reports are "
+                "not in that figure"
+            )
+    return "\n".join(lines)

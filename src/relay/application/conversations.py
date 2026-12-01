@@ -107,7 +107,7 @@ async def begin_turn(
         if used_up is not None:
             raise TurnRefused(
                 f"{used_up}: no turn is made until it is raised (`relay budget show`, then "
-                "`relay budget set --project --calls N`)"
+                "`relay budget set --whole-project --calls N`)"
             )
         row = await (
             await connection.execute(

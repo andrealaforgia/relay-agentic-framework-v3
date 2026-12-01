@@ -22,7 +22,14 @@ from typing import Any
 import redis.asyncio as redis
 
 from relay import processes
-from relay.application import authority, confirmation, conversations, exchanges, prepared
+from relay.application import (
+    authority,
+    budgets,
+    confirmation,
+    conversations,
+    exchanges,
+    prepared,
+)
 from relay.application.boundaries import Boundaries
 from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.inbox import Inbox
@@ -866,6 +873,20 @@ async def _require_made_here(pool: Pool, request_id: str) -> None:
             )
 
 
+async def _budgets(asked: argparse.Namespace) -> int:
+    """Every budget of the project as it stands: read by anyone, changes nothing."""
+    async with _opened() as (pool, _):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+        except NoProject as none:
+            print(f"relay: {none}", file=sys.stderr)
+            return 1
+        async with pool.connection() as connection:
+            found = await budgets.of_project(connection, project)
+    print(json.dumps(found, indent=2) if asked.json else reading.budgets_text(found))
+    return 0
+
+
 async def _decide(asked: argparse.Namespace, command: Sequence[str]) -> int:
     """One decision of the Product Owner's: resolved against the record, shown on the
     terminal, confirmed by the passphrase, carried out under a handle taken first, and
@@ -1408,6 +1429,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     extending.add_argument("--request-id", help=repeat)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
+    budgeting = commands.add_parser(
+        "budget", help="what a project, a feature or a story may use, and what it has used"
+    )
+    of_budget = budgeting.add_subparsers(dest="doing", required=True)
+    showing_budgets = of_budget.add_parser("show", help="every budget as it stands")
+    showing_budgets.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+    )
+    showing_budgets.add_argument("--json", action="store_true", help="the same facts, as JSON")
+    setting_budget = of_budget.add_parser(
+        "set",
+        help="set a scope's budget, or change its limits: what was used stays used",
+    )
+    setting_budget.set_defaults(verb="budget", reason=None)
+    whose = setting_budget.add_mutually_exclusive_group(required=True)
+    whose.add_argument("--whole-project", action="store_true", help="the project's own budget")
+    whose.add_argument("--feature", metavar="FEATURE", help="a feature's budget")
+    whose.add_argument("--story", metavar="STORY", help="a story's budget")
+    setting_budget.add_argument(
+        "--calls", required=True, type=int, help="the most calls: every budget has this"
+    )
+    setting_budget.add_argument(
+        "--cost", help="the most cost, in US dollars at API prices (use, not a bill)"
+    )
+    setting_budget.add_argument("--tokens", type=int, help="the most tokens")
+    setting_budget.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+    )
+    setting_budget.add_argument(
+        "--request-id", help="repeat a request: what it did is returned, nothing is done again"
+    )
     doctoring = commands.add_parser(
         "doctor", help="what would stop Relay working here, and what to do about each"
     )
@@ -1558,6 +1610,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_passphrase(asked, given))
         if asked.command == "policy":
             return asyncio.run(_policy(asked, given))
+        if asked.command == "budget" and asked.doing == "show":
+            return asyncio.run(_budgets(asked))
+        if asked.command == "budget":
+            # A scope has a type as well as a name: a feature and a story may share one
+            # (S6-2.7).
+            asked.target = (
+                "project"
+                if asked.whole_project
+                else f"feature:{asked.feature}"
+                if asked.feature
+                else f"story:{asked.story}"
+            )
+            asked.text = f"{asked.calls},{asked.cost or 'none'},{asked.tokens if asked.tokens is not None else 'none'}"
+            return asyncio.run(_decide(asked, given))
         if asked.command == "counterpart" and asked.doing == "extend":
             # The contract's name for `relay extend` (S4-3.6, S4-S3B-1.13).
             return asyncio.run(_decide(asked, given))

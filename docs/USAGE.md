@@ -255,6 +255,26 @@ The passphrase is what makes a decision yours. It is read from your terminal and
 
 **Never tell it to the Interpreter, or to any AI agent, and do not type it where one can read your terminal.** An agent that knows your passphrase can decide for you, and Relay cannot tell the difference. Change it with `relay passphrase`.
 
+## Budgets
+
+A budget bounds what a project, a feature or a story may use. Set one before you leave Relay working unattended.
+
+```sh
+relay budget set --whole-project --calls 200 --cost 20
+relay budget set --feature F1 --calls 60
+relay budget set --story S1 --calls 20 --tokens 2000000
+relay budget show
+```
+
+- **It bounds use, not money.** Cost is in US dollars at API prices. On a subscription it counts against your plan's limits and is not a bill.
+- **Every budget has a limit on calls,** because calls are the one thing Relay can always count. Cost and tokens are counted where they are known. A Codex call has no price Relay knows, so `relay budget show` says how many calls its cost figure leaves out.
+- **`relay session` turns count** against the project's budget, one call a turn. `relay doctor`'s boundary runs do not: they are no project's work.
+- **When a budget reaches a limit, its work stops,** as it does when you pause. Calls already running finish, and their results are kept and not applied. `relay inbox` has an item for it, `relay status` says which work is stopped, and the ledger has `budget.exhausted`.
+- **A budget is not a hard ceiling.** It is checked when a call is admitted, so calls running when it is reached can take it over, each by at most its own cap.
+- **To go on, raise it** with `relay budget set` again. What was used stays used: with 9 of 10 calls used, raising to 11 leaves 2. Or `relay cancel F1`, or leave it stopped.
+- **Each stop is separate.** Raising a story's budget does not lift the project's, a pause, or an open question.
+- A budget can be lowered. One set at or below what is used stops its work at once. A budget cannot be removed.
+
 ## A second opinion on the roadmap
 
 You can have each roadmap reviewed, before it reaches you, by a counterpart on another provider: the Analyst's own agent, run through the Codex CLI. The counterpart is shown exactly what you would be shown at the gate, says whether it holds and why not, and the Analyst answers. They go back and forth for a few rounds at most, and then the roadmap comes to you with the review beside it:
@@ -318,6 +338,7 @@ Between them they say what is not running, what work is owed and to whom, and wh
 | `cannot launch` under a worker in `relay watch`, or in `relay doctor` | That worker's CLI is missing or silent, or its exact runtime has no boundary pass | `relay doctor` prints the command that puts it right, for the right provider, project and review. The worker checks again by itself every minute |
 | `dead letters` in `relay doctor` | A message on a role's queue could not be read, named work it had no business naming, or failed three times. It is kept, with why. The work it announced is still owed, and is announced again | If they keep coming, put right what the latest one names |
 | `transport.unreachable` in `relay ledger` | The control plane lost its Redis. `transport.restored` follows when it is back. Nothing owed is lost in between | Start Redis again if it is down: `docker compose up -d` |
+| `stopped: the budget of ... is used up` in `relay status`, and a **budget used up** in the inbox | A budget you set has reached a limit. Nothing new starts in its scope | `relay show <handle>` says what was used; `relay budget set` raises it, see Budgets above |
 | You want a feature to wait | | `relay pause F1 --reason "..."`, later `relay resume F1` |
 | You want a feature gone | It cannot be undone | `relay cancel F1 --reason "..."` |
 

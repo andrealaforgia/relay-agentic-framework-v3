@@ -12,8 +12,10 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
+from relay.application import budgets
 from relay.application.inbox import (
     COUNTERPART_NEEDED,
     FINAL_CHECK,
@@ -40,7 +42,7 @@ from relay.runtime import Relay
 PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 
 # The verbs that carry words of the person's own, and which.
-TAKES_TEXT = ("answer", "replace-decision", "start", "extend")
+TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget")
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
 VERBS = (
@@ -148,6 +150,8 @@ async def resolve(
         return await _on_a_decision(relay, project_id, target, text)
     if verb == "extend":
         return await _on_a_review(relay, project_id, target, text)
+    if verb == "budget":
+        return await _on_a_budget(relay, project_id, target, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if item is None:
         if verb == "reject":
@@ -219,6 +223,61 @@ async def resolve(
     return Decision(
         verb, shown, f"{project_id}:{verb}:{item.item_id}:{said}", item.basis, carry_out,
         item.item_id, f"{verb} {item.kind.replace('_', ' ')} {item.handle} in {project_id}",
+    )  # fmt: skip
+
+
+async def _on_a_budget(relay: Relay, project_id: str, scope: str, limits: str | None) -> Decision:
+    """Set a scope's budget, or change its limits. `scope` is `project`, `feature:F1` or
+    `story:S1`; `limits` is calls, cost and tokens, each a number or `none`."""
+    calls, cost, tokens = (limits or ",,").split(",")
+    try:
+        if int(calls) < 0 or (cost != "none" and Decimal(cost) < 0):
+            raise ValueError
+        if tokens != "none" and int(tokens) < 0:
+            raise ValueError
+    except ValueError, ArithmeticError:
+        raise CannotDecide(
+            "a budget has a limit on calls, a whole number, and may have --cost and --tokens"
+        ) from None
+    kind, _, named = scope.partition(":")
+    of = "the project" if kind == "project" else f"{kind} {named}"
+    async with relay.pool.connection() as connection:
+        now = [
+            each
+            for each in await budgets.of_project(connection, project_id)
+            if (each["scope"], each["scope_id"] or "") == (kind, named)
+        ]
+    revision = now[0]["revision"] if now else 0
+    used = now[0]["used"]["calls"] if now else 0
+    shown = (
+        f"In {project_id}, you are about to "
+        + ("change" if now else "set")
+        + f" the budget of {of}:\n\n  calls: {calls}"
+        + (f", {used} used already" if now else "")
+        + f"\n  cost: {cost} US dollars at API prices\n  tokens: {tokens}\n\n"
+        "A budget bounds use as Relay measures it. Cost is at API prices: on a subscription "
+        "it counts against your plan's limits and is not a bill. A call with no price "
+        "Relay knows is bounded by the limit on calls alone. What was used stays used.\n"
+        + (
+            "\nThis limit is at or below what is used: the budget will be used up at once, "
+            f"and the work of {of} stopped.\n"
+            if int(calls) <= used
+            else ""
+        )
+    )
+
+    async def carry_out(request_id: str) -> Receipt:
+        return await relay.features.budget(
+            project_id,
+            HumanAction(
+                PRODUCT_OWNER, request_id, scope, "budget",
+                {"calls": calls, "cost_usd": cost, "tokens": tokens, "revision": str(revision)},
+            ),
+        )  # fmt: skip
+
+    return Decision(
+        "budget", shown, f"{project_id}:budget:{scope}:{limits}", f"budget:{scope}:{revision}",
+        carry_out, scope, f"set the budget of {of} in {project_id}",
     )  # fmt: skip
 
 

@@ -1,6 +1,6 @@
 """Everything waiting for the Product Owner, in one list.
 
-Five kinds of thing, each with what there is to see and what can be done about it:
+Seven kinds of thing, each with what there is to see and what can be done about it:
 
     gate           a roadmap, a story or a replacement put to the person
     final_check    a feature's final check that failed on trunk
@@ -9,6 +9,8 @@ Five kinds of thing, each with what there is to see and what can be done about i
     refused_push   an integration the repository refused
     counterpart_needed
                    a roadmap's review that requires a counterpart, and none can be had
+    budget_used_up a budget that has reached a limit, whose scope is stopped until it is
+                   raised
 
 Each item has an identity, which is the identity of the record it is about, and a
 `basis`: what the person was shown of it. A decision names the item and, where the
@@ -26,13 +28,14 @@ from typing import Any
 
 from relay.persistence.database import Connection, Pool
 
-GATE, FINAL_CHECK, QUESTION, PARKED_CALL, REFUSED_PUSH, COUNTERPART_NEEDED = (
+GATE, FINAL_CHECK, QUESTION, PARKED_CALL, REFUSED_PUSH, COUNTERPART_NEEDED, BUDGET_USED_UP = (
     "gate",
     "final_check",
     "question",
     "parked_call",
     "refused_push",
     "counterpart_needed",
+    "budget_used_up",
 )
 
 # What can be done about each kind. `reject` is a story gate's alone.
@@ -45,6 +48,9 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     # Want the counterpart's work again, or go on without it. More calls are allowed by
     # `relay extend`, of the feature.
     COUNTERPART_NEEDED: ("retry", "waive"),
+    # Nothing is done to the item itself: the budget is raised, by `relay budget set` of
+    # its scope, or its feature cancelled, or it is left stopped. The item says which.
+    BUDGET_USED_UP: (),
 }
 
 
@@ -488,7 +494,93 @@ async def items_in(connection: Connection, project_id: str) -> list[Item]:
                 (review["since"] or review["started_at"]).isoformat(timespec="seconds"),
             )
         )
+    used_up = await (
+        await connection.execute(
+            "SELECT b.*, o.opened_at, (SELECT s.feature_id FROM stories s WHERE "
+            "s.project_id = b.project_id AND s.story_id = b.scope_id) AS story_of "
+            "FROM budgets b JOIN budget_occasions o ON o.occasion_id = b.occasion_id "
+            "WHERE b.project_id = %s",
+            (project_id,),
+        )
+    ).fetchall()
+    for budget in used_up:
+        shown = budget_evidence(budget)
+        found.append(
+            Item(
+                str(budget["occasion_id"]),
+                BUDGET_USED_UP,
+                f"the budget of {shown['of']} is used up ({', '.join(shown['reached'])}): "
+                "its work is stopped until it is raised",
+                budget["scope_id"]
+                if budget["scope"] == "feature"
+                else budget["story_of"]
+                if budget["scope"] == "story"
+                else None,
+                shown,
+                ACTIONS[BUDGET_USED_UP],
+                # This occasion, of this budget as it now stands: a change of its limits
+                # is another thing to have seen.
+                f"budget:{budget['occasion_id']}:{budget['revision']}",
+                budget["opened_at"].isoformat(timespec="seconds"),
+            )
+        )
     return [
         dataclasses.replace(each, handle=_handle(each.item_id, found))
         for each in sorted(found, key=lambda each: (each.waiting_since, each.item_id))
     ]
+
+
+def budget_evidence(budget: Any) -> dict[str, Any]:
+    """What a person is shown of a budget that is used up, and what they may do about it
+    for a scope of its kind (S6-1.5). The figures are use as Relay measures it, at API
+    prices: on a subscription, not a bill (D-20, D-22)."""
+    scope, scope_id = budget["scope"], budget["scope_id"]
+    of = "the project" if scope == "project" else f"{scope} {scope_id}"
+    select = "--whole-project" if scope == "project" else f"--{scope} {scope_id}"
+    reached = [
+        name
+        for name, used, limit in (
+            ("calls", budget["calls_used"], budget["calls_limit"]),
+            ("cost", budget["cost_used_usd"], budget["cost_limit_usd"]),
+            ("tokens", budget["tokens_used"], budget["tokens_limit"]),
+        )
+        if limit is not None and used >= limit
+    ]
+    return {
+        "of": of,
+        "reached": reached,
+        "revision": budget["revision"],
+        "limits": {
+            "calls": budget["calls_limit"],
+            "cost_usd": None if budget["cost_limit_usd"] is None else str(budget["cost_limit_usd"]),
+            "tokens": budget["tokens_limit"],
+        },
+        "used": {
+            "calls": budget["calls_used"],
+            "cost_usd_known": str(budget["cost_used_usd"]),
+            "calls_of_unknown_cost": budget["calls_of_unknown_cost"],
+            "tokens_known": budget["tokens_used"],
+            "calls_with_incomplete_tokens": budget["calls_with_incomplete_tokens"],
+        },
+        "what_the_figures_are": (
+            "use as Relay measures it, in US dollars at API prices: on a subscription it "
+            "counts against the plan's limits and is not a bill"
+        ),
+        "what_can_be_done": [
+            (
+                f"raise it: `relay budget set {select} --calls N` (with --cost and --tokens if "
+                "it has them); what was used stays used"
+            ),
+            *(
+                []
+                if scope == "project"
+                else ['stop for good: `relay cancel <feature> --reason "..."`']
+            ),
+            "leave it: "
+            + (
+                "every feature of the project waits"
+                if scope == "project"
+                else "the feature waits here"
+            ),
+        ],
+    }
