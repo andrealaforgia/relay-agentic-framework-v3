@@ -23,6 +23,7 @@ from relay.application.boundaries import Boundaries
 from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.dead_letters import DeadLetters
 from relay.application.faults import Faults
+from relay.application.invocations import CONTROL_PLANE
 from relay.application.leadership import installation_of, lock_key
 from relay.application.workers import DETECTION, is_alive
 from relay.cli.terminal import visible
@@ -614,7 +615,11 @@ async def _detection(pool: Pool) -> list[Finding]:
                     what,
                     False,
                     "unknown: this worker was started before Relay recorded it",
-                    f"start the worker again: `relay worker start --role {each['role']}`",
+                    # The control plane's own carrier is started by `relay up`, and by
+                    # nothing else (S5-S3-2.6).
+                    "restart the control plane: stop `relay up` and start it again"
+                    if each["role"] == CONTROL_PLANE
+                    else f"start the worker again: `relay worker start --role {each['role']}`",
                 )
             )
             continue
@@ -639,8 +644,9 @@ async def _detection(pool: Pool) -> list[Finding]:
                 else f"the target ({asked_for}) is not what is in force on its lock's "
                 f"connection: {', '.join(f'{name} is {value}' for name, value in missed.items())}"
                 f". The server's own timeouts decide. {after}",
-                "connect the worker to PostgreSQL over TCP, directly, on a platform that "
-                "honours these settings, and start it again",
+                "connect it to PostgreSQL over TCP, directly, on a platform that honours "
+                "these settings, and start it again"
+                + (" (it is `relay up`'s own)" if each["role"] == CONTROL_PLANE else ""),
             )
         )
     return found

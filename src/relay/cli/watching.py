@@ -200,7 +200,9 @@ def board_text(facts: dict[str, Any]) -> str:
         # Each one there is a record of, idle or not: which is there and which is not.
         lines.append(
             f"  {each['role']:<9} {name(each['worker'])}  "
-            + ("lock held" if each["alive"] else "lock not held: gone")
+            # What is observed is the lock, not the process: a worker cut off from the
+            # database is gone to Relay and may be running still (S5-S3-2.7).
+            + ("lock held" if each["alive"] else "lock not held: gone to Relay")
         )
         if each["alive"]:
             for fault in each["cannot_launch"]:
@@ -264,7 +266,8 @@ def board_text(facts: dict[str, Any]) -> str:
                     (
                         "that worker's lock is held"
                         if each["holder_lock_held"]
-                        else "that worker's lock is NOT held: its process is gone"
+                        else "that worker's lock is NOT held: it is gone to Relay, and a "
+                        "call it had open may still answer"
                     )
                     if each["holder"] == "worker"
                     else (

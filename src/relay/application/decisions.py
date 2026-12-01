@@ -21,6 +21,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application.acting import fenced
 from relay.application.assignments import (
     ASSESS,
     RECONFIRM,
@@ -308,6 +309,9 @@ class Decisions:
             # Exclusively, as every roadmap write is: reconfirming a proposal looks at
             # the stories it edits, which others lock in their own order.
             await lock_gate(connection, project_id, exclusive=True)
+            # Whoever acts through this must still be the one to: an effect's try that
+            # was taken over decides nothing here (S5-S3-2.2).
+            await fenced(connection)
             await _locked_project(connection, project_id)
             statement = {"roadmap": feature_id, "basis": basis, "revision": revision}
             if not await _said_already(connection, project_id, grant, statement):
@@ -354,6 +358,9 @@ class Decisions:
         _require_role(principal, "analyst")
         async with self._pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id)
+            # Whoever acts through this must still be the one to: an effect's try that
+            # was taken over decides nothing here (S5-S3-2.2).
+            await fenced(connection)
             await lock_story(connection, project_id, story_id)
             await _locked_project(connection, project_id)
             statement = {"story": story_id, "basis": basis, "revision": revision}
@@ -393,6 +400,9 @@ class Decisions:
         _require_role(principal, "verifier")
         async with self._pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id)
+            # Whoever acts through this must still be the one to: an effect's try that
+            # was taken over decides nothing here (S5-S3-2.2).
+            await fenced(connection)
             row = await _locked_behaviour_row(connection, project_id, behaviour_id)
             await lock_story(connection, project_id, row["story_id"])
             await _locked_project(connection, project_id)
@@ -443,6 +453,9 @@ class Decisions:
         _require_role(principal, "verifier")
         async with self._pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id)
+            # Whoever acts through this must still be the one to: an effect's try that
+            # was taken over decides nothing here (S5-S3-2.2).
+            await fenced(connection)
             row = await _locked_behaviour_row(connection, project_id, behaviour_id)
             await lock_story(connection, project_id, row["story_id"])
             await _locked_project(connection, project_id)
@@ -509,6 +522,9 @@ class Decisions:
         _require_role(principal, "verifier")
         async with self._pool.connection() as connection, connection.transaction():
             await lock_gate(connection, project_id)
+            # Whoever acts through this must still be the one to: an effect's try that
+            # was taken over decides nothing here (S5-S3-2.2).
+            await fenced(connection)
             row = await _locked_behaviour_row(connection, project_id, behaviour_id)
             behaviour = load_behaviour(row)
             statement = {

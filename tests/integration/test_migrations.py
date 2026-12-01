@@ -93,6 +93,7 @@ SHIPPED = {
     "0044_faults_per_project_and_profile.sql": "06ee014e044965aa762fa0d539e645004fcb04e0c17906e309aba39132168df3",
     "0045_fault_reviews.sql": "2b41c0cf2dab17e9db6d6758d80dd673ec9d3eeda521ca996b6c836e75ee74a7",
     "0046_worker_detection.sql": "ae9e1fc3c192a14e6e67cb30bc2f6de3c5dd6a7ceb886ec7d8d9080772f9ff84",
+    "0047_leader_session.sql": "e1a2464b529c7c7e6115481483bcd93b1825148a251605e7a5d30b3a74d4d9d8",
 }
 
 

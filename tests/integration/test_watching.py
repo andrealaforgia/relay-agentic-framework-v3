@@ -338,7 +338,10 @@ async def test_a_holder_that_has_gone_is_said_to_have_gone(desk: Desk) -> None:
         assert build["held_by"] == str(holder.worker_id) and build["holder_lock_held"] is False
         assert str(other.worker_id) != build["held_by"]
         # 3C-S3-3.1: the two facts, and no conclusion about recovery drawn from them.
-        assert "(that worker's lock is NOT held: its process is gone)" in text
+        assert (
+            "(that worker's lock is NOT held: it is gone to Relay, and a call it had open "
+            "may still answer)" in text
+        )
         assert "not yet recovered" not in text
         # 3C-S3-2.2: the lock is gone; that the provider stopped is not known, nor said.
         assert "its worker's lock is GONE: whether the call is still running is not known" in text

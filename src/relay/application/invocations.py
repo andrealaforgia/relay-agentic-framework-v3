@@ -595,7 +595,10 @@ class Invocations:
                 # The result is known after all: the work is no longer waiting on a
                 # person, and if nobody has taken it up since, it is this call's again.
                 await _unpark(connection, assignment)
-            if late and live and state == "returned":
+            if late and live and state == "returned" and assignment["kind"] != "review":
+                # Not for a review: its reply is of a checkout made under the grant that
+                # was taken back, and a grant taken back stays so, whichever comes first,
+                # the reply or the next claim. The review is done again (S5-S3-2.4).
                 await connection.execute(
                     "UPDATE assignments SET state = 'granted', grant_id = %s, granted_to = %s, "
                     "granted_worker = %s, first_effect_at = now() "
@@ -854,7 +857,12 @@ class Invocations:
                 # and whoever has the authority takes it from here: the pass, under the
                 # control plane's term (S5-2.9, S5-3.6).
                 return "lost"
-            if worker.role == CONTROL_PLANE and term() is not None and not await is_led(connection):
+            under = term()
+            if (
+                worker.role == CONTROL_PLANE
+                and under is not None
+                and not await is_led(connection, under)
+            ):
                 # The control plane's carrier is alive, and the lock on the installation
                 # that authorises it is gone, though no successor has opened a term yet:
                 # it starts nothing either (S5-S3-1.2).
@@ -1269,8 +1277,12 @@ class Invocations:
                     self._session = None
                 if self._session is None:
                     self._session = await WorkerSession.start(self._pool, CONTROL_PLANE)
+                # This pass's own, for the whole of it: another project's pass replacing
+                # a lost carrier meanwhile leaves this one with the one it chose, which
+                # is then answered `lost` like any other (S5-S3-2.3).
+                carrier = self._session
             for each in known:
-                await self.apply(each["invocation_id"], self._session)
+                await self.apply(each["invocation_id"], carrier)
         # Last, so that a grant whose known result was just found unusable is taken back
         # in this same pass, and not left for the next one.
         for each in granted:

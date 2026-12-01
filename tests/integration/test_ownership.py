@@ -19,7 +19,7 @@ from tests.integration.test_invocations import (  # noqa: F401 - the fixture
     calling,
     said,
 )
-from tests.integration.test_review_task import NOTHING_FOUND, Reviewer
+from tests.integration.test_review_task import NOTHING_FOUND, Reviewer, replying
 from tests.integration.test_worker_stream import Served, served  # noqa: F401
 from tests.integration.trunk_world import PROJECT
 
@@ -236,6 +236,16 @@ async def test_a_control_plane_whose_lock_on_the_installation_is_gone_takes_no_e
     token = leadership._TERM.set(int(now))
     try:
         assert await calling.invocations.apply(invocation, carrier) == "lost"
+        # S5-S3-2.1: a successor has taken the installation's lock and not yet opened
+        # its term. The lock is held, by a session that is not this term's: still lost.
+        async with calling.world.database.connection() as successor:
+            await successor.set_autocommit(True)
+            key = leadership.lock_key(await leadership.installation_of(successor))
+            await successor.execute("SELECT pg_advisory_lock(%s, 1)", (key,))
+            try:
+                assert await calling.invocations.apply(invocation, carrier) == "lost"
+            finally:
+                await successor.execute("SELECT pg_advisory_unlock(%s, 1)", (key,))
         assert calling.applying.ran == []
     finally:
         leadership._TERM.reset(token)
@@ -366,3 +376,94 @@ async def test_a_review_whose_try_is_taken_over_as_it_is_accepted_decides_nothin
 
     assert taken_over and left != "applied"
     assert (await served.owed("qa"))["state"] != "done"
+
+
+async def test_a_reconfirmation_is_held_to_its_try_in_the_transaction_that_decides(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-2.2: the reconfirmation effect names its check, and each deciding
+    transaction asks it before changing anything. A try that was taken over leaves the
+    reconfirmation owed as it was; the current one completes it."""
+    from relay.application.acting import FENCE
+    from relay.application.authoring import ReconfirmTask
+    from relay.application.invocations import EffectRun, Overtaken
+
+    await calling.world.answer(await calling.world.ask("S1"))
+    owed = "SELECT count(*) FROM assignments WHERE kind = 'reconfirm' AND state <> 'done'"
+    [before] = await calling.world.column(owed)
+    assert before
+
+    async def taken_over(connection: Any) -> None:
+        raise Overtaken("this try of the effect was taken over while it ran")
+
+    token = FENCE.set(taken_over)
+    try:
+        with pytest.raises(Overtaken):
+            await calling.world.reconfirm_everything()
+    finally:
+        FENCE.reset(token)
+    assert await calling.world.column(owed) == [before]
+
+    await calling.world.reconfirm_everything()
+    assert await calling.world.column(owed) == [0]
+
+    # And the effect is what names the check, for the try it is.
+    seen: list[Any] = []
+
+    class Probe(ReconfirmTask):
+        def __init__(self) -> None:
+            pass
+
+        async def _reconfirmed(self, run: EffectRun) -> None:
+            seen.append(FENCE.get())
+
+    run = EffectRun({}, f"{uuid.uuid7()}:reconfirm", 1, uuid.uuid7())
+    await Probe()._reconfirm(run)
+    assert FENCE.get() is None
+    async with calling.world.database.connection() as connection:
+        with pytest.raises(Overtaken, match="taken over"):
+            await seen[0](connection)  # no such try is current: refused
+
+
+async def test_a_late_review_reply_does_not_bring_back_the_grant_that_was_taken_back(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S3-2.4: the reviewer was lost, its call parked and its grant taken back. Its
+    reply arrives before anybody has claimed the work again. The grant stays taken back,
+    as it would had the claim come first, and the review is done again."""
+    await served.worker("qa", Reviewer())
+    one = served.sessions[-1]
+    owed = await served.owed("qa")
+    grant = await served.world.claims.claim(one.principal, owed["assignment_id"], one.worker_id)
+    call = await served.task.prepare(owed, grant, None)
+    admission = await served.invocations.admit(one, owed["assignment_id"], grant, call.prepared)
+    assert admission.invocation_id is not None
+    await one.stop()
+    await served.invocations.recover(PROJECT)
+    assert (await served.owed("qa"))["grant_id"] is None
+
+    late = replying({"findings": [], "carried": []})
+    assert await served.invocations.record(admission.invocation_id, late) == "returned"
+
+    now = await served.owed("qa")
+    assert now["state"] == "wanted" and now["grant_id"] is None
+    await served.invocations.recover(PROJECT)
+    assert await served.world.column("SELECT state FROM invocations") == ["overtaken"]
+    assert (await served.owed("qa"))["state"] == "wanted"
+
+
+async def test_doctor_names_relay_up_for_the_control_planes_own_carrier(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-2.6."""
+    from relay.application.workers import WorkerSession
+    from relay.cli import doctor
+
+    carrier = await WorkerSession.start(calling.world.database, "control-plane")
+    calling.sessions.append(carrier)
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE workers SET detection = NULL")
+
+    [found] = await doctor._detection(calling.world.database)
+
+    assert not found.ok and "relay up" in found.do and "worker start" not in found.do

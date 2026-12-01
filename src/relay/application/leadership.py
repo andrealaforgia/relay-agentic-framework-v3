@@ -61,16 +61,20 @@ async def require_term(connection: Connection) -> None:
         raise NotLeader(f"term {mine} is over: the installation is at term {row['term']}")
 
 
-async def is_led(connection: Connection) -> bool:
-    """Whether some session holds the installation's lock at this moment, read from
-    PostgreSQL's own table of locks. A term that has not yet been superseded says only
-    that no successor has started: this says whether anyone leads now (S5-S3-1.2)."""
+async def is_led(connection: Connection, under: int) -> bool:
+    """Whether the installation's lock is held, at this moment, by the session that opened
+    the term `under`, read from PostgreSQL's own table of locks. A term that has not
+    been superseded says only that no successor has opened one yet; a lock that is held
+    says only that somebody leads. A successor takes the lock before it opens its term:
+    in between, the lock is its own and the term is still the old one, and nothing may
+    be done under the old term on the strength of that lock (S5-S3-1.2, S5-S3-2.1)."""
     row = await (
         await connection.execute(
             "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "JOIN installation i ON i.leader_pid = l.pid AND i.term = %s "
             "WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted "
             "AND l.objsubid = 2 AND l.classid = %s::bigint::oid AND l.objid = 1) AS led",
-            (await _lock_key(connection),),
+            (under, await _lock_key(connection)),
         )
     ).fetchone()
     return bool(row and row["led"])
@@ -129,7 +133,10 @@ class Leadership:
             await pool.putconn(held)
             raise AlreadyLed("another control plane is running against this database")
         opened = await (
-            await held.execute("UPDATE installation SET term = term + 1 RETURNING term")
+            await held.execute(
+                "UPDATE installation SET term = term + 1, leader_pid = pg_backend_pid() "
+                "RETURNING term"
+            )
         ).fetchone()
         assert opened is not None
         _TERM.set(int(opened["term"]))

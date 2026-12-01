@@ -17,11 +17,19 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from relay.application.acting import FENCE
 from relay.application.assignments import complete
 from relay.application.behaviours import rewrite_contract_in, specify_in
 from relay.application.closure import decisions_in_force
 from relay.application.decisions import Decisions, Evidence, _evidence_of
-from relay.application.invocations import Effect, EffectRun, Invocations, Overtaken, Prepared
+from relay.application.invocations import (
+    Effect,
+    EffectRun,
+    Invocations,
+    Overtaken,
+    Prepared,
+    require_current_try,
+)
 from relay.application.stories import (
     Dropped,
     Kept,
@@ -1376,6 +1384,15 @@ class ReconfirmTask(Authoring):
         await complete(connection, work["assignment_id"])
 
     async def _reconfirm(self, run: EffectRun) -> None:
+        # Every decision this makes is made in a service's own transaction, and is held
+        # there to this try still being the current one (S5-S3-2.2).
+        token = FENCE.set(lambda connection: require_current_try(connection, run))
+        try:
+            await self._reconfirmed(run)
+        finally:
+            FENCE.reset(token)
+
+    async def _reconfirmed(self, run: EffectRun) -> None:
         async with self._pool.connection() as connection:
             work = await _work(connection, run)
         delivered, read = run.invocation["reply"]["delivered"], run.invocation["evidence"]
