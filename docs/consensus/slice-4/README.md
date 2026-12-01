@@ -193,4 +193,4 @@ Reservations:
 
 Four steps (step 3 in two parts): 160 findings over fifteen rounds, all fixed; none accepted; each part's last round of fixes unreviewed. What it delivers: a second provider reviews the Analyst's roadmap before it reaches the Product Owner, under a policy (`required`, `best_effort`, `disabled`) and an allowance of calls, through workers on hosts whose bounds have been shown to hold, with every reply on record and the whole review shown at the gate. The Product Owner can retry, waive or extend a review that waits, and decides the roadmap whatever the review said.
 
-GATE
+`make check` on the commit that closes the slice, run with compiled files cleared first: 1700 tests, 7 skipped (the ones that call real providers).
