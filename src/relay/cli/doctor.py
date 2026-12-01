@@ -22,6 +22,7 @@ from relay.application import authority
 from relay.application.boundaries import Boundaries
 from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.dead_letters import DeadLetters
+from relay.application.faults import REMEDY, Faults
 from relay.application.leadership import installation_of, lock_key
 from relay.application.workers import is_alive
 from relay.cli.terminal import visible
@@ -189,6 +190,7 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
         )
     found += await counterpart_findings(pool, alive)
     found.append(await _dead_letters(pool))
+    found += await _faults(pool)
 
     # What the installation has been told.
     missing = [name for name in NEEDED if not settings.get(name)]
@@ -545,3 +547,37 @@ async def _dead_letters(pool: Pool) -> Finding:
         "what each announced is still owed, and is announced again; if they keep coming, "
         "put right what the latest names (each is kept in the `dead_letters` table)",
     )
+
+
+async def _faults(pool: Pool) -> list[Finding]:
+    """What stopped a worker launching, per runtime, as each worker last found it: open,
+    with when it was seen and last checked and what puts it right; or cleared, and how,
+    in the last day (S5-3.5)."""
+    found = []
+    for each in await Faults(pool).seen():
+        what = f"the {each['role']} worker on {each['host']}, launching {each['executable']}"
+        if each["cleared_at"] is None:
+            found.append(
+                Finding(
+                    what,
+                    False,
+                    visible(
+                        f"cannot launch ({each['kind']}): {each['why']}; seen "
+                        f"{each['observed_at']:%Y-%m-%d %H:%M:%S %Z}, last checked "
+                        f"{each['checked_at']:%Y-%m-%d %H:%M:%S %Z}"
+                    ),
+                    REMEDY[each["kind"]],
+                )
+            )
+        else:
+            found.append(
+                Finding(
+                    what,
+                    True,
+                    visible(
+                        f"could not launch ({each['kind']}) until "
+                        f"{each['cleared_at']:%Y-%m-%d %H:%M:%S %Z}, cleared since"
+                    ),
+                )
+            )
+    return found

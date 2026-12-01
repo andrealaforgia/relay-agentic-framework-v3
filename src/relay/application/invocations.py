@@ -77,6 +77,9 @@ FIRST_WAIT_SECONDS, LONGEST_WAIT_SECONDS = 30, 900
 # nothing of the provider: it is not one of the calls that gave nothing.
 STOPPED_BEFORE_THE_CALL = "the worker was told to stop before the call"
 CUT_SHORT_BEFORE_THE_CALL = "cut short before the call began"
+# An admission that committed and whose answer its worker never heard: the worker named
+# the call before asking, and launched nothing (S5-3.2).
+ADMISSION_UNHEARD = "its admission was not heard by its worker, which launched nothing"
 # The role of the control plane's own session, and whose an effect is when it is its.
 CONTROL_PLANE = "control-plane"
 ON_A_PARKED_CALL = {"retry": frozenset[str](), "set_aside": frozenset[str]()}
@@ -246,6 +249,7 @@ class Invocations:
         prepared: Prepared,
         *,
         authorised: Callable[[Connection], Awaitable[uuid.UUID | str | None]] | None = None,
+        invocation_id: uuid.UUID | None = None,
     ) -> Admission:
         """Decide, under the assignment's lock, whether a provider may be called now.
 
@@ -305,7 +309,9 @@ class Invocations:
                 return Admission("refused", reason=assessment)
             if authorised is not None and assessment is None:
                 return Admission("refused", reason=BOUNDS_NOT_SHOWN)
-            invocation_id = uuid.uuid7()
+            # Named by the caller where it chose a name: a worker that never hears this
+            # answer can still find the call by it (S5-3.2).
+            invocation_id = invocation_id or uuid.uuid7()
             if assignment["kind"] == "counterpart":
                 # A counterpart's call is one of the exchange's allowance: a slot is taken
                 # here, in the transaction that admits it, before anything else is written,
@@ -1115,6 +1121,15 @@ class Invocations:
         reason: str | None = latest["reason"]
         return reason
 
+    async def exists(self, invocation_id: uuid.UUID) -> bool:
+        async with self._pool.connection() as connection:
+            row = await (
+                await connection.execute(
+                    "SELECT 1 FROM invocations WHERE invocation_id = %s", (invocation_id,)
+                )
+            ).fetchone()
+        return row is not None
+
     async def reason_of(self, invocation_id: uuid.UUID) -> str | None:
         """Why a call gave nothing usable, for the briefing of the next."""
         async with self._pool.connection() as connection:
@@ -1363,7 +1378,9 @@ def _gave_nothing(state: str, reason: str | None) -> bool:
     """Whether a call's ending is one that got nothing. A call never launched because its
     worker was stopped says nothing of the provider, and is not one."""
     if state == "not_started":
-        return not (reason or "").startswith((STOPPED_BEFORE_THE_CALL, CUT_SHORT_BEFORE_THE_CALL))
+        return not (reason or "").startswith(
+            (STOPPED_BEFORE_THE_CALL, CUT_SHORT_BEFORE_THE_CALL, ADMISSION_UNHEARD)
+        )
     # An uncertain call is not among them: it may have run and been paid for, and what a
     # person is asked about it is that.
     return state in ("throttled", "errored", "rejected")

@@ -88,6 +88,7 @@ SHIPPED = {
     "0039_calls_that_give_nothing.sql": "192e2d371ae9d35f01e0f76bb111276b5cd1d3f0cd1ea2e743516861a5577a5a",
     "0040_retries_and_limits.sql": "1b9bf1038a6a00b6e9989b584bbb6539af8aeb3d18dcf6be6d6ecf0f5ea54607",
     "0041_outstanding_retries.sql": "aaf2a6f8708653432dff03d6453e0cac1599a992eea7e7c2bf593eedfb9133b0",
+    "0042_outages_caps_and_hosts.sql": "cfa2ee14853898e53809bc5bb3d82dd18bdeb6f2619ec2680bb08e24c18f9916",
 }
 
 

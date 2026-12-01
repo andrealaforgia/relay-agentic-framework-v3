@@ -281,6 +281,19 @@ async def test_an_amendment_is_the_next_round_of_the_same_exchange_on_the_same_a
     assert "NOT agreed" in review_shown["said"]
 
 
+async def test_agreement_on_the_last_round_allowed_is_not_the_cap_being_reached(
+    review: Review,
+) -> None:
+    """S5-1.8: the rounds are spent, and they are not why the gate opens."""
+    await review.with_counterpart(rounds=1)
+    await review.propose(STANDARD_RATE)
+
+    done = await review.reply(await review.owed(), disposition="ACCEPT")
+
+    assert done["outcome"] == "agreed"
+    assert await review.rows("SELECT * FROM events WHERE event_type = 'exchange.cap_reached'") == []
+
+
 async def test_a_cap_of_one_and_a_first_challenge_is_not_agreed_with_no_answer(
     review: Review,
 ) -> None:
@@ -295,6 +308,11 @@ async def test_a_cap_of_one_and_a_first_challenge_is_not_agreed_with_no_answer(
     assert outstanding["the_analyst_answered"] == (
         "nothing: there was no round left in which to answer"
     )
+    # Said once, on the ledger (S5-1.8).
+    [cap] = await review.rows(
+        "SELECT payload FROM events WHERE event_type = 'exchange.cap_reached'"
+    )
+    assert (cap["payload"]["rounds"], cap["payload"]["cap"]) == (1, 1)
 
 
 async def test_a_request_answered_and_then_an_outage_is_not_agreed_and_says_who_saw_what(
@@ -753,6 +771,17 @@ async def test_a_required_review_reconfirmed_onto_a_spent_cap_waits_for_a_decisi
 
     assert await review.rows("SELECT * FROM gates") == []
     assert await review.world.column("SELECT state FROM exchanges") == ["waiting"]
+    # The spent round is why it waits: said once, and not again when it is reconfirmed
+    # again (S5-1.8).
+    assert await review.world.column(
+        "SELECT count(*) FROM events WHERE event_type = 'exchange.cap_reached'"
+    ) == [1]
+    question = await review.world.ask(None)
+    await review.world.answer(question, "and imports too")
+    await review.reconfirm()
+    assert await review.world.column(
+        "SELECT count(*) FROM events WHERE event_type = 'exchange.cap_reached'"
+    ) == [1]
 
 
 async def test_an_outage_while_the_basis_has_moved_opens_nothing_either(review: Review) -> None:

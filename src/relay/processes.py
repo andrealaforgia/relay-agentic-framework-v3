@@ -26,6 +26,7 @@ from relay.application.leadership import (
     current_term,
     term_for_share,
 )
+from relay.application.outages import Outages
 from relay.application.worker import Provider, Worker
 from relay.application.workers import LostIdentity, WorkerSession
 from relay.persistence.outbox import OutboxPublisher
@@ -71,6 +72,7 @@ async def control_plane(
     woken: dict[str, asyncio.Event] = {}
     replaced = asyncio.Event()
     publisher = OutboxPublisher(relay.pool, relay.streams)
+    outages = Outages(relay.pool)
     tasks: dict[str, asyncio.Task[None]] = {}
     started_for: set[str] = set()
 
@@ -131,6 +133,7 @@ async def control_plane(
 
     woken_for_all, listening_now = asyncio.Event(), asyncio.Event()
     reached = True
+    failure = ""
     listening = asyncio.create_task(listen())
     try:
         # Before the first pass: a wake sent while that pass runs is then heard, and
@@ -160,6 +163,14 @@ async def control_plane(
                 if reached:
                     _say(f"relay: Redis cannot be reached, and is tried again: {unreachable}")
                 reached = False
+                failure = f"{unreachable!r}"[:300]
+            # On every project's ledger, once per outage (S5-1.8): the transition is
+            # recorded each turn it is seen, and is a no-op while it stands.
+            with contextlib.suppress(NotLeader):
+                if reached:
+                    await outages.reached()
+                else:
+                    await outages.unreachable(failure)
             async with relay.pool.connection() as connection:
                 projects = await (
                     await connection.execute("SELECT project_id FROM projects ORDER BY project_id")
@@ -314,6 +325,7 @@ async def worker(
                 # What failed handlings left in the database is finished whether or not
                 # this worker's Redis may be read (S5-S1-2.2).
                 await serving.settle()
+                await serving.recheck()
             except LostIdentity:
                 raise
             except Exception as failure:  # noqa: BLE001 - said, and tried again next turn

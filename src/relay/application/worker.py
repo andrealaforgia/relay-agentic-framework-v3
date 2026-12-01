@@ -22,7 +22,9 @@ from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
 from relay.application.dead_letters import DeadLetters
+from relay.application.faults import MISSING, NO_PASS, Faults, answers
 from relay.application.invocations import (
+    ADMISSION_UNHEARD,
     BOUNDS_NOT_SHOWN,
     CUT_SHORT_BEFORE_THE_CALL,
     STOPPED_BEFORE_THE_CALL,
@@ -157,6 +159,7 @@ class Worker:
         self._claims = claims
         # Through the session's pool: a worker always has one, whatever else it was given.
         self._letters = DeadLetters(session.pool)
+        self._faults = Faults(session.pool)
         # Grants a failed handling could not give back yet, with the failure that held them.
         self._owed_back: dict[uuid.UUID, tuple[list[uuid.UUID], uuid.UUID]] = {}
         # Failures whose record was not seen to be written, kept as they were to be
@@ -164,6 +167,8 @@ class Worker:
         self._unrecorded: dict[uuid.UUID, dict[str, Any]] = {}
         # Handlings that succeeded and were not seen to be marked resolved.
         self._unresolved: set[uuid.UUID] = set()
+        # Calls whose admission was asked for and whose answer was not heard.
+        self._unheard: set[uuid.UUID] = set()
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -219,6 +224,14 @@ class Worker:
             left.append(await self._handle(streams, stream, project_id, entry))
         return left
 
+    async def recheck(self) -> None:
+        """Look again, with no model call, at what has stopped this worker launching."""
+
+        async def passes(connection: Connection, boundary: str) -> bool:
+            return await self._boundaries.authorising(connection, boundary) is not None
+
+        await self._faults.recheck(self._session.worker_id, answers, passes)
+
     async def settle(self) -> None:
         """Finish what failed handlings left undone in the database: grants not yet
         given back, and failures not yet seen recorded. Asked before any entry is taken
@@ -237,9 +250,20 @@ class Worker:
         for failure_id, failure in list(self._unrecorded.items()):
             await self._letters.failed(**failure)
             self._unrecorded.pop(failure_id)
+        await self._settle_unheard()
         for attempt_id in list(self._unresolved):
             await self._letters.resolved(attempt_id)
             self._unresolved.discard(attempt_id)
+
+    async def _settle_unheard(self) -> None:
+        """Admissions whose answer was not heard: a call admitted by one was not launched,
+        and is recorded so, saying nothing of the provider and counting for nothing."""
+        for named in list(self._unheard):
+            if await self._invocations.exists(named):
+                await self._invocations.record(
+                    named, ProviderResult(Outcome.NOT_STARTED, reason=ADMISSION_UNHEARD)
+                )
+            self._unheard.discard(named)
 
     async def _handle(
         self, streams: Streams, stream: str, project_id: str, entry: Delivery | Unreadable
@@ -540,9 +564,23 @@ class Worker:
                     # where the call is admitted, after admission has its locks.
                     return await self._boundaries.authorising(connection, boundary)
 
-                admission = await self._invocations.admit(
-                    self._session, assignment_id, grant, call.prepared, authorised=authorised
-                )
+                named = uuid.uuid7()
+                try:
+                    admission = await self._invocations.admit(
+                        self._session,
+                        assignment_id,
+                        grant,
+                        call.prepared,
+                        authorised=authorised,
+                        invocation_id=named,
+                    )
+                except Exception:
+                    # Whether it committed is not known here. If it did, the call it
+                    # admitted was never launched, and is said to be (S5-3.2).
+                    self._unheard.add(named)
+                    with contextlib.suppress(Exception):
+                        await self._settle_unheard()
+                    raise
                 if admission.outcome == "stale" and stale < _PREPARATIONS:
                     # What the briefing was written from moved while it was being written.
                     stale += 1
@@ -551,6 +589,18 @@ class Worker:
                     # Said with the boundary it lacked: a pass of that, and nothing else,
                     # repairs it (S4-S3B-3.5).
                     await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN, boundary)
+                    # The host's fault, kept as what it is, with its remedy (S5-3.5).
+                    missing = runtime.get("cli") == "unavailable"
+                    await self._faults.found(
+                        self._session.worker_id,
+                        runtime.get("executable", ""),
+                        MISSING if missing else NO_PASS,
+                        "its CLI does not answer"
+                        if missing
+                        else f"{BOUNDS_NOT_SHOWN}: {runtime.get('cli')}",
+                        str(assignment["project_id"]),
+                        boundary,
+                    )
                 if admission.outcome in ("refused", "stale"):
                     # Nothing will be done under this grant now. If it owns nothing, it
                     # is handed back, so that the work can be taken up again when
@@ -560,6 +610,10 @@ class Worker:
                 if admission.outcome == "finished":
                     return "finished"
                 assert admission.invocation_id is not None
+                # Admitted on this runtime: whatever stopped it here is no longer so.
+                await self._faults.cleared(
+                    self._session.worker_id, runtime.get("executable", ""), "admitted"
+                )
                 if admission.outcome == "apply":
                     # A result is already known for this work. Nothing is called.
                     return await self._invocations.apply(admission.invocation_id, self._session)

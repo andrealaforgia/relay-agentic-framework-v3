@@ -394,6 +394,9 @@ async def _next(
         and not exchange.get("no_more_rounds")
     ):
         return {"held": await issue_round(connection, exchange, rounds, revision, material)}
+    if exchange["policy"] != "disabled" and len(issued) >= exchange["cap"]:
+        # The rounds being spent is why this goes on to its gate, or waits.
+        await _cap_reached(connection, exchange, len(issued))
     # No round left, or none to have: the gate opens, as what it is. Except that a
     # required review never reaches a gate unreviewed: with no reply on record, it waits
     # for a counterpart or for the Product Owner to go on without (S4-S2-2.4).
@@ -865,7 +868,35 @@ async def record_reply(
     await connection.execute(
         "UPDATE exchange_rounds SET state = 'settled' WHERE round_id = %s", (round_id,)
     )
+    # Not agreed, and no round left: the gate is opened by `present`, which says the cap
+    # was why.
     return {"applied": True, "next": "gate"}
+
+
+async def _cap_reached(connection: Connection, exchange: Mapping[str, Any], issued: int) -> None:
+    """Said once per review, when its rounds being spent is why it opens its gate not
+    agreed, or waits: never when the last allowed round agrees, and not again when the
+    same review is reconfirmed (S5-1.8)."""
+    first = await (
+        await connection.execute(
+            "UPDATE exchanges SET cap_reached_at = clock_timestamp() "
+            "WHERE exchange_id = %s AND cap_reached_at IS NULL RETURNING project_id",
+            (exchange["exchange_id"],),
+        )
+    ).fetchone()
+    if first is None:
+        return
+    await append_event(
+        connection,
+        first["project_id"],
+        "exchange.cap_reached",
+        subject_id=str(exchange["exchange_id"]),
+        payload={
+            "exchange_id": str(exchange["exchange_id"]),
+            "rounds": issued,
+            "cap": exchange["cap"],
+        },
+    )
 
 
 async def _agreed(

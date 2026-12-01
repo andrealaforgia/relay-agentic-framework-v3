@@ -1135,3 +1135,143 @@ async def test_a_call_that_could_not_be_set_up_is_one_that_gave_nothing(bench: B
     assert await bench.world.column(
         "SELECT not_before > clock_timestamp() FROM assignments WHERE kind = 'build'"
     ) == [True]
+
+
+async def faults_of(bench: Bench) -> list[dict[str, Any]]:
+    async with bench.world.database.connection() as connection:
+        return await (
+            await connection.execute(
+                "SELECT executable, kind, cleared_at IS NULL AS open FROM worker_faults "
+                "ORDER BY executable"
+            )
+        ).fetchall()
+
+
+async def events_of(bench: Bench, kind: str) -> list[Any]:
+    return await bench.world.column(
+        f"SELECT payload FROM events WHERE event_type = '{kind}' ORDER BY sequence"
+    )
+
+
+async def looked_at_a_minute_ago(bench: Bench) -> None:
+    async with bench.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE worker_faults SET checked_at = clock_timestamp() - interval '2 minutes'"
+        )
+
+
+async def test_a_runtime_with_no_pass_is_a_fault_of_the_host_kept_once_and_cleared_by_a_check(
+    bench: Bench,
+) -> None:
+    """S5-3.5: refused for want of a pass, the worker records why, once, with its
+    remedy; a check with no model call clears it when a pass is on record."""
+    bench.stated["executable"] = "/opt/claude"
+    bench.boundaries.holding = False
+    worker = await bench.worker(Scripted(said(), said()))
+
+    for _ in range(2):
+        assert (await worker.carry_out(await bench.owed())).startswith("refused")
+
+    assert await faults_of(bench) == [
+        {"executable": "/opt/claude", "kind": "no_pass", "open": True}
+    ]
+    [said_once] = await events_of(bench, "worker.cannot_launch")
+    assert said_once["remedy"].startswith("run the boundary suite")
+    bench.boundaries.holding = True
+    await worker.recheck()  # looked at less than a minute ago: not looked at again
+    assert (await faults_of(bench))[0]["open"]
+
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+
+    assert await faults_of(bench) == [
+        {"executable": "/opt/claude", "kind": "no_pass", "open": False}
+    ]
+    [cleared] = await events_of(bench, "worker.can_launch")
+    assert cleared["how"] == "checked again"
+
+
+async def test_a_cli_that_does_not_answer_is_cleared_when_it_answers_again(
+    bench: Bench, tmp_path: Path
+) -> None:
+    """S5-3.5: repaired with no work pending: the check asks the CLI its version."""
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 1\n")
+    cli.chmod(0o755)
+    bench.stated.update({"executable": str(cli), "cli": "unavailable"})
+    bench.boundaries.holding = False
+    worker = await bench.worker(Scripted(said()))
+    await worker.carry_out(await bench.owed())
+    assert await faults_of(bench) == [{"executable": str(cli), "kind": "missing", "open": True}]
+
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+    assert (await faults_of(bench))[0]["open"]  # still does not answer
+
+    cli.write_text("#!/bin/sh\necho 9.9.9\n")
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+    assert not (await faults_of(bench))[0]["open"]
+
+
+async def test_an_admission_clears_its_own_runtimes_fault_and_no_other(bench: Bench) -> None:
+    """S5-3.5: two runtimes on one worker."""
+    bench.stated["executable"] = "/opt/codex"
+    bench.boundaries.holding = False
+    worker = await bench.worker(Scripted(said()))
+    await worker.carry_out(await bench.owed())
+    bench.stated["executable"] = "/opt/claude"
+    await worker.carry_out(await bench.owed())
+    bench.boundaries.holding = True
+    bench.stated["executable"] = "/opt/claude"
+
+    assert await worker.carry_out(await bench.owed()) == "applied"
+
+    assert await faults_of(bench) == [
+        {"executable": "/opt/claude", "kind": "no_pass", "open": False},
+        {"executable": "/opt/codex", "kind": "no_pass", "open": True},
+    ]
+
+
+async def test_doctor_shows_each_fault_as_last_seen_with_its_remedy(bench: Bench) -> None:
+    from relay.cli import doctor
+
+    bench.stated["executable"] = "/opt/claude"
+    bench.boundaries.holding = False
+    worker = await bench.worker(Scripted(said()))
+    await worker.carry_out(await bench.owed())
+
+    [found] = await doctor._faults(bench.world.database)
+
+    assert not found.ok and "/opt/claude" in found.what
+    assert found.saw.startswith("cannot launch (no_pass)") and "last checked" in found.saw
+    assert found.do.startswith("run the boundary suite")
+
+
+async def test_an_admission_whose_answer_was_lost_is_found_and_said_never_launched(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S5-3.2: the admission committed and its answer was lost. The worker named the
+    call before asking, finds it, and records that nothing was launched, which says
+    nothing of the provider and puts no wait on the work."""
+    provider = Scripted(said())
+    worker = await bench.worker(provider)
+    real = Invocations.admit
+
+    async def unheard(self: Invocations, *arguments: Any, **named: Any) -> Any:
+        await real(self, *arguments, **named)
+        raise ConnectionError("the answer was lost")
+
+    monkeypatch.setattr(Invocations, "admit", unheard)
+    with pytest.raises(ConnectionError):
+        await worker.carry_out(await bench.owed())
+    monkeypatch.setattr(Invocations, "admit", real)
+
+    assert await bench.states() == ["not_started"]
+    [reason] = await bench.world.column("SELECT reason FROM invocations")
+    assert isinstance(reason, str) and reason.startswith("its admission was not heard")
+    assert await bench.world.column(
+        "SELECT not_before IS NULL FROM assignments WHERE kind = 'build'"
+    ) == [True]
+    assert provider.asked == []
+    assert await worker.carry_out(await bench.owed()) == "applied"
