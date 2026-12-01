@@ -25,7 +25,7 @@ from relay.application.integration import (
 from relay.application.invocations import Invocations
 from relay.application.owed import owe_what_is_needed
 from relay.application.reviews import Reviews
-from relay.application.stories import Stories, close_feature
+from relay.application.stories import Stories, close_feature, set_budget
 from relay.domain.story import ActionRefused, HumanAction, Receipt
 from relay.git.checkout import CheckoutFailed
 from relay.persistence.database import Pool
@@ -111,6 +111,13 @@ class Features:
         receipt = await close_feature(self._pool, project_id, action)
         if action.action in ("resume", "lift"):
             await self.reconcile(project_id)
+        return receipt
+
+    async def budget(self, project_id: str, action: HumanAction) -> Receipt:
+        """Set or change a budget. Followed, like a resume, by the pass that takes up what
+        a stop held: a held result is applied, and work that was stopped is announced."""
+        receipt = await set_budget(self._pool, project_id, action)
+        await self.reconcile(project_id)
         return receipt
 
     async def start(self) -> None:

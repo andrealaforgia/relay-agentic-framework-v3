@@ -12,12 +12,13 @@ import json
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.application import exchanges
+from relay.application import budgets, exchanges
 from relay.application.assignments import (
     CORRECT,
     PLAN,
@@ -1634,6 +1635,8 @@ async def _cancel(connection: Connection, project_id: str, feature_id: str) -> N
     # says afterwards opens a gate (S4-S2-1.1).
     await exchanges.retire(connection, project_id, feature_id)
     await exchanges.end_work_overtaken(connection, project_id, feature_id)
+    # Nothing of it is left to resume: what its budgets were asking a person is withdrawn.
+    await budgets.retire_for_cancelled(connection, project_id, feature_id)
     await connection.execute(
         "UPDATE stories SET state = 'cancelled' WHERE project_id = %s AND feature_id = %s "
         "AND state NOT IN ('approved', 'rejected', 'withdrawn')",
@@ -2673,6 +2676,88 @@ async def counterpart_unavailable(
 MOST_CALLS_AT_ONCE = 50
 ON_A_REVIEW = {"retry": frozenset({"as_seen"}), "waive": frozenset({"as_seen"})}
 ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance", "review"})}
+# A budget's limits, each a number or "none", and the revision of the budget as it was
+# shown: 0 for a scope that had none.
+ON_A_BUDGET = {"budget": frozenset({"calls", "cost_usd", "tokens", "revision"})}
+
+
+async def set_budget(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
+    """The Product Owner sets a scope's budget, or changes its limits. The action's target
+    is the scope, with its type: `project`, `feature:F1` or `story:S1` (S6-2.7). Held to
+    the budget's revision as it was shown, and answered once per request (S6-1.1).
+
+    Under the project's gate lock, exclusively: a limit at or below what is used stops the
+    scope in this transaction, and one that lifts the last stop does here what a resume
+    does, so that a gate which became due meanwhile opens (S6-3.1, S6-3.2)."""
+    require_human(action.principal)
+    require_well_formed(action, ON_A_BUDGET)
+    scope, _, scope_id = action.target.partition(":")
+    try:
+        said = action.payload
+        limits = budgets.Limits(
+            int(said["calls"]),
+            None if said["cost_usd"] == "none" else Decimal(said["cost_usd"]),
+            None if said["tokens"] == "none" else int(said["tokens"]),
+        )
+        shown = int(said["revision"])
+    except ValueError, ArithmeticError:
+        raise ActionRefused(
+            "a budget's limits are numbers: calls always, and a cost and tokens or `none`"
+        ) from None
+    action = replace(action, target=f"{project_id}/{action.target}")
+    async with pool.connection() as connection, connection.transaction():
+        await lock_gate(connection, project_id, exclusive=True)
+        if (seen := answer_again(action, await _recorded(connection, action))) is not None:
+            return seen
+        current = await (
+            await connection.execute(
+                "SELECT revision, occasion_id FROM budgets WHERE project_id = %s AND scope = %s "
+                "AND scope_id = %s FOR UPDATE",
+                (project_id, scope, scope_id),
+            )
+        ).fetchone()
+        if (current["revision"] if current else 0) != shown:
+            receipt = Receipt(
+                "stale", "nothing changed: this budget has changed since it was shown"
+            )
+        else:
+            try:
+                now = await budgets.set_limits(
+                    connection, project_id, scope, scope_id, limits, action.principal.identity
+                )
+            except budgets.BudgetRefused as refused:
+                raise ActionRefused(str(refused)) from None
+            if current is not None and current["occasion_id"] is not None and not now["exhausted"]:
+                await _after_a_stop_lifts(connection, project_id)
+            receipt = Receipt(
+                "effective",
+                f"the budget of {'the project' if scope == 'project' else scope + ' ' + scope_id}"
+                f" allows {limits.calls} call(s), {now['used']['calls']} used"
+                + (
+                    f"; it is used up ({', '.join(now['reached'])}), and its work is stopped"
+                    if now["exhausted"]
+                    else ""
+                ),
+            )
+        await _record(connection, action, receipt)
+        return receipt
+
+
+async def _after_a_stop_lifts(connection: Connection, project_id: str) -> None:
+    """What a resume does, for every feature of the project that is being worked on:
+    whatever became ready while a budget stopped it is owed now, with no event left to
+    cause it. A feature still stopped by something else is passed over by each of these,
+    as it is at any time."""
+    working = await (
+        await connection.execute(
+            "SELECT story_id FROM stories WHERE project_id = %s "
+            "AND state IN ('released', 'changes_requested') ORDER BY story_id",
+            (project_id,),
+        )
+    ).fetchall()
+    for story in working:
+        await evaluate_story_gate(connection, project_id, story["story_id"])
+    await release_next(connection, project_id)
 
 
 async def live_review(

@@ -19,12 +19,18 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application import budgets
+from relay.application.closure import lock_gate
 from relay.application.exchanges import reviews_under_way
 from relay.application.inbox import items_in
 from relay.persistence.database import Pool
 
 ROLE = "interpreter"
 WRITTEN_BY = "written by a model, not by the Product Owner"
+
+
+class TurnRefused(Exception):
+    """No turn is made now, and why: nothing was recorded or called."""
 
 
 class NotThisConversation(LookupError):
@@ -78,14 +84,31 @@ async def begin_turn(
     past that, a turn still open is one nobody knows the end of."""
     turn = uuid.uuid7()
     async with pool.connection() as connection, connection.transaction():
+        known = await (
+            await connection.execute(
+                "SELECT project_id FROM conversations WHERE conversation_id = %s",
+                (conversation,),
+            )
+        ).fetchone()
+        if known is None:
+            raise NotThisConversation(f"there is no conversation {conversation}")
+        # A turn is a call, and draws on the project's budget as a worker's does: under
+        # the project's gate lock, taken first, so that the turn that uses the last of
+        # it and a story's release are in one order (S6-1.4, S6-2.1).
+        await lock_gate(connection, known["project_id"], exclusive=True)
         of = await (
             await connection.execute(
                 "SELECT project_id FROM conversations WHERE conversation_id = %s FOR UPDATE",
                 (conversation,),
             )
         ).fetchone()
-        if of is None:
-            raise NotThisConversation(f"there is no conversation {conversation}")
+        assert of is not None
+        used_up = await budgets.exhausted_for(connection, of["project_id"], None, None)
+        if used_up is not None:
+            raise TurnRefused(
+                f"{used_up}: no turn is made until it is raised (`relay budget show`, then "
+                "`relay budget set --project --calls N`)"
+            )
         row = await (
             await connection.execute(
                 "INSERT INTO conversation_turns (turn_id, conversation_id, project_id, number, "
@@ -95,7 +118,8 @@ async def begin_turn(
                 (turn, conversation, of["project_id"], said, model, gives_up_after, conversation),
             )
         ).fetchone()
-    assert row is not None
+        assert row is not None
+        await budgets.draw(connection, of["project_id"], None, None, turn)
     return Turn(turn, int(row["number"]))
 
 
@@ -119,6 +143,15 @@ async def settle_turn(
     the next turn to continue, however the turn went: a session that turns out not to be
     there is found out when it is next asked for, and a new one made."""
     async with pool.connection() as connection, connection.transaction():
+        whose = await (
+            await connection.execute(
+                "SELECT project_id FROM conversation_turns WHERE turn_id = %s", (turn,)
+            )
+        ).fetchone()
+        if whose is not None:
+            # Its use may take the project's budget to a limit: established in the
+            # order every stop is (S6-2.1).
+            await lock_gate(connection, whose["project_id"], exclusive=True)
         settled = await (
             await connection.execute(
                 "UPDATE conversation_turns SET state = %s, reply = %s, reason = %s, "
@@ -150,6 +183,20 @@ async def settle_turn(
         ).fetchone()
         if settled is None:
             return False
+        if state != "uncertain":
+            # What the turn used, added once to the budget it drew on when it began. A
+            # turn already admitted finishes whatever this stops: the stop refuses the
+            # next (S6-2.4).
+            await budgets.settle(
+                connection,
+                turn,
+                budgets.use_of(
+                    usage,
+                    provider_cost_usd,
+                    estimated_cost_usd,
+                    never_started=state == "not_started",
+                ),
+            )
         if provider_session is not None:
             await connection.execute(
                 "UPDATE conversations SET provider_session = %s WHERE conversation_id = %s",

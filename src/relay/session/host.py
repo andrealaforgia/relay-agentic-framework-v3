@@ -392,9 +392,13 @@ async def _turn(
     heard: Callable[[str], None],
     abandon: Abandon,
 ) -> Ran:
-    made = await conversations.begin_turn(
-        pool, conversation, said, launch.model, gives_up_after=launch.timeout + 60
-    )
+    try:
+        made = await conversations.begin_turn(
+            pool, conversation, said, launch.model, gives_up_after=launch.timeout + 60
+        )
+    except conversations.TurnRefused as refused:
+        # Nothing was recorded and nothing called: said as a turn that did not start.
+        return Ran("not_started", str(refused))
     theirs = await conversations.provider_session_of(pool, conversation)
     continued, new = theirs is not None, uuid.uuid4()
     ran: Ran | None = None

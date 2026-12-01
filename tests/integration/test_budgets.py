@@ -9,10 +9,11 @@ from typing import Any
 
 import pytest
 
-from relay.application import budgets
+from relay.application import budgets, conversations
 from relay.application.budgets import BudgetRefused, Limits
 from relay.application.closure import lock_gate
-from relay.domain.story import ActionRefused
+from relay.domain.story import ActionRefused, HumanAction
+from tests.integration.fixtures import PRODUCT_OWNER
 from tests.integration.test_invocations import (  # noqa: F401 - the fixture
     KEPT,
     NOT_STARTED,
@@ -190,3 +191,160 @@ async def test_a_budget_needs_a_scope_that_exists_and_limits_that_make_sense(
         await budget(calling, "project", calls=-1)
     with pytest.raises(BudgetRefused, match="a project's, a feature's or a story's"):
         await budget(calling, "role", "qa", calls=1)
+
+
+def asking(request: str, target: str, revision: int, calls: int, **more: Any) -> HumanAction:
+    return HumanAction(
+        PRODUCT_OWNER,
+        request,
+        target,
+        "budget",
+        {
+            "calls": str(calls),
+            "cost_usd": str(more.get("cost_usd", "none")),
+            "tokens": str(more.get("tokens", "none")),
+            "revision": str(revision),
+        },
+    )
+
+
+async def test_a_budget_is_set_by_the_product_owner_held_to_what_was_shown_and_once(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-1.1 and S6-1.5: bound to the budget's revision as shown; replayed, it answers
+    as before and changes nothing."""
+    features = calling.world.features
+    first = asking("b-1", "feature:F1", 0, 1)
+
+    receipt = await features.budget(PROJECT, first)
+    assert receipt.disposition == "effective" and "allows 1 call(s), 0 used" in receipt.outcome
+    worker = await calling.worker()
+    await calling.admitted(worker)
+
+    # Shown before it was set: stale now.
+    assert (await features.budget(PROJECT, asking("b-2", "feature:F1", 0, 9))).disposition == (
+        "stale"
+    )
+    raised = await features.budget(PROJECT, asking("b-3", "feature:F1", 1, 3))
+    assert "allows 3 call(s), 1 used" in raised.outcome
+    again = await features.budget(PROJECT, first)  # the first request, sent again
+    assert again == receipt
+    assert (await standing(calling))[0]["limits"]["calls"] == 3
+
+
+async def test_raising_the_budget_lets_the_pass_apply_what_was_held(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-3.2: lifting the stop is followed by the pass, as a resume is."""
+    features = calling.world.features
+    await features.budget(PROJECT, asking("b-1", "feature:F1", 0, 1))
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    await worker.stop()
+    await calling.invocations.recover(PROJECT)
+    assert await calling.states() == ["returned"] and calling.applying.ran == []
+
+    await features.budget(PROJECT, asking("b-2", "feature:F1", 1, 5))
+
+    assert await calling.states() == ["applied"]
+    assert calling.applying.ran == ["first:1", "second:1"]
+
+
+async def test_cancelling_a_feature_retires_what_its_budgets_were_asking(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-3.3: the story's and the feature's occasions close; a raise prepared before is
+    stale in effect, since nothing is stopped by them; the project's stop stays."""
+    await budget(calling, "project", calls=1)
+    await budget(calling, "feature", "F1", calls=1)
+    await budget(calling, "story", "S1", calls=1)
+    await calling.admitted(await calling.worker())
+    assert [each["exhausted"] for each in await standing(calling)] == [True, True, True]
+
+    await calling.world.close("cancel", reason="dropped")
+
+    assert [(each["scope"], each["exhausted"]) for each in await standing(calling)] == [
+        ("project", True),
+        ("feature", False),
+        ("story", False),
+    ]
+    closed = await calling.world.column(
+        "SELECT closed_by FROM budget_occasions WHERE closed_at IS NOT NULL ORDER BY closed_by"
+    )
+    assert closed == ["its feature was cancelled"] * 2
+
+
+async def test_late_use_after_a_cancel_counts_once_and_asks_only_where_something_can_resume(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-2.3: the call was admitted under the feature's budget and the project's. Its
+    use arrives after the feature is cancelled, and takes both to their cost limits. The
+    cancelled feature's budget asks nobody; the project's stops the project."""
+    limit = Decimal("0.000001")
+    await budget(calling, "project", calls=10, cost_usd=limit)
+    await budget(calling, "feature", "F1", calls=10, cost_usd=limit)
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.world.close("cancel", reason="dropped")
+
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    await calling.invocations.record(invocation, said(), retained=KEPT)  # said again
+
+    project, feature = await standing(calling)
+    assert project["exhausted"] and not feature["exhausted"]
+    assert project["used"]["cost_usd_known"] == feature["used"]["cost_usd_known"]
+    assert await calling.world.column("SELECT count(*) FROM budget_occasions") == [1]
+    assert await calling.world.column("SELECT count(*) FROM budget_draws WHERE settled") == [2]
+
+
+async def test_a_session_turn_is_a_call_of_the_projects_budget_and_is_refused_once_used_up(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-1.4 and S6-2.4: a turn draws on the project's budget where it begins. One
+    already begun finishes, with its use counted; the next is refused, and so is a
+    worker's claim."""
+    pool = calling.world.database
+    await budget(calling, "project", calls=1)
+    talk = await conversations.open_conversation(pool, PROJECT)
+
+    turn = await conversations.begin_turn(pool, talk, "what is waiting?", "claude-haiku-5-5")
+
+    assert (await standing(calling))[0]["exhausted"]
+    assert await conversations.settle_turn(
+        pool, turn.turn_id, "applied", reply="nothing", estimated_cost_usd=Decimal("0.01")
+    )
+    assert (await standing(calling))[0]["used"]["cost_usd_known"] == "0.01"
+    with pytest.raises(conversations.TurnRefused, match="relay budget set --project"):
+        await conversations.begin_turn(pool, talk, "and then?", "claude-haiku-5-5")
+    with pytest.raises(ActionRefused, match="the budget of the project is used up"):
+        await calling.claimed(await calling.worker())
+    assert await calling.world.column("SELECT count(*) FROM conversation_turns") == [1]
+
+
+async def test_a_session_and_a_worker_cannot_both_have_the_projects_last_call(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-1.4: raced. One of the two is admitted."""
+    import asyncio
+
+    pool = calling.world.database
+    await budget(calling, "project", calls=1)
+    talk = await conversations.open_conversation(pool, PROJECT)
+    worker = await calling.worker()
+
+    async def by_the_worker() -> bool:
+        assignment, grant = await calling.claimed(worker)
+        admission = await calling.invocations.admit(
+            worker, assignment, grant, await calling.prepared()
+        )
+        return admission.outcome == "admitted"
+
+    async def by_the_session() -> bool:
+        await conversations.begin_turn(pool, talk, "what is waiting?", "claude-haiku-5-5")
+        return True
+
+    won = await asyncio.gather(by_the_worker(), by_the_session(), return_exceptions=True)
+
+    assert sum(1 for each in won if each is True) == 1
+    assert (await standing(calling))[0]["used"]["calls"] == 1
