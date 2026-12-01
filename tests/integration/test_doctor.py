@@ -570,3 +570,25 @@ async def test_a_cli_that_changes_between_two_roles_of_one_request_launches_no_s
     assert said.out.count("run now") == 1
     assert "not_launched" in said.out and "no longer what this run was asked to try" in said.out
     assert "paid run(s)" in said.out and said.code == 1
+
+
+async def test_doctor_shows_what_a_dead_letter_held_with_its_control_characters_escaped(
+    enrolled: AsyncConnectionPool, broker: redis.Redis
+) -> None:
+    """S5-S1-1.7: an entry's fields are put in front of a person at a terminal."""
+    async with enrolled.connection() as connection:
+        (project,) = await (await connection.execute("SELECT project_id FROM projects")).fetchall()
+    await DeadLetters(enrolled).bury(
+        project["project_id"],
+        "relay:vat:cmd:qa",
+        "qa",
+        "1-0",
+        fields=[b"envelope", b"line one\nline two\x1b[2J"],
+        why="it cannot be read",
+        worker_id=uuid.uuid7(),
+    )
+
+    found = (await examined(enrolled, broker))["dead letters"]
+
+    assert "\n" not in found.saw and "\x1b" not in found.saw
+    assert "line one\\x0aline two\\x1b[2J" in found.saw

@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from relay.persistence.database import Pool
+from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 
 # This Relay's handling of one entry failing this many times buries it. A worker that
@@ -37,6 +37,7 @@ class DeadLetters:
 
     async def failed(
         self,
+        project_id: str,
         stream: str,
         group: str,
         entry_id: str,
@@ -44,9 +45,18 @@ class DeadLetters:
         grant_id: uuid.UUID | None,
         worker_id: uuid.UUID,
         why: str,
-    ) -> int:
-        """Record that handling the entry raised, and say how many times it has."""
+        fields: list[bytes],
+        message_id: uuid.UUID | None,
+    ) -> str | None:
+        """Record that handling the entry raised. The failure that reaches the limit
+        buries the entry in the same commit, and says why; None if it is not buried.
+        Failures of one entry are counted one at a time, so two handlers failing at once
+        are two failures, and no failure is counted without its burial (S5-S1-1.1)."""
         async with self._pool.connection() as connection, connection.transaction():
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"{stream}\n{group}\n{entry_id}",),
+            )
             await connection.execute(
                 "INSERT INTO handling_failures (failure_id, stream, consumer_group, entry_id, "
                 "grant_id, worker_id, why) VALUES (%s, %s, %s, %s, %s, %s, %s)",
@@ -59,9 +69,22 @@ class DeadLetters:
                     (stream, group, entry_id),
                 )
             ).fetchone()
-        assert counted is not None
-        failures: int = counted["failures"]
-        return failures
+            assert counted is not None
+            if counted["failures"] < HANDLING_FAILURES:
+                return None
+            buried = f"its handling failed {counted['failures']} times: {why}"
+            await _bury(
+                connection,
+                project_id,
+                stream,
+                group,
+                entry_id,
+                fields=fields,
+                why=buried,
+                worker_id=worker_id,
+                message_id=message_id,
+            )
+        return buried
 
     async def bury(
         self,
@@ -78,30 +101,17 @@ class DeadLetters:
         """Keep the entry and say so on the project's ledger, once. False if it was
         already buried: an earlier burial whose acknowledgement was lost."""
         async with self._pool.connection() as connection, connection.transaction():
-            buried = await (
-                await connection.execute(
-                    "INSERT INTO dead_letters (stream, consumer_group, entry_id, project_id, "
-                    "message_id, fields, why, worker_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT DO NOTHING RETURNING entry_id",
-                    (stream, group, entry_id, project_id, message_id, fields, why, worker_id),
-                )
-            ).fetchone()
-            if buried is None:
-                return False
-            await append_event(
+            return await _bury(
                 connection,
                 project_id,
-                "delivery.dead_lettered",
-                payload={
-                    "stream": stream,
-                    "consumer_group": group,
-                    "entry_id": entry_id,
-                    "message_id": None if message_id is None else str(message_id),
-                    "why": why,
-                    "worker": str(worker_id),
-                },
+                stream,
+                group,
+                entry_id,
+                fields=fields,
+                why=why,
+                worker_id=worker_id,
+                message_id=message_id,
             )
-        return True
 
     async def reclaimed(
         self,
@@ -147,6 +157,44 @@ class DeadLetters:
                 )
             ).fetchall()
         return [{**row, "fields": _shown(row["fields"])} for row in rows]
+
+
+async def _bury(
+    connection: Connection,
+    project_id: str,
+    stream: str,
+    group: str,
+    entry_id: str,
+    *,
+    fields: list[bytes],
+    why: str,
+    worker_id: uuid.UUID,
+    message_id: uuid.UUID | None,
+) -> bool:
+    buried = await (
+        await connection.execute(
+            "INSERT INTO dead_letters (stream, consumer_group, entry_id, project_id, "
+            "message_id, fields, why, worker_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT DO NOTHING RETURNING entry_id",
+            (stream, group, entry_id, project_id, message_id, fields, why, worker_id),
+        )
+    ).fetchone()
+    if buried is None:
+        return False
+    await append_event(
+        connection,
+        project_id,
+        "delivery.dead_lettered",
+        payload={
+            "stream": stream,
+            "consumer_group": group,
+            "entry_id": entry_id,
+            "message_id": None if message_id is None else str(message_id),
+            "why": why,
+            "worker": str(worker_id),
+        },
+    )
+    return True
 
 
 def _shown(fields: list[bytes]) -> str:

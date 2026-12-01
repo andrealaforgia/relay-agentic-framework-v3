@@ -24,6 +24,7 @@ from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.dead_letters import DeadLetters
 from relay.application.leadership import installation_of, lock_key
 from relay.application.workers import is_alive
+from relay.cli.terminal import visible
 from relay.git.checkout import resolve_ref
 from relay.persistence.database import Pool, schema_state
 from relay.providers.boundary_suite import runtime_now
@@ -535,8 +536,12 @@ async def _dead_letters(pool: Pool) -> Finding:
     return Finding(
         "dead letters",
         False,
-        f"{len(buried)} in the last day; the latest, on {latest['stream']} for "
-        f"{latest['project_id']}: {latest['why']} ({latest['fields']})"[:400],
+        # Whatever an entry held is put in front of a person at a terminal: every
+        # control character shown as what it is (S5-S1-1.7).
+        visible(
+            f"{len(buried)} in the last day; the latest, on {latest['stream']} for "
+            f"{latest['project_id']}: {latest['why']} ({latest['fields']})"
+        )[:400],
         "what each announced is still owed, and is announced again; if they keep coming, "
         "put right what the latest names (each is kept in the `dead_letters` table)",
     )

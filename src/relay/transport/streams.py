@@ -29,6 +29,8 @@ class Unreadable:
     entry_id: str
     fields: tuple[bytes, ...]
     why: str
+    # Its message identity, if that much of it could be read.
+    message_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -133,8 +135,9 @@ def _entry(entry_id: bytes, raw: list[bytes]) -> Delivery | Unreadable:
         return Unreadable(identity, fields, "it has no message identity")
     try:
         envelope = json.loads(named["envelope"])
-    except KeyError, ValueError:
-        return Unreadable(identity, fields, "its envelope is not JSON")
+    except KeyError, ValueError, RecursionError:
+        # Nested past what the parser goes into is as unreadable as broken (S5-S1-1.3).
+        return Unreadable(identity, fields, "its envelope is not JSON", message_id)
     if not isinstance(envelope, dict):
-        return Unreadable(identity, fields, "its envelope is not an object")
+        return Unreadable(identity, fields, "its envelope is not an object", message_id)
     return Delivery(identity, message_id, envelope, fields)

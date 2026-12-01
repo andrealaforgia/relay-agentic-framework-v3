@@ -408,7 +408,9 @@ class Assignments:
     def __init__(self, pool: Pool) -> None:
         self._pool = pool
 
-    async def give_back(self, assignment_id: uuid.UUID, grant_id: uuid.UUID) -> None:
+    async def give_back(
+        self, assignment_id: uuid.UUID, grant_id: uuid.UUID, held_by: uuid.UUID | None = None
+    ) -> None:
         """A worker that will not, for now, do anything under its grant hands it back: the
         work is wanted again and is announced again.
 
@@ -417,7 +419,11 @@ class Assignments:
         (its own, or one it adopted), keeps it: that is dealt with by what the call
         left. A grant whose work has had no call, or whose last call gave nothing, owns
         nothing, and holding on to it would leave the work with a worker that has said
-        it will not do it."""
+        it will not do it.
+
+        `held_by`, a worker process, also names that worker's grant of this work, whatever
+        its identity: for a caller that never heard which grant its claim was answered
+        with (S5-S1-1.2)."""
         async with self._pool.connection() as connection, connection.transaction():
             known = await (
                 await connection.execute(
@@ -431,10 +437,11 @@ class Assignments:
             await _revoke(
                 connection,
                 known["project_id"],
-                "assignment_id = %s AND grant_id = %s AND coalesce((SELECT v.state FROM "
-                "invocations v WHERE v.assignment_id = assignments.assignment_id "
-                "ORDER BY v.attempt DESC LIMIT 1), 'none') NOT IN ('intended', 'returned')",
-                (assignment_id, grant_id),
+                "assignment_id = %s AND (grant_id = %s OR granted_worker = %s) AND "
+                "coalesce((SELECT v.state FROM invocations v WHERE v.assignment_id = "
+                "assignments.assignment_id ORDER BY v.attempt DESC LIMIT 1), 'none') "
+                "NOT IN ('intended', 'returned')",
+                (assignment_id, grant_id, held_by),
             )
             await connection.execute(
                 "UPDATE outbox SET published_at = NULL WHERE message_id = "

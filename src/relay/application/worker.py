@@ -9,6 +9,7 @@ given no way to call Relay.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
-from relay.application.dead_letters import HANDLING_FAILURES, DeadLetters
+from relay.application.dead_letters import DeadLetters
 from relay.application.invocations import BOUNDS_NOT_SHOWN, Invocations, Prepared, reply_problem
 from relay.application.workers import LostIdentity, WorkerSession
 from relay.domain.review import SubmissionRefused
@@ -147,6 +148,7 @@ class Worker:
                 serving_as(session.worker_id)
         self._claims = claims
         self._letters = DeadLetters(invocations.pool)
+        self._owed_back: dict[uuid.UUID, list[uuid.UUID]] = {}
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -169,6 +171,10 @@ class Worker:
         worker has dealt with it, whatever came of it; one whose worker failed part-way
         stays unacknowledged, and is taken over by whichever worker reads next after it
         has lain long enough."""
+        for assignment_id, held in list(self._owed_back.items()):
+            # Grants a failed handling could not give back, given back first: until they
+            # are, the work is held by a worker that is alive and not doing it.
+            await self._give_back(assignment_id, held)
         stream = f"relay:{project_id}:cmd:{self._session.role}"
         group, consumer = self._session.role, str(self._session.worker_id)
         reclaimed = await streams.claim_abandoned(
@@ -203,7 +209,9 @@ class Worker:
     ) -> str:
         """Deal with one entry, and acknowledge it once dealt with, whatever came of it.
         One whose handling raised is not acknowledged, so that it is handled again,
-        until it has failed often enough to be buried."""
+        until it has failed often enough to be buried. Acknowledging is outside what
+        counts as handling: an acknowledgement lost is not the handling failing
+        (S5-S1-1.5), and the next handling finds the entry dealt with."""
         group, key = self._session.role, streams.key(stream)
         if await self._letters.buried(key, group, entry.entry_id):
             # Buried by a handling whose acknowledgement was lost (S5-1.1).
@@ -215,27 +223,35 @@ class Worker:
             )
         held: list[uuid.UUID] = []
         try:
-            routed = await self._route(entry.envelope, project_id)
-            if isinstance(routed, str):
-                return await self._bury(streams, stream, project_id, entry, routed)
-            left = (
-                await self.carry_out(routed, held)
-                if routed["kind"] in self._tasks
-                else "not work this worker does"
-            )
+            routed = await self._route(entry, project_id)
+            if not isinstance(routed, str):
+                left = (
+                    await self.carry_out(routed, held)
+                    if routed["kind"] in self._tasks
+                    else "not work this worker does"
+                )
         except LostIdentity:
             raise
         except Exception as failed:  # noqa: BLE001 - whatever it was, the entry is not dealt with
             return await self._failed(streams, stream, project_id, entry, held, failed)
+        if isinstance(routed, str):
+            return await self._bury(streams, stream, project_id, entry, routed)
         await streams.acknowledge(stream, group, entry)
         return left
 
-    async def _route(self, command: Mapping[str, Any], project_id: str) -> Mapping[str, Any] | str:
+    async def _route(self, entry: Delivery, project_id: str) -> Mapping[str, Any] | str:
         """The work a command announces, or why it is not one this stream may carry: a
-        stream is one project's and one role's, and so is all it announces."""
-        payload = command.get("payload")
+        stream is one project's and one role's, and carries only the commands that
+        announced their work (S5-S1-1.4)."""
+        command = entry.envelope
+        if command.get("message_kind") != "command":
+            return "it is not a command for work"
+        if command.get("project_id") != project_id:
+            return "it is addressed to another project"
+        if command.get("recipient") != self._session.role:
+            return "it is addressed to another role"
         try:
-            assignment_id = uuid.UUID(str((payload or {}).get("assignment_id")))
+            assignment_id = uuid.UUID(str((command.get("payload") or {}).get("assignment_id")))
         except ValueError, AttributeError:
             return "it is not a command for work"
         assignment = await self._claims.of(assignment_id)
@@ -245,7 +261,29 @@ class Worker:
             return "it names work of another project"
         if assignment["role"] != self._session.role:
             return "it names work of another role"
+        if assignment["command_message_id"] != entry.message_id:
+            return "it is not the command that announced this work"
         return assignment
+
+    async def _give_back(self, assignment_id: uuid.UUID, held: list[uuid.UUID]) -> None:
+        """Give back the grant a failed handling held, and no other. One whose claim was
+        answered is named by the answer. One whose answer never came is named by the
+        identity chosen for it, and by this worker: asking again would have answered
+        with a grant this worker already held (S5-S1-1.2). Until the database takes it,
+        this worker keeps it to give back, before it handles anything else."""
+        answered = held[1] if len(held) > 1 else None
+        try:
+            await asyncio.shield(
+                self._claims.give_back(
+                    assignment_id,
+                    answered or held[0],
+                    held_by=None if answered else self._session.worker_id,
+                )
+            )
+        except Exception:
+            self._owed_back[assignment_id] = held
+            raise
+        self._owed_back.pop(assignment_id, None)
 
     async def _failed(
         self,
@@ -259,23 +297,29 @@ class Worker:
         """Leave the work where something will take it up, at this failure and not the
         last (S5-2.1): the grant this handler held, and no other, is given back if it
         owns nothing. One that owns a known result keeps it, and the pass applies it;
-        one whose call has an unknown end stays as the call left it."""
-        grant = held[-1] if held else None
-        if grant is not None:
+        one whose call has an unknown end stays as the call left it. The failure is
+        counted, and the third buried with it, in one commit (S5-S1-1.1)."""
+        if held:
             assignment_id = uuid.UUID(str(entry.envelope["payload"]["assignment_id"]))
-            await asyncio.shield(self._claims.give_back(assignment_id, grant))
-        failures = await self._letters.failed(
+            # A grant this worker could not give back is kept to give back later; the
+            # failure is counted all the same.
+            with contextlib.suppress(Exception):
+                await self._give_back(assignment_id, held)
+        buried = await self._letters.failed(
+            project_id,
             streams.key(stream),
             self._session.role,
             entry.entry_id,
-            grant_id=grant,
+            grant_id=held[-1] if held else None,
             worker_id=self._session.worker_id,
             why=repr(failed),
+            fields=list(entry.fields),
+            message_id=entry.message_id,
         )
-        if failures >= HANDLING_FAILURES:
-            why = f"its handling failed {failures} times: {failed!r}"
-            return await self._bury(streams, stream, project_id, entry, why)
-        return f"failed: {failed!r}"
+        if buried is None:
+            return f"failed: {failed!r}"
+        await streams.acknowledge(stream, self._session.role, entry)
+        return f"dead-lettered: {buried}"
 
     async def _bury(
         self,
@@ -295,7 +339,7 @@ class Worker:
             fields=list(entry.fields),
             why=why,
             worker_id=self._session.worker_id,
-            message_id=entry.message_id if isinstance(entry, Delivery) else None,
+            message_id=entry.message_id,
         )
         await streams.acknowledge(stream, self._session.role, entry)
         return f"dead-lettered: {why}"
