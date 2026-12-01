@@ -43,7 +43,7 @@ from relay.runtime import Relay
 PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 
 # The verbs that carry words of the person's own, and which.
-TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget", "raise")
+TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget", "raise", "autonomy")
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
 VERBS = (
@@ -154,6 +154,8 @@ async def resolve(
         return await _on_a_review(relay, project_id, target, text)
     if verb == "budget":
         return await _on_a_budget(relay, project_id, target, text)
+    if verb == "autonomy":
+        return await _on_autonomy(relay, project_id, target, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if verb == "raise":
         # A budget that is used up, raised from its item: bound to that exhaustion, by its
@@ -249,6 +251,125 @@ async def resolve(
     return Decision(
         verb, shown, f"{project_id}:{verb}:{item.item_id}:{said}", item.basis, carry_out,
         item.item_id, f"{verb} {item.kind.replace('_', ' ')} {item.handle} in {project_id}",
+    )  # fmt: skip
+
+
+async def _on_autonomy(
+    relay: Relay, project_id: str, feature_id: str, asked: str | None
+) -> Decision:
+    """Turn a feature's policy on, with its limits, or off. `asked` is `off`, or `on` and
+    stories, hours, cost, retries and findings, each a number or `none`. Said in full
+    before it is confirmed: what Relay will approve, and what stays the person's."""
+    from relay.application import autonomy
+
+    typed = (asked or "").split("|")
+    turning_on = typed[0] == "on" and len(typed) == 6
+    if not turning_on and typed != ["off"]:
+        raise CannotDecide("autonomy is turned `on`, with its limits, or `off`")
+    async with relay.pool.connection() as connection:
+        known = await (
+            await connection.execute(
+                "SELECT closed_by FROM features WHERE project_id = %s AND feature_id = %s",
+                (project_id, feature_id),
+            )
+        ).fetchone()
+        if known is None:
+            raise CannotDecide(f"there is no feature {feature_id} in {project_id}")
+        now = await autonomy.in_force(connection, project_id, feature_id)
+        counted = await autonomy.counted(connection, now) if now else None
+    revision = now["revision"] if now else 0
+    if not turning_on:
+        if now is None:
+            raise CannotDecide(f"no autonomy policy is in force for {feature_id}")
+        shown = (
+            f"In {project_id}, you are about to turn autonomy off for {feature_id}.\n\n"
+            f"Revision {revision} has approved {now['stories_approved']} of "
+            f"{now['stories_limit']} story(ies). From now every story gate of {feature_id} "
+            "waits for you. Work under way goes on.\n"
+        )
+        payload = {"revision": str(revision)}
+        action = "autonomy_off"
+    else:
+        stories, hours, cost, retries, findings = typed[1:]
+        try:
+            bounds = autonomy.Bounds(
+                int(stories),
+                None if hours == "none" else Decimal(hours),
+                None if cost == "none" else Decimal(cost),
+                None if retries == "none" else int(retries),
+                None if findings == "none" else int(findings),
+            )
+        except ValueError, ArithmeticError:
+            raise CannotDecide(
+                "a policy's limits are numbers: --stories, --retries and --findings whole"
+            ) from None
+        if (
+            bounds.stories <= 0
+            or bounds.stories > 2**31 - 1
+            or (bounds.hours is not None and not (bounds.hours.is_finite() and bounds.hours > 0))
+            or (
+                bounds.cost_usd is not None
+                and not (bounds.cost_usd.is_finite() and bounds.cost_usd >= 0)
+            )
+            or any(
+                each is not None and not 0 <= each <= 2**31 - 1
+                for each in (bounds.retries, bounds.findings)
+            )
+        ):
+            raise CannotDecide("--stories and --hours are above nought, and no limit is negative")
+        shown = (
+            f"In {project_id}, you are about to turn autonomy on for {feature_id}.\n\n"
+            f"Relay will approve up to {bounds.stories} story(ies) without you, each only if "
+            "the Analyst's assessment of it says `met`. The story after the last of them "
+            "will be started, and its approval will wait for you.\n\n"
+            "It approves story gates and nothing else. Roadmaps, questions, parked calls, "
+            "refused pushes, failed final checks, reviews that need a counterpart and budgets "
+            "stay yours, and a gate already waiting for you stays yours.\n\n"
+            "It ends, and the next gate waits for you, when the first of these is reached:\n"
+            f"  stories:  {bounds.stories} approved\n"
+            + (f"  hours:    {bounds.hours}, by the clock, from now\n" if bounds.hours else "")
+            + (
+                f"  cost:     {bounds.cost_usd} US dollars at API prices (use, not a bill). "
+                "A gate is approved only if the cost of every call under the policy is "
+                "known: one call with no price, a Codex call say, and every later gate "
+                "waits for you\n"
+                if bounds.cost_usd is not None
+                else ""
+            )
+            + (
+                f"  retries:  {bounds.retries} call(s) that gave nothing\n"
+                if bounds.retries is not None
+                else ""
+            )
+            + (
+                f"  findings: {bounds.findings} raised in review\n"
+                if bounds.findings is not None
+                else ""
+            )
+            + (
+                f"\nThis replaces revision {revision}, in force now, which had approved "
+                f"{now['stories_approved']} of {now['stories_limit']} story(ies)"
+                + (f", with {counted['retries']} retries counted" if counted else "")
+                + ". What it had left is not carried over.\n"
+                if now
+                else ""
+            )
+        )
+        payload = {
+            "stories": stories, "hours": hours, "cost_usd": cost, "retries": retries,
+            "findings": findings, "revision": str(revision),
+        }  # fmt: skip
+        action = "autonomy_on"
+
+    async def carry_out(request_id: str) -> Receipt:
+        return await relay.features.autonomy(
+            project_id, HumanAction(PRODUCT_OWNER, request_id, feature_id, action, payload)
+        )
+
+    return Decision(
+        "autonomy", shown, f"{project_id}:autonomy:{feature_id}:{asked}",
+        f"autonomy:{feature_id}:{revision}", carry_out, feature_id,
+        f"turn autonomy {'on' if turning_on else 'off'} for {feature_id} in {project_id}",
     )  # fmt: skip
 
 
@@ -682,6 +803,8 @@ async def receipt_on_record(
                 and recorded.startswith(f"{project_id}/")
                 and said.get("as") == "raise"
             )
+        elif verb == "autonomy":
+            same_target = recorded == f"{project_id}/{typed}"
         elif verb == "budget":
             # A scope, with its type, under its project; and set as a `set`, not raised.
             same_target = recorded == f"{project_id}/{typed}" and said.get("as") == "budget"
@@ -745,7 +868,15 @@ async def receipt_on_record(
     same_words = all(
         _as_asked(each, said.get(each, "")) == _as_asked(each, given[each] or "") for each in words
     )
-    if row["action"] != _ACTION.get(verb) or not same_target or not same_words:
+    action = _ACTION.get(verb)
+    if verb == "autonomy":
+        # On, with the same limits said the same way; or off.
+        action = "autonomy_off" if text == "off" else "autonomy_on"
+        same_words = action == "autonomy_off" or text == "on|" + "|".join(
+            str(said.get(each, ""))
+            for each in ("stories", "hours", "cost_usd", "retries", "findings")
+        )
+    if row["action"] != action or not same_target or not same_words:
         raise CannotDecide(
             f"request {request_id} is a request for something else: a request's identity is "
             "used again only to ask for the same thing. Nothing is done"

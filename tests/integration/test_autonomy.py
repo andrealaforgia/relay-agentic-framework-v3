@@ -219,3 +219,70 @@ async def test_a_policy_that_cannot_be_is_refused_and_one_for_no_feature(
             HumanAction(PRODUCT_OWNER, "x", "F9", "autonomy_off", {"revision": "0"}),
         )
     assert await policies(world) == []
+
+
+async def test_the_command_says_what_a_policy_will_do_and_a_gate_it_decided_can_be_read(
+    world: StoryWorld,
+) -> None:
+    """S6-1.7, S6-2.5, S6-3.5, S6-3.6."""
+    from types import SimpleNamespace
+
+    from relay.cli import deciding, reading
+
+    relay: Any = SimpleNamespace(
+        pool=world.database,
+        features=SimpleNamespace(
+            autonomy=lambda project, action: set_autonomy(world.database, project, action)
+        ),
+    )
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    asked = "on|1|2|0.50|3|none"
+
+    turning_on = await deciding.resolve(relay, PROJECT, "autonomy", "F1", asked)
+
+    assert "approve up to 1 story(ies) without you" in turning_on.shown
+    assert "The story after the last of them will be started" in turning_on.shown
+    assert "one call with no price" in turning_on.shown and "not a bill" in turning_on.shown
+    assert "a gate already waiting for you stays yours" in turning_on.shown
+    receipt = await turning_on.carry_out("cli-1")
+    assert receipt.disposition == "effective"
+    for bad in ("on|0|none|none|none|none", "on|many|none|none|none|none", "sideways"):
+        with pytest.raises(deciding.CannotDecide):
+            await deciding.resolve(relay, PROJECT, "autonomy", "F1", bad)
+    with pytest.raises(deciding.CannotDecide, match="no feature"):
+        await deciding.resolve(relay, PROJECT, "autonomy", "F9", asked)
+
+    # Sent again as typed it is that request; with another limit, another.
+    again = await deciding.receipt_on_record(
+        world.database, "cli-1", PROJECT, "autonomy", "F1", asked, None
+    )
+    assert again == receipt
+    with pytest.raises(deciding.CannotDecide, match="something else"):
+        await deciding.receipt_on_record(
+            world.database, "cli-1", PROJECT, "autonomy", "F1", "on|2|2|0.50|3|none", None
+        )
+    replacing = await deciding.resolve(relay, PROJECT, "autonomy", "F1", "on|4|none|none|none|none")
+    assert "This replaces revision 1" in replacing.shown and "not carried over" in replacing.shown
+
+    shown = reading.autonomy_text(await reading.autonomy_of(world.database, PROJECT, None))
+    assert "F1: ON" in shown and "stories   0 approved of 1" in shown
+    assert "while there is one no gate is approved" in shown
+
+    await delivered(world, "met")  # no call was made under it: its cost is known, and nought
+    [said] = await world.column("SELECT payload FROM events WHERE event_type = 'autonomy.approved'")
+    decided = await reading.gate(world.database, PROJECT, said["gate_id"])
+    assert decided is not None
+    assert (decided["state"], decided["outcome"]) == ("decided", "approved")
+    assert (decided["decided_by"], decided["policy_revision"]) == ("relay/autonomy", 1)
+    assert decided["manifest_digest"] == said["manifest_digest"]
+    text = reading.gate_text(decided)
+    assert "by relay/autonomy under revision 1 of the feature's autonomy policy" in text
+    assert '"verdict": "met"' in text
+    assert await reading.gate(world.database, PROJECT, "not-a-gate") is None
+    assert await reading.gate(world.database, "another", said["gate_id"]) is None
+
+    turning_off = await deciding.resolve(relay, PROJECT, "autonomy", "F1", "off")
+    assert "has approved 1 of 1" in turning_off.shown
+    assert (await turning_off.carry_out("cli-2")).disposition == "effective"
+    with pytest.raises(deciding.CannotDecide, match="no autonomy policy is in force"):
+        await deciding.resolve(relay, PROJECT, "autonomy", "F1", "off")

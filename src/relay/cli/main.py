@@ -873,6 +873,19 @@ async def _require_made_here(pool: Pool, request_id: str) -> None:
             )
 
 
+async def _autonomy(asked: argparse.Namespace) -> int:
+    """Each feature's policy as it stands: read by anyone, changes nothing."""
+    async with _opened() as (pool, _):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+        except NoProject as none:
+            print(f"relay: {none}", file=sys.stderr)
+            return 1
+        found = await reading.autonomy_of(pool, project, asked.feature)
+    print(json.dumps(found, indent=2) if asked.json else reading.autonomy_text(found))
+    return 0
+
+
 async def _budgets(asked: argparse.Namespace) -> int:
     """Every budget of the project as it stands: read by anyone, changes nothing."""
     async with _opened() as (pool, _):
@@ -1338,11 +1351,20 @@ async def _read(asked: argparse.Namespace) -> int:
                 )
             elif asked.command == "show":
                 item = await Inbox(pool).item(project, asked.target)
-                if item is None:
+                # Or any gate of the project, decided ones too, by its whole identity,
+                # as the ledger gives it (S6-3.6).
+                decided = None if item else await reading.gate(pool, project, asked.target)
+                if item is None and decided is None:
                     raise LookupError(
-                        f"nothing waiting in {project} is {asked.target!r}: see `relay inbox`"
+                        f"nothing waiting in {project} is {asked.target!r}, and no gate of "
+                        "it has that identity: see `relay inbox`, or `relay ledger` for a "
+                        "gate that was decided"
                     )
-                facts, said = reading.item_facts(item), reading.item_text(item)
+                if item is not None:
+                    facts, said = reading.item_facts(item), reading.item_text(item)
+                else:
+                    assert decided is not None
+                    facts, said = decided, reading.gate_text(decided)
             elif asked.command == "roadmap":
                 facts = await reading.roadmap(pool, project, asked.feature)
                 said = reading.roadmap_text(facts)
@@ -1429,6 +1451,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     extending.add_argument("--request-id", help=repeat)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
+    governing = commands.add_parser(
+        "autonomy", help="let Relay approve a feature's story gates without you, within limits"
+    )
+    of_autonomy = governing.add_subparsers(dest="doing", required=True)
+    showing_autonomy = of_autonomy.add_parser("show", help="each feature's policy as it stands")
+    showing_autonomy.add_argument("feature", nargs="?")
+    showing_autonomy.add_argument("--json", action="store_true", help="the same facts, as JSON")
+    turning_on = of_autonomy.add_parser(
+        "on", help="approve up to N of a feature's story gates whose assessment's verdict is met"
+    )
+    turning_on.add_argument("target", metavar="FEATURE")
+    turning_on.add_argument("--stories", required=True, help="how many story gates, at most")
+    turning_on.add_argument("--hours", help="for how long, by the clock, from now")
+    turning_on.add_argument(
+        "--cost", help="up to this cost, in US dollars at API prices (use, not a bill)"
+    )
+    turning_on.add_argument("--retries", help="until this many calls have given nothing")
+    turning_on.add_argument("--findings", help="until this many findings have been raised")
+    turning_off = of_autonomy.add_parser("off", help="every story gate waits for you again")
+    turning_off.add_argument("target", metavar="FEATURE")
+    for each in (showing_autonomy, turning_on, turning_off):
+        each.add_argument(
+            "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+        )
+    for each in (turning_on, turning_off):
+        each.set_defaults(verb="autonomy", reason=None)
+        each.add_argument(
+            "--request-id", help="repeat a request: what it did is returned, nothing is done again"
+        )
     budgeting = commands.add_parser(
         "budget", help="what a project, a feature or a story may use, and what it has used"
     )
@@ -1631,6 +1682,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_passphrase(asked, given))
         if asked.command == "policy":
             return asyncio.run(_policy(asked, given))
+        if asked.command == "autonomy" and asked.doing == "show":
+            return asyncio.run(_autonomy(asked))
+        if asked.command == "autonomy":
+            asked.text = (
+                "off"
+                if asked.doing == "off"
+                else "on|"
+                + "|".join(
+                    "none" if each is None else each.strip()
+                    for each in (
+                        asked.stories, asked.hours, asked.cost, asked.retries, asked.findings
+                    )
+                )
+            )  # fmt: skip
+            return asyncio.run(_decide(asked, given))
         if asked.command == "budget" and asked.doing == "show":
             return asyncio.run(_budgets(asked))
         if asked.command == "budget":

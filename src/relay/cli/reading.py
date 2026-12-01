@@ -425,3 +425,132 @@ def budgets_text(found: list[dict[str, Any]]) -> str:
                 )
             )
     return "\n".join(lines)
+
+
+async def gate(pool: Pool, project_id: str, gate_id: str) -> dict[str, Any] | None:
+    """Any gate of the project, open or decided, by the whole of its identity: what it
+    showed, as frozen, who or what decided it, under which policy revision, and its
+    digest (S6-3.6). Read-only."""
+    import uuid
+
+    try:
+        uuid.UUID(gate_id)
+    except ValueError:
+        return None  # not an identity at all
+    async with pool.connection() as connection:
+        found = await (
+            await connection.execute(
+                "SELECT g.*, p.revision AS policy_revision FROM gates g LEFT JOIN "
+                "autonomy_policies p ON p.policy_id = g.decided_under "
+                "WHERE g.project_id = %s AND g.gate_id = %s::uuid",
+                (project_id, gate_id),
+            )
+        ).fetchone()
+        if found is None:
+            return None
+        decided = await (
+            await connection.execute(
+                "SELECT payload->>'by' AS by, recorded_at FROM events WHERE project_id = %s "
+                "AND event_type LIKE 'gate.%%' AND payload->>'gate_id' = %s "
+                "ORDER BY sequence DESC LIMIT 1",
+                (project_id, gate_id),
+            )
+        ).fetchone()
+    return {
+        "gate_id": str(found["gate_id"]),
+        "kind": found["kind"],
+        "feature_id": found["feature_id"],
+        "story_id": found["story_id"],
+        "state": found["state"],
+        "outcome": found["outcome"],
+        "opened_at": found["opened_at"].isoformat(),
+        "decided_by": decided["by"] if decided else None,
+        "decided_at": decided["recorded_at"].isoformat() if decided else None,
+        "policy_revision": found["policy_revision"],
+        "manifest_digest": found["manifest_digest"],
+        "manifest": found["manifest"],
+    }
+
+
+def gate_text(facts: dict[str, Any]) -> str:
+    import json
+
+    of = facts["story_id"] or facts["feature_id"]
+    how = (
+        "open: waiting to be decided"
+        if facts["state"] == "open"
+        else f"{facts['state']}"
+        + (f", {facts['outcome']}" if facts["outcome"] else "")
+        + (f", by {facts['decided_by']}" if facts["decided_by"] else "")
+        + (
+            f" under revision {facts['policy_revision']} of the feature's autonomy policy"
+            if facts["policy_revision"] is not None
+            else ""
+        )
+        + (f", at {facts['decided_at']}" if facts["decided_at"] else "")
+    )
+    return (
+        f"the {facts['kind']} gate of {of}\n\ngate {facts['gate_id']}, opened {facts['opened_at']}\n"
+        f"{how}\n\nwhat it showed, as it was when it opened (digest {facts['manifest_digest']}):\n"
+        f"{json.dumps(facts['manifest'], indent=2, sort_keys=True, default=str)}"
+    )
+
+
+async def autonomy_of(pool: Pool, project_id: str, feature_id: str | None) -> list[dict[str, Any]]:
+    """Each feature's policy as it stands, with what it has counted: the one in force, or
+    the last there was."""
+    from relay.application import autonomy
+
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT DISTINCT ON (feature_id) * FROM autonomy_policies WHERE project_id = %s "
+                "AND (%s::text IS NULL OR feature_id = %s) ORDER BY feature_id, revision DESC",
+                (project_id, feature_id, feature_id),
+            )
+        ).fetchall()
+        return [
+            {**autonomy.facts(each), "counted": await autonomy.counted(connection, each)}
+            for each in rows
+        ]
+
+
+def autonomy_text(found: list[dict[str, Any]]) -> str:
+    if not found:
+        return (
+            "no feature has an autonomy policy: every story gate waits for you. Set one "
+            "with `relay autonomy on F1 --stories N`"
+        )
+    lines = [
+        (
+            "Under a policy Relay approves story gates whose assessment's verdict is `met`, and "
+            "nothing else: roadmaps, questions, parked calls, refused pushes, failed final checks "
+            "and budgets stay yours."
+        ),
+        "",
+    ]
+    for each in found:
+        limits, counted = each["limits"], each["counted"]
+        lines.append(
+            f"{each['feature_id']}: "
+            + (
+                "ON"
+                if each["state"] == "on"
+                else f"off ({each['ended_because']}): its story gates wait for you"
+            )
+            + f"   (revision {each['revision']}, set by {each['set_by']} at {each['set_at']})"
+        )
+        lines.append(f"    stories   {each['stories_approved']} approved of {limits['stories']}")
+        if limits["hours"] is not None:
+            lines.append(f"    hours     {limits['hours']}, until {each['deadline']}")
+        if limits["cost_usd"] is not None:
+            lines.append(
+                f"    cost      {counted['cost_usd_known']} known of {limits['cost_usd']} US dollars "
+                f"at API prices; {counted['calls_of_unknown_cost']} call(s) of unknown cost, "
+                "and while there is one no gate is approved"
+            )
+        if limits["retries"] is not None:
+            lines.append(f"    retries   {counted['retries']} of {limits['retries']}")
+        if limits["findings"] is not None:
+            lines.append(f"    findings  {counted['findings']} of {limits['findings']}")
+    return "\n".join(lines)

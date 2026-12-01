@@ -279,6 +279,26 @@ relay budget show
 - **Each stop is separate.** Raising a story's budget does not lift the project's, a pause, or an open question.
 - A budget can be lowered. One set at or below what is used stops its work at once. A budget cannot be removed.
 
+## Autonomy
+
+By default every story waits for your approval. You can let Relay approve a feature's stories for you, within limits you set.
+
+```sh
+relay autonomy on F1 --stories 2 --hours 8 --retries 5
+relay autonomy show
+relay autonomy off F1
+```
+
+- **What it approves:** a story's gate, as it opens, and only if the Analyst's assessment ends in the verdict `met`. On `not_met`, `inconclusive`, or an older assessment with no verdict, the gate waits for you and says why.
+- **What it never decides:** roadmaps, questions, parked calls, refused pushes, failed final checks, reviews that need a counterpart, and budgets. A gate already waiting for you stays yours.
+- **`--stories N` is required.** After the Nth approval the next story is still started, and its approval waits for you.
+- **The other limits are optional:** `--hours` by the clock from when you set it, `--retries` for calls that gave nothing, `--findings` for findings raised in review, and `--cost` in US dollars at API prices.
+- **`--cost` is strict.** A gate is approved only if the cost of every call under the policy is known. One Codex call, which has no price, and every later gate waits for you.
+- **Reaching a limit ends the policy.** Work goes on to the next gate and waits there. The ledger has `autonomy.limit_reached` with which limit, and `relay autonomy show` says so.
+- **Setting it again replaces it** with a new revision. What the old one had left is not carried over. Repeating a command with the same `--request-id` renews nothing.
+- **To read what it approved:** each approval is `autonomy.approved` in `relay ledger`, with the gate's identity. `relay show <that identity>` prints what the gate showed, the verdict, and the policy revision that decided it.
+- **A budget is separate.** A feature under autonomy that uses up a budget stops like any other.
+
 ## A second opinion on the roadmap
 
 You can have each roadmap reviewed, before it reaches you, by a counterpart on another provider: the Analyst's own agent, run through the Codex CLI. The counterpart is shown exactly what you would be shown at the gate, says whether it holds and why not, and the Analyst answers. They go back and forth for a few rounds at most, and then the roadmap comes to you with the review beside it:
