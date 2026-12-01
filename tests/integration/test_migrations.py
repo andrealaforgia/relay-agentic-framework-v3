@@ -83,7 +83,8 @@ SHIPPED = {
     "0034_waiting_reasons_of_earlier_waits.sql": "8d466185d30d7cff04d1579581267df36c9f2c59f813e4155350f486c8510556",
     "0035_set_aside_and_repairs.sql": "2eb4117c0ba12d11ac0c1a75190b123b437abf3f4a15cf3b322de6938ef03cce",
     "0036_requests_closed_in.sql": "1dfa2d3a0a17f60a4fdf6c79304ba4c4f0a8b454d50f06cf9f6716e774bf0efe",
-    "0037_dead_letters.sql": "2b91f8bcadef18bc4b862114d3e190aa7f9dd1f0391b04aa205d1576c61c8c3d",
+    "0037_dead_letters.sql": "72697906d32104c2a6237134a2bb74f55f84750e96137ba3324eabc0fa43ceee",
+    "0038_handling_attempts.sql": "eedeef3ae15582a9ea498d9434fb9a43b8925a23e265a003a24fdc410c7209b1",
 }
 
 

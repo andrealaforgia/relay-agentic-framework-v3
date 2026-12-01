@@ -9,8 +9,10 @@ the entry, so burying it loses nothing that was owed.
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
+from relay.application.workers import is_alive
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 
@@ -20,13 +22,23 @@ from relay.persistence.ledger import append_event
 HANDLING_FAILURES = 3
 
 
+@dataclass(frozen=True)
+class Disposition:
+    buried: bool
+    # Why it is owed a burial it never had: failed often enough (S5-S1-2.3).
+    owed: str | None
+    # A live worker whose handling of it is unresolved, to be left to (S5-S1-3.1).
+    unresolved_by: uuid.UUID | None
+
+
 class DeadLetters:
     def __init__(self, pool: Pool) -> None:
         self._pool = pool
 
-    async def disposed(self, stream: str, group: str, entry_id: str) -> tuple[bool, str | None]:
-        """Whether the entry is buried already, and if not, why it is owed a burial: its
-        handling has failed often enough, and its burial was never made (S5-S1-2.3)."""
+    async def disposed(
+        self, stream: str, group: str, entry_id: str, worker_id: uuid.UUID
+    ) -> Disposition:
+        """What is already known of an entry, before this worker handles it."""
         async with self._pool.connection() as connection:
             row = await (
                 await connection.execute(
@@ -40,12 +52,53 @@ class DeadLetters:
                     (stream, group, entry_id) * 3,
                 )
             ).fetchone()
-        assert row is not None
-        if row["buried"]:
-            return True, None
-        if row["failures"] >= HANDLING_FAILURES:
-            return False, f"its handling failed {row['failures']} times: {row['why']}"
-        return False, None
+            assert row is not None
+            attempts = await (
+                await connection.execute(
+                    "SELECT DISTINCT worker_id FROM handling_attempts WHERE stream = %s "
+                    "AND consumer_group = %s AND entry_id = %s AND worker_id <> %s",
+                    (stream, group, entry_id, worker_id),
+                )
+            ).fetchall()
+            unresolved = [
+                each["worker_id"]
+                for each in attempts
+                if await is_alive(connection, each["worker_id"])
+            ]
+        owed = (
+            f"its handling failed {row['failures']} times: {row['why']}"
+            if not row["buried"] and row["failures"] >= HANDLING_FAILURES
+            else None
+        )
+        return Disposition(bool(row["buried"]), owed, unresolved[0] if unresolved else None)
+
+    async def begin(
+        self, stream: str, group: str, entry_id: str, attempt_id: uuid.UUID, worker_id: uuid.UUID
+    ) -> None:
+        """A handling is about to start: until it is resolved, by succeeding or by its
+        failure being recorded, another worker leaves the entry to this one."""
+        async with self._pool.connection() as connection:
+            await connection.execute(
+                "INSERT INTO handling_attempts (attempt_id, stream, consumer_group, entry_id, "
+                "worker_id) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (attempt_id, stream, group, entry_id, worker_id),
+            )
+
+    async def resolved(self, attempt_id: uuid.UUID) -> None:
+        async with self._pool.connection() as connection:
+            await connection.execute(
+                "DELETE FROM handling_attempts WHERE attempt_id = %s", (attempt_id,)
+            )
+
+    async def found(self, failure_id: uuid.UUID, grant_id: uuid.UUID) -> None:
+        """The grant a failure's deferred give-back found, written to the failure that
+        named none (S5-S1-3.3). Counts nothing."""
+        async with self._pool.connection() as connection:
+            await connection.execute(
+                "UPDATE handling_failures SET grant_id = %s "
+                "WHERE failure_id = %s AND grant_id IS NULL",
+                (grant_id, failure_id),
+            )
 
     async def failed(
         self,
@@ -78,6 +131,10 @@ class DeadLetters:
                 "grant_id, grant_proposed, worker_id, why) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (failure_id) DO NOTHING",
                 (failure_id, stream, group, entry_id, grant_id, grant_proposed, worker_id, why),
+            )
+            # The handling it ends is resolved with it.
+            await connection.execute(
+                "DELETE FROM handling_attempts WHERE attempt_id = %s", (failure_id,)
             )
             counted = await (
                 await connection.execute(
@@ -137,7 +194,8 @@ class DeadLetters:
         group: str,
         entry_id: str,
         *,
-        previous: str,
+        previous: str | None,
+        previous_raw: bytes,
         idle_ms: int,
         consumer: str,
     ) -> None:
@@ -155,6 +213,7 @@ class DeadLetters:
                     "consumer_group": group,
                     "entry_id": entry_id,
                     "previous_consumer": previous,
+                    "previous_consumer_hex": previous_raw.hex(),
                     "idle_ms": idle_ms,
                     "consumer": consumer,
                 },

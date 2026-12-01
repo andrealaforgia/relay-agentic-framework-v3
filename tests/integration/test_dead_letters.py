@@ -200,6 +200,7 @@ ANOTHER = "01a2e9a4-0000-7000-8000-000000000000"
         ({"payload": {}}, "it is not a command for work"),
         ({"payload": {"assignment_id": ANOTHER}}, "it names no work"),
         ({"schema_version": 2}, "it is of schema version 2, not 1"),
+        ({"schema_version": True}, "it is of schema version True, not 1"),
         ({"message_id": ANOTHER}, "its envelope names another message than its entry does"),
         ({"entry": ANOTHER}, "its envelope names another message than its entry does"),
         (
@@ -259,6 +260,8 @@ async def test_a_handler_that_fails_gives_its_grant_back_at_once_and_another_tak
 
     assert len(provider.asked) == 1
     assert (await served.owed("qa"))["state"] == "done"
+    # Both handlings are resolved: the failed one by its failure, this one by succeeding.
+    assert await rows(served, "SELECT * FROM handling_attempts") == []
     (reclaimed,) = await events(served, "delivery.reclaimed")
     assert reclaimed["previous_consumer"] == str(first._session.worker_id)
     assert reclaimed["consumer"] == str(second._session.worker_id)
@@ -815,24 +818,31 @@ async def test_a_failure_names_the_grant_found_and_apart_from_it_the_identity_pr
     assert failure["grant_proposed"] not in (None, held)
 
 
+@pytest.mark.parametrize(
+    ("name", "shown"), [(b"\xff", None), (b"a\x00b", None), (b"\\xff", "\\xff")]
+)
 async def test_a_reclaim_from_a_consumer_whose_name_is_not_text_goes_on(
     served: Served,  # noqa: F811
     broker: redis.Redis,
+    name: bytes,
+    shown: str | None,
 ) -> None:
-    """The reservation of the second review: another client held the entry under a name
-    that is not text. Its name is kept escaped, and the entry is handled."""
+    """The reservations of the second and third reviews: another client held the entry
+    under a name that is not text, or holds a NUL, or only looks like an escape. Each is
+    kept whole and apart, and the entry is handled."""
     key = served.streams.key(STREAM)
     await served.streams.read(STREAM, group="qa", consumer="nobody-yet")  # makes the group
     await announce_again(served)
-    await broker.xreadgroup("qa", b"\xff", {key: ">"})
+    await broker.xreadgroup("qa", name, {key: ">"})
     provider = Reviewer(NOTHING_FOUND)
     worker = await served.worker("qa", provider)
 
     left = await worker.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
 
     assert "applied" in left
-    previous = {event["previous_consumer"] for event in await events(served, "delivery.reclaimed")}
-    assert "\\xff" in previous
+    reclaims = await events(served, "delivery.reclaimed")
+    (from_it,) = [each for each in reclaims if each["previous_consumer_hex"] == name.hex()]
+    assert from_it["previous_consumer"] == shown
 
 
 async def test_a_grant_owed_back_is_given_back_before_the_next_entry_of_the_same_batch(
@@ -869,3 +879,95 @@ async def test_a_grant_owed_back_is_given_back_before_the_next_entry_of_the_same
 
     assert left[0].startswith("failed:") and left[1].startswith("dead-lettered:")
     assert seen == ["wanted"]
+
+
+async def test_an_entry_whose_handling_by_a_live_worker_is_unresolved_is_left_to_it(
+    served: Served,  # noqa: F811
+    broker: redis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S5-S1-3.1: the third failure's record did not commit, and another worker reclaims
+    the entry before the first has written it again. The other worker leaves the entry,
+    and the first buries it when it settles."""
+    first = await served.worker("qa", Reviewer())
+    first._invocations = Broken(first._invocations, "last_problem")  # type: ignore[assignment]
+    await first.serve_once(served.streams, PROJECT)
+    await first.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+    real = DeadLetters.failed
+
+    async def rolled_back(*_: Any, **__: Any) -> str | None:
+        raise ConnectionError("the database did not answer")
+
+    monkeypatch.setattr(DeadLetters, "failed", rolled_back)
+    with pytest.raises(ConnectionError):
+        await first.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+    monkeypatch.setattr(DeadLetters, "failed", real)
+    provider = Reviewer(NOTHING_FOUND)
+    second = await served.worker("qa", provider)
+
+    (left,) = await second.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+
+    assert left == (
+        f"left to worker {first._session.worker_id}, whose handling of it is unresolved"
+    )
+    assert provider.asked == [] and await pending(broker, served) == 1
+    await first.settle()
+    assert len(await rows(served, "SELECT * FROM dead_letters")) == 1
+    assert await second.serve_once(served.streams, PROJECT, abandoned_after_ms=0) == [
+        "dead-lettered already"
+    ]
+    assert await rows(served, "SELECT * FROM handling_attempts") == []
+
+
+async def test_a_handling_left_unresolved_by_a_worker_that_is_gone_holds_nothing(
+    served: Served,  # noqa: F811
+) -> None:
+    """Its worker stopped before writing the failure again: the failure is lost with
+    it, as a crash's would be, and the entry is handled by whoever reads it next."""
+    first = await served.worker("qa", Reviewer())
+    attempt = uuid.uuid7()
+    (entry,) = await served.streams.read(STREAM, group="qa", consumer="gone")
+    await DeadLetters(served.invocations.pool).begin(
+        served.streams.key(STREAM), "qa", entry.entry_id, attempt, first._session.worker_id
+    )
+    await served.sessions[-1].stop()
+    provider = Reviewer(NOTHING_FOUND)
+    second = await served.worker("qa", provider)
+
+    assert await second.serve_once(served.streams, PROJECT, abandoned_after_ms=0) == ["applied"]
+    assert len(provider.asked) == 1
+
+
+async def test_a_deferred_give_back_names_the_grant_it_found_on_the_failure(
+    served: Served,  # noqa: F811
+) -> None:
+    """S5-S1-3.3: the claim's answer was lost and the first give-back failed, so the
+    failure was recorded naming only the proposed grant. The give-back, when it goes
+    through, writes the grant it found to that failure, and counts nothing."""
+    worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
+    session = served.sessions[-1]
+    owed = await served.owed("qa")
+    held = await served.world.claims.claim(
+        session.principal, owed["assignment_id"], session.worker_id
+    )
+    claims = Broken(worker._claims, "claim", after=True)
+    real = served.world.claims.give_back
+    failing = [True]
+
+    async def give_back(*arguments: Any, **named: Any) -> uuid.UUID | None:
+        if failing:
+            failing.pop()
+            raise ConnectionError("the database did not answer")
+        return await real(*arguments, **named)
+
+    claims._real.give_back = give_back  # type: ignore[attr-defined]
+    worker._claims = claims  # type: ignore[assignment]
+    await worker.serve_once(served.streams, PROJECT)
+    (failure,) = await rows(served, "SELECT grant_id, grant_proposed FROM handling_failures")
+    assert failure["grant_id"] is None and failure["grant_proposed"] is not None
+
+    await worker.settle()
+
+    (failure,) = await rows(served, "SELECT grant_id, grant_proposed FROM handling_failures")
+    assert failure["grant_id"] == held
+    assert (await served.owed("qa"))["state"] == "wanted"

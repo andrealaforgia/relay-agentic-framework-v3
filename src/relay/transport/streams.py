@@ -4,6 +4,7 @@ broadcast. Delivery is at least once, so every handler needs a durable receipt."
 from __future__ import annotations
 
 import json
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -39,8 +40,11 @@ class Reclaimed:
     there, both as found in the same step as the claim."""
 
     entry: Delivery | Unreadable
-    previous: str
+    # The name as text, if it is text with no control character in it; its bytes always,
+    # so that a name of any bytes is kept whole and no two names are kept alike.
+    previous: str | None
     idle_ms: int
+    previous_raw: bytes = b""
 
 
 # Entries are read undecoded, each made sense of on its own: one that is not text, or
@@ -95,9 +99,7 @@ class Streams:
         await self._ensure_group(stream, group)
         response: Any = await self._raw(_RECLAIM, stream, group, consumer, idle_for_ms, count)
         return [
-            Reclaimed(
-                _entry(entry_id, fields), previous.decode("utf-8", "backslashreplace"), int(idle)
-            )
+            Reclaimed(_entry(entry_id, fields), _name(previous), int(idle), previous)
             for entry_id, fields, previous, idle in response or []
         ]
 
@@ -122,6 +124,14 @@ class Streams:
 
     def _key(self, stream: str) -> str:
         return f"{self._prefix}:{stream}" if self._prefix else stream
+
+
+def _name(raw: bytes) -> str | None:
+    try:
+        text = raw.decode()
+    except UnicodeDecodeError:
+        return None
+    return None if any(unicodedata.category(c)[0] == "C" for c in text) else text
 
 
 def _entry(entry_id: bytes, raw: list[bytes]) -> Delivery | Unreadable:

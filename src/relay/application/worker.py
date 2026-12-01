@@ -149,10 +149,13 @@ class Worker:
                 serving_as(session.worker_id)
         self._claims = claims
         self._letters = DeadLetters(invocations.pool)
-        self._owed_back: dict[uuid.UUID, list[uuid.UUID]] = {}
+        # Grants a failed handling could not give back yet, with the failure that held them.
+        self._owed_back: dict[uuid.UUID, tuple[list[uuid.UUID], uuid.UUID]] = {}
         # Failures whose record was not seen to be written, kept as they were to be
         # written, to be written again as themselves.
         self._unrecorded: dict[uuid.UUID, dict[str, Any]] = {}
+        # Handlings that succeeded and were not seen to be marked resolved.
+        self._unresolved: set[uuid.UUID] = set()
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -188,6 +191,7 @@ class Worker:
                 group,
                 taken.entry.entry_id,
                 previous=taken.previous,
+                previous_raw=taken.previous_raw,
                 idle_ms=taken.idle_ms,
                 consumer=consumer,
             )
@@ -214,11 +218,20 @@ class Worker:
         needs Redis, and until it is done the work may be held by a worker that is alive
         and not doing it, or an entry owed a burial may be handled again (S5-S1-2.1,
         S5-S1-2.2). Raises while the database does not take it."""
-        for assignment_id, held in list(self._owed_back.items()):
-            await self._give_back(assignment_id, held)
+        for assignment_id, (held, failure_id) in list(self._owed_back.items()):
+            found = await self._give_back(assignment_id, held, failure_id)
+            if found is not None:
+                # The grant the failure could not name when it was recorded (S5-S1-3.3).
+                if failure_id in self._unrecorded:
+                    self._unrecorded[failure_id]["grant_id"] = found
+                else:
+                    await self._letters.found(failure_id, found)
         for failure_id, failure in list(self._unrecorded.items()):
             await self._letters.failed(**failure)
             self._unrecorded.pop(failure_id)
+        for attempt_id in list(self._unresolved):
+            await self._letters.resolved(attempt_id)
+            self._unresolved.discard(attempt_id)
 
     async def _handle(
         self, streams: Streams, stream: str, project_id: str, entry: Delivery | Unreadable
@@ -229,11 +242,17 @@ class Worker:
         counts as handling: an acknowledgement lost is not the handling failing
         (S5-S1-1.5), and the next handling finds the entry dealt with."""
         group, key = self._session.role, streams.key(stream)
-        buried, owed = await self._letters.disposed(key, group, entry.entry_id)
-        if buried:
+        known = await self._letters.disposed(key, group, entry.entry_id, self._session.worker_id)
+        if known.buried:
             # Buried by a handling whose acknowledgement was lost (S5-1.1).
             await streams.acknowledge(stream, group, entry)
             return "dead-lettered already"
+        if known.unresolved_by is not None:
+            # A live worker's handling of it has not been resolved: its failure may be
+            # waiting to be recorded, and may be the one that buries it (S5-S1-3.1).
+            # Left unacknowledged, to that worker, and to whoever reads it after.
+            return f"left to worker {known.unresolved_by}, whose handling of it is unresolved"
+        owed = known.owed
         if owed is not None:
             # Failed often enough, and never buried: what a build before the failure and
             # its burial were one commit could leave (S5-S1-2.3). Buried now from the
@@ -244,6 +263,9 @@ class Worker:
                 streams, stream, project_id, entry, f"it cannot be read: {entry.why}"
             )
         held: list[uuid.UUID] = []
+        # Named before it starts, and its failure, if it fails, by the same name.
+        attempt = uuid.uuid7()
+        await self._letters.begin(key, group, entry.entry_id, attempt, self._session.worker_id)
         try:
             routed = await self._route(entry, project_id)
             if not isinstance(routed, str):
@@ -255,18 +277,34 @@ class Worker:
         except LostIdentity:
             raise
         except Exception as failed:  # noqa: BLE001 - whatever it was, the entry is not dealt with
-            return await self._failed(streams, stream, project_id, entry, held, failed)
+            return await self._failed(streams, stream, project_id, entry, held, failed, attempt)
+        except BaseException:
+            # Stopped, not failed: nothing is counted, and the entry is not kept from
+            # whoever reads it next.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._letters.resolved(attempt))
+            raise
+        await self._resolve(attempt)
         if isinstance(routed, str):
             return await self._bury(streams, stream, project_id, entry, routed)
         await streams.acknowledge(stream, group, entry)
         return left
+
+    async def _resolve(self, attempt: uuid.UUID) -> None:
+        try:
+            await self._letters.resolved(attempt)
+        except Exception:
+            self._unresolved.add(attempt)
+            raise
 
     async def _route(self, entry: Delivery, project_id: str) -> Mapping[str, Any] | str:
         """The work a command announces, or why it is not one this stream may carry: a
         stream is one project's and one role's, and carries only the commands that
         announced their work (S5-S1-1.4)."""
         command = entry.envelope
-        if command.get("schema_version") != SCHEMA_VERSION:
+        version = command.get("schema_version")
+        if type(version) is not int or version != SCHEMA_VERSION:
+            # `true` equals 1 in Python, and is not a version (S5-S1-3.4).
             return (
                 f"it is of schema version {command.get('schema_version')!r}, not {SCHEMA_VERSION}"
             )
@@ -294,7 +332,9 @@ class Worker:
             return "it is not the command that announced this work"
         return assignment
 
-    async def _give_back(self, assignment_id: uuid.UUID, held: list[uuid.UUID]) -> uuid.UUID | None:
+    async def _give_back(
+        self, assignment_id: uuid.UUID, held: list[uuid.UUID], failure_id: uuid.UUID
+    ) -> uuid.UUID | None:
         """Give back the grant a failed handling held, and no other, and say which grant
         that was. One whose claim was answered is named by the answer. One whose answer
         never came is named by the identity chosen for it, and by this worker: asking
@@ -311,7 +351,7 @@ class Worker:
                 )
             )
         except Exception:
-            self._owed_back[assignment_id] = held
+            self._owed_back[assignment_id] = (held, failure_id)
             raise
         self._owed_back.pop(assignment_id, None)
         return found
@@ -324,6 +364,7 @@ class Worker:
         entry: Delivery,
         held: list[uuid.UUID],
         failed: Exception,
+        failure_id: uuid.UUID,
     ) -> str:
         """Leave the work where something will take it up, at this failure and not the
         last (S5-2.1): the grant this handler held, and no other, is given back if it
@@ -337,13 +378,13 @@ class Worker:
             # A grant this worker could not give back is kept to give back later; the
             # failure is counted all the same.
             with contextlib.suppress(Exception):
-                found = await self._give_back(assignment_id, held)
+                found = await self._give_back(assignment_id, held, failure_id)
         failure: dict[str, Any] = {
             "project_id": project_id,
             "stream": streams.key(stream),
             "group": self._session.role,
             "entry_id": entry.entry_id,
-            "failure_id": uuid.uuid7(),
+            "failure_id": failure_id,
             # The grant found, or the one the claim answered with; where neither is
             # known, only the identity proposed for it (S5-S1-2.6).
             "grant_id": found or answered,
