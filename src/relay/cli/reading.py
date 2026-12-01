@@ -53,6 +53,7 @@ async def status_in(
             # only while a person is still being asked about it.
             "SELECT a.kind, a.role, a.state, a.feature_id, a.story_id, a.behaviour_id, "
             "a.parked, a.grant_id IS NOT NULL AS taken, "
+            "a.not_before > clock_timestamp() AS waits, a.not_before, a.waiting_because, "
             "EXISTS (SELECT 1 FROM questions q WHERE q.asked_for = a.assignment_id "
             "AND q.state = 'open') AS asking, "
             "EXISTS (SELECT 1 FROM inbox_items i JOIN invocations v USING (invocation_id) "
@@ -110,6 +111,11 @@ async def status_in(
                     if each["parked"]
                     else "waiting on a question to the Product Owner"
                     if each["state"] == "asked"
+                    # Its calls have been giving nothing: why, in the provider's words,
+                    # and from when it may be taken up (S5-2.5).
+                    else f"waiting until {each['not_before']:%Y-%m-%d %H:%M:%S %Z} before it "
+                    f"is tried again: {visible(each['waiting_because'] or '')}"
+                    if each["waits"] and not each["taken"]
                     else "taken up"
                     if each["taken"]
                     # A red, an integration and a final check are the control plane's to

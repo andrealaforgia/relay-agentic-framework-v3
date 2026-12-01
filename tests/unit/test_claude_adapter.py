@@ -196,6 +196,36 @@ async def test_a_run_that_ends_in_an_error_is_known_and_is_not_a_reply(tmp_path:
     assert result.terminal.usage  # what it used is still on record
 
 
+@pytest.mark.parametrize("recorded", ["throttled.jsonl", "overloaded.jsonl"])
+async def test_a_run_refused_for_the_rate_limit_is_throttled_with_what_it_used(
+    tmp_path: Path, recorded: str
+) -> None:
+    """S5-1.5: a definite failure that says it was the rate limit (429) or the load (529)."""
+    result = await adapter(tmp_path, recorded, STUB_EXIT="1").invoke(request(tmp_path))
+
+    assert result.outcome is Outcome.THROTTLED
+    assert result.terminal is not None and result.terminal.usage
+
+
+async def test_a_run_that_failed_for_another_status_is_an_ordinary_error(tmp_path: Path) -> None:
+    result = await adapter(tmp_path, "server_error.jsonl", STUB_EXIT="1").invoke(request(tmp_path))
+
+    assert result.outcome is Outcome.ERRORED
+
+
+async def test_a_notice_of_limits_in_a_run_that_succeeded_or_was_cut_off_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """S5-1.5: both recorded streams carry a `rate_limit_event`."""
+    for each in ("a", "b"):
+        (tmp_path / each).mkdir()
+    succeeded = await adapter(tmp_path / "a", "success.jsonl").invoke(request(tmp_path / "a"))
+    cut_off = await adapter(tmp_path / "b", "cut_off.jsonl").invoke(request(tmp_path / "b"))
+
+    assert succeeded.outcome is Outcome.RETURNED
+    assert cut_off.outcome is Outcome.UNCERTAIN
+
+
 async def test_a_stream_that_ends_without_a_terminal_event_is_uncertain(tmp_path: Path) -> None:
     result = await adapter(tmp_path, "cut_off.jsonl", STUB_STDERR="socket hang up").invoke(
         request(tmp_path)

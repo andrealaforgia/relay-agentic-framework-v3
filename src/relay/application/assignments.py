@@ -207,6 +207,7 @@ async def announce_again(connection: Connection, project_id: str) -> int:
             "UPDATE outbox SET published_at = NULL WHERE message_id IN "
             "(SELECT a.command_message_id FROM assignments a "
             "WHERE a.project_id = %s AND a.state = 'wanted' AND a.parked IS NULL "
+            "AND (a.not_before IS NULL OR a.not_before <= clock_timestamp()) "
             "AND standing(a.project_id, a.feature_id, a.story_id) IS NULL) "
             "RETURNING message_id",
             (project_id,),
@@ -550,6 +551,19 @@ class Assignments:
                 )
             if assignment["parked"] is not None:
                 raise ActionRefused(f"this work is parked: {assignment['parked']}")
+            waiting = await (
+                await connection.execute(
+                    "SELECT not_before, waiting_because FROM assignments WHERE assignment_id = %s "
+                    "AND not_before > clock_timestamp()",
+                    (assignment_id,),
+                )
+            ).fetchone()
+            if waiting is not None:
+                # Its calls have been giving nothing: it is not taken up before its time.
+                raise ActionRefused(
+                    f"this work waits until {waiting['not_before']:%Y-%m-%d %H:%M:%S %Z}: "
+                    f"{waiting['waiting_because']}"
+                )
             if worker is not None:
                 registered = await (
                     await connection.execute(

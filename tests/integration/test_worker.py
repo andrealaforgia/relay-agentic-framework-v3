@@ -322,6 +322,11 @@ async def test_a_call_that_could_not_be_launched_leaves_the_work_for_another_tim
     owed = await bench.owed()
 
     assert await worker.carry_out(owed) == "not_started"
+    assert (await worker.carry_out(owed)).startswith("refused: this work waits until")
+    async with bench.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE assignments SET not_before = clock_timestamp() - interval '1 second'"
+        )
     assert await worker.carry_out(owed) == "applied"
 
     assert await bench.states() == ["not_started", "applied"]

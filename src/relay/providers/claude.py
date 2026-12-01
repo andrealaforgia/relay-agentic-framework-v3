@@ -65,6 +65,10 @@ class ProviderUnavailable(Exception):
 class Outcome(StrEnum):
     RETURNED = "returned"
     ERRORED = "errored"
+    # The provider ended the run refusing it for its rate limit or its load: nothing was
+    # got. Only a definite failure that says so; a notice of limits in a run that
+    # succeeded or was cut off is evidence, and changes nothing (S5-1.5).
+    THROTTLED = "throttled"
     NOT_STARTED = "not_started"
     UNCERTAIN = "uncertain"
 
@@ -324,9 +328,19 @@ class ClaudeAdapter:
             )
 
 
+# The API statuses the Claude CLI reports for a request refused for the rate limit (429)
+# or because the service is overloaded (529).
+THROTTLING_STATUSES = (429, 529)
+
+
 def _classified(terminal: Terminal, group: int, started: Started | None) -> ProviderResult:
     return ProviderResult(
-        Outcome.RETURNED if terminal.succeeded else Outcome.ERRORED,
+        Outcome.RETURNED
+        if terminal.succeeded
+        else Outcome.THROTTLED
+        if terminal.envelope.get("is_error") is True
+        and terminal.envelope.get("api_error_status") in THROTTLING_STATUSES
+        else Outcome.ERRORED,
         terminal,
         process_group=group,
         started=started,

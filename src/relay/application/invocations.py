@@ -66,6 +66,16 @@ from relay.providers.stream import Ended
 
 # Calls that gave nothing usable, per assignment, before a person is asked.
 ATTEMPTS_BEFORE_ASKING = 3
+# Calls that gave nothing, throttled or never launched, in a row: then a person is asked.
+# They are not among the three above, since nothing was got and, as far as is known,
+# nothing was paid; this is their own limit (S5-1.6).
+CALLS_THAT_GIVE_NOTHING = 8
+# Between them the work waits: this long after the first, doubling, at most the last.
+FIRST_WAIT_SECONDS, LONGEST_WAIT_SECONDS = 30, 900
+# A call this worker was stopped before launching, or cut short before it began, says
+# nothing of the provider: it is not one of the calls that gave nothing.
+STOPPED_BEFORE_THE_CALL = "the worker was told to stop before the call"
+CUT_SHORT_BEFORE_THE_CALL = "cut short before the call began"
 # The role of the control plane's own session, and whose an effect is when it is its.
 CONTROL_PLANE = "control-plane"
 ON_A_PARKED_CALL = {"retry": frozenset[str](), "set_aside": frozenset[str]()}
@@ -269,6 +279,11 @@ class Invocations:
                 # a person is parked, and parked work has no grant to be here under. Work
                 # whose last result was overtaken and which is still granted here is
                 # still owed: what ended for good was retired, and never gets this far.
+            waits = await _waits(connection, assignment)
+            if waits is not None:
+                # Not before its time, whoever asks and however they came to hold it: a
+                # retry inside a grant waits as a claim does (S5-1.6).
+                return Admission("refused", reason=waits)
             try:
                 # Every stop that would refuse a claim refuses a paid call, the first
                 # and every one after it.
@@ -333,6 +348,12 @@ class Invocations:
                     (exchange_id, worker.worker_id),
                 )
             attempt = (latest["attempt"] if latest is not None else 0) + 1
+            # A person allowed one call in place of the last: this is it (S5-3.3).
+            retry_of = (
+                latest["invocation_id"]
+                if latest is not None and latest["retry_authorised_by"] is not None
+                else None
+            )
             admitted_on = {**stands, "grant_id": str(grant_id), "attempt": attempt}
             if assessment is not None:
                 # Which run of the boundary suite allowed this launch.
@@ -341,9 +362,9 @@ class Invocations:
                 "INSERT INTO invocations (invocation_id, assignment_id, project_id, grant_id, "
                 "attempt, worker_id, role, provider, model, effort, agent_name, agent_path, "
                 "agent_sha256, agent_revision, agent_dirty, effective_agent_sha256, briefing, "
-                "briefing_sha256, schema_sha256, admitted_on, expects, schema, evidence) VALUES "
-                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-                "%s, %s, %s)",
+                "briefing_sha256, schema_sha256, admitted_on, expects, schema, evidence, retry_of) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s, %s, %s, %s)",
                 (
                     invocation_id,
                     assignment_id,
@@ -368,6 +389,7 @@ class Invocations:
                     Jsonb(stands),
                     Jsonb(dict(prepared.schema)),
                     Jsonb(dict(prepared.evidence)),
+                    retry_of,
                 ),
             )
             # The paid call is the grant's first effect: a pause from here on leaves the
@@ -527,6 +549,19 @@ class Invocations:
                 )
             if not live:
                 pass
+            elif _gave_nothing(state, reason) and invocation["retry_of"] is not None:
+                # The one call a person's retry allowed gave nothing: they are asked again,
+                # whatever any count says (S5-2.4).
+                await _park(connection, assignment, invocation_id, _RETRIED_IN_VAIN)
+            elif (
+                _gave_nothing(state, reason)
+                and state in ("throttled", "not_started")
+                and assignment["grant_id"] in (invocation["grant_id"], None)
+            ):
+                # Only for the work as this call left it: a late report of a call whose
+                # grant has gone puts no wait on whoever holds the work now. It counts
+                # among the calls in a row all the same.
+                await _wait_or_park(connection, assignment, invocation, invocation_id, reason)
             elif state == "not_started" and assignment["grant_id"] == invocation["grant_id"]:
                 # Its own grant, and nobody else's: the work may have been claimed again
                 # since, by a worker that has not yet been admitted a call of its own.
@@ -541,6 +576,13 @@ class Invocations:
                     assignment,
                     invocation_id,
                     f"{ATTEMPTS_BEFORE_ASKING} calls gave nothing that could be used",
+                )
+            if live and state == "returned":
+                # Something came back: the work no longer waits on its provider.
+                await connection.execute(
+                    "UPDATE assignments SET not_before = NULL, waiting_because = NULL "
+                    "WHERE assignment_id = %s",
+                    (assignment["assignment_id"],),
                 )
             await _note(
                 connection, assignment, f"invocation.{state}", invocation_id, invocation["attempt"]
@@ -848,7 +890,13 @@ class Invocations:
                 "UPDATE invocations SET state = 'rejected', reason = %s WHERE invocation_id = %s",
                 (reason, invocation_id),
             )
-            if await _calls_made(connection, assignment["assignment_id"]) >= ATTEMPTS_BEFORE_ASKING:
+            if invocation["retry_of"] is not None:
+                # Its reply was refused when it was applied: the one call a person allowed
+                # is spent, and they are asked again (S5-3.3).
+                await _park(connection, assignment, invocation_id, _RETRIED_IN_VAIN)
+            elif (
+                await _calls_made(connection, assignment["assignment_id"]) >= ATTEMPTS_BEFORE_ASKING
+            ):
                 await _park(
                     connection,
                     assignment,
@@ -1235,12 +1283,88 @@ async def _calls_made(connection: Connection, assignment_id: uuid.UUID) -> int:
     row = await (
         await connection.execute(
             "SELECT count(*) AS made FROM invocations WHERE assignment_id = %s "
-            "AND state <> 'not_started'",
+            "AND state NOT IN ('not_started', 'throttled')",
             (assignment_id,),
         )
     ).fetchone()
     assert row is not None
     return int(row["made"])
+
+
+async def _waits(connection: Connection, assignment: dict[str, Any]) -> str | None:
+    """Why the work may not be taken up yet, if it waits: asked on the database's clock."""
+    row = await (
+        await connection.execute(
+            "SELECT not_before, waiting_because FROM assignments WHERE assignment_id = %s "
+            "AND not_before > clock_timestamp()",
+            (assignment["assignment_id"],),
+        )
+    ).fetchone()
+    if row is None:
+        return None
+    return (
+        f"this work waits until {row['not_before']:%Y-%m-%d %H:%M:%S %Z}: {row['waiting_because']}"
+    )
+
+
+_RETRIED_IN_VAIN = "the call a person allowed gave nothing that could be used"
+
+
+def _gave_nothing(state: str, reason: str | None) -> bool:
+    """Whether a call's ending is one that got nothing. A call never launched because its
+    worker was stopped says nothing of the provider, and is not one."""
+    if state == "not_started":
+        return not (reason or "").startswith((STOPPED_BEFORE_THE_CALL, CUT_SHORT_BEFORE_THE_CALL))
+    # An uncertain call is not among them: it may have run and been paid for, and what a
+    # person is asked about it is that.
+    return state in ("throttled", "errored", "rejected")
+
+
+async def _given_nothing_in_a_row(connection: Connection, assignment_id: uuid.UUID) -> int:
+    """Calls throttled or never launched, mixed in any order, since the last call that
+    ended otherwise: counted over the assignment, across its grants."""
+    calls = await (
+        await connection.execute(
+            "SELECT state, reason FROM invocations WHERE assignment_id = %s ORDER BY attempt DESC",
+            (assignment_id,),
+        )
+    ).fetchall()
+    counted = 0
+    for call in calls:
+        if call["state"] not in ("throttled", "not_started"):
+            break
+        counted += _gave_nothing(call["state"], call["reason"])
+    return counted
+
+
+async def _wait_or_park(
+    connection: Connection,
+    assignment: dict[str, Any],
+    invocation: dict[str, Any],
+    invocation_id: uuid.UUID,
+    reason: str | None,
+) -> None:
+    """After a call that gave nothing and cost nothing: the work waits before it is
+    taken up again, longer each time, and after enough of them a person is asked. Its
+    grant is given back either way, so that whoever is alive when the wait is over takes
+    it up."""
+    in_a_row = await _given_nothing_in_a_row(connection, assignment["assignment_id"])
+    if in_a_row >= CALLS_THAT_GIVE_NOTHING:
+        await _park(
+            connection,
+            assignment,
+            invocation_id,
+            f"{in_a_row} calls in a row gave nothing: {reason}",
+        )
+        return
+    wait = min(FIRST_WAIT_SECONDS * 2 ** (in_a_row - 1), LONGEST_WAIT_SECONDS)
+    await connection.execute(
+        "UPDATE assignments SET not_before = clock_timestamp() + make_interval(secs => %s), "
+        "waiting_because = %s WHERE assignment_id = %s",
+        (wait, reason, assignment["assignment_id"]),
+    )
+    if assignment["grant_id"] == invocation["grant_id"]:
+        await _release(connection, assignment)
 
 
 async def _has_a_successor(connection: Connection, invocation: dict[str, Any]) -> bool:
@@ -1495,6 +1619,11 @@ def _ending(result: ProviderResult, problem: str | None) -> tuple[str, str | Non
         )
     if result.outcome is Outcome.NOT_STARTED:
         return "not_started", result.reason
+    if result.outcome is Outcome.THROTTLED:
+        assert result.terminal is not None
+        said = result.reason or result.terminal.envelope.get("result") or ""
+        status = result.terminal.envelope.get("api_error_status")
+        return "throttled", f"throttled: {said or f'API status {status}'}"
     return "uncertain", result.reason
 
 

@@ -30,6 +30,7 @@ from relay.providers.codex import CodexAdapter
 from tests.integration.decision_world import DecisionWorld
 from tests.integration.fixtures import ANALYST
 from tests.integration.story_world import GREETS, STANDARD_RATE
+from tests.integration.test_calls_that_give_nothing import throttled
 from tests.integration.test_exchanges import Review, challenge
 from tests.integration.test_review_task import Reviewer
 from tests.integration.test_worker import RUNTIME, SeenToHold
@@ -362,9 +363,40 @@ async def test_a_call_found_never_to_have_been_launched_gives_its_slot_back_once
     [exchange] = await reviewing.rows("SELECT used FROM exchanges")
     assert exchange["used"] == 0, first
 
+    await waited(reviewing)  # a call that never started makes the work wait (S5-1.6)
     assert await worker.carry_out(await reviewing.work("counterpart")) == "applied"
     [exchange] = await reviewing.rows("SELECT used FROM exchanges")
     assert exchange["used"] == 1
+
+
+async def waited(reviewing: Reviewing) -> None:
+    """The wait after calls that gave nothing is over."""
+    async with reviewing.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE assignments SET not_before = clock_timestamp() - interval '1 second' "
+            "WHERE not_before IS NOT NULL"
+        )
+
+
+async def test_a_throttled_call_keeps_its_slot_and_buys_nothing_beyond_the_allowance(
+    reviewing: Reviewing,
+) -> None:
+    """S5-1.5: the provider refused it for its rate limit, which it says only of a call
+    it received. Only a call known never to have started gives its slot back."""
+    await reviewing.with_counterpart(calls=1)
+    await reviewing.propose(STANDARD_RATE)
+    provider = Counterpart(throttled(), accepting)
+    worker = await reviewing.counterpart(provider)
+
+    assert await worker.carry_out(await reviewing.work("counterpart")) == "throttled"
+    [slot] = await reviewing.rows("SELECT released_at FROM exchange_slots")
+    assert slot["released_at"] is None
+    await waited(reviewing)
+
+    left = await worker.carry_out(await reviewing.work("counterpart"))
+
+    assert left == "refused: the review's allowance of 1 call(s) is used"
+    assert len(provider.asked) == 1
 
 
 async def test_work_its_round_no_longer_asks_for_is_ended_and_no_call_is_admitted_for_it(

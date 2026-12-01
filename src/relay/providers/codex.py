@@ -24,6 +24,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -431,7 +432,11 @@ class CodexAdapter:
                     if read.ended is not None and not reason:
                         ended = read.as_ended()
                         result = ProviderResult(
-                            Outcome.RETURNED if ended.succeeded else Outcome.ERRORED,
+                            Outcome.RETURNED
+                            if ended.succeeded
+                            else Outcome.THROTTLED
+                            if throttled(ended.terminal_reason)
+                            else Outcome.ERRORED,
                             ended,
                             reason="" if ended.succeeded else (ended.terminal_reason or ""),
                             process_group=group,
@@ -519,3 +524,14 @@ def launch_identity(arguments_: Sequence[str]) -> list[str]:
         # The model is named apart, in the runtime: here it is a placeholder like the
         # paths, so that the launch's own shape is one digest.
     return kept
+
+
+# What a failed Codex turn says when it was refused for the rate limit or the service's
+# load. Read from the provider's own words: a failure said otherwise is an ordinary error.
+_THROTTLED = re.compile(
+    r"rate.?limit|usage limit|too many requests|overloaded|\b429\b", re.IGNORECASE
+)
+
+
+def throttled(reason: str | None) -> bool:
+    return reason is not None and _THROTTLED.search(reason) is not None

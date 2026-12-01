@@ -39,12 +39,15 @@ async def pending_messages(pool: Pool) -> list[OutboxMessage]:
     return [OutboxMessage(**row) for row in rows]
 
 
-# A command that announces work in a stopped scope (its feature paused or cancelled, or a
-# question open over it) is held back. One that
-# was selected before the closure committed may still go out; it cannot be granted.
-_FOR_A_CLOSED_FEATURE = (
+# A command that announces work that waits, or work in a stopped scope (its feature
+# paused or cancelled, or a question open over it), is held back. One that was selected
+# before the closure committed may still go out; it cannot be granted.
+_HELD_BACK = (
     "SELECT 1 FROM assignments a WHERE a.command_message_id = o.message_id "
-    "AND standing(a.project_id, a.feature_id, a.story_id) IS NOT NULL"
+    "AND (standing(a.project_id, a.feature_id, a.story_id) IS NOT NULL "
+    # Work that waits is not announced before its time, however its command came to be
+    # pending: the row stays pending, and is published when the time comes (S5-3.4).
+    "OR a.not_before > clock_timestamp())"
 )
 
 
@@ -70,7 +73,7 @@ class OutboxPublisher:
             row = await (
                 await connection.execute(
                     "SELECT position, message_id, stream, envelope FROM outbox o "
-                    f"WHERE published_at IS NULL AND NOT EXISTS ({_FOR_A_CLOSED_FEATURE}) "
+                    f"WHERE published_at IS NULL AND NOT EXISTS ({_HELD_BACK}) "
                     "ORDER BY position LIMIT 1 FOR UPDATE OF o SKIP LOCKED"
                 )
             ).fetchone()

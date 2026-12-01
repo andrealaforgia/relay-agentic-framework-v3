@@ -22,7 +22,14 @@ from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
 from relay.application.dead_letters import DeadLetters
-from relay.application.invocations import BOUNDS_NOT_SHOWN, Invocations, Prepared, reply_problem
+from relay.application.invocations import (
+    BOUNDS_NOT_SHOWN,
+    CUT_SHORT_BEFORE_THE_CALL,
+    STOPPED_BEFORE_THE_CALL,
+    Invocations,
+    Prepared,
+    reply_problem,
+)
 from relay.application.workers import LostIdentity, WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
@@ -616,9 +623,7 @@ class Worker:
                 task,
                 assignment,
                 call,
-                ProviderResult(
-                    Outcome.NOT_STARTED, reason="the worker was told to stop before the call"
-                ),
+                ProviderResult(Outcome.NOT_STARTED, reason=STOPPED_BEFORE_THE_CALL),
             )
         try:
             result = await self._provider.invoke(
@@ -656,7 +661,7 @@ class Worker:
                 # Cut short before the provider said it had launched anything: nothing
                 # was spent, and nobody needs asking.
                 known = ProviderResult(
-                    Outcome.NOT_STARTED, reason=f"cut short before the call began: {cut_short!r}"
+                    Outcome.NOT_STARTED, reason=f"{CUT_SHORT_BEFORE_THE_CALL}: {cut_short!r}"
                 )
             await self._recorded(invocation_id, task, assignment, call, known)
             raise

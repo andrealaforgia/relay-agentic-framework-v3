@@ -154,6 +154,14 @@ class Calling:
     async def states(self) -> list[object]:
         return await self.world.column("SELECT state FROM invocations ORDER BY attempt")
 
+    async def waited(self) -> None:
+        """The wait after calls that gave nothing is over."""
+        async with self.world.database.connection() as connection:
+            await connection.execute(
+                "UPDATE assignments SET not_before = clock_timestamp() - interval '1 second' "
+                "WHERE not_before IS NOT NULL"
+            )
+
     async def assignment(self) -> tuple[object, ...]:
         async with self.world.database.connection() as connection:
             row = await (
@@ -360,6 +368,7 @@ async def test_a_call_that_could_not_be_launched_cost_nothing_and_the_work_is_wa
 
     assert await calling.assignment() == ("wanted", None, False)
     assert await calling.invocations.parked(PROJECT) == []
+    await calling.waited()  # it waits before it is taken up again (S5-1.6)
     again = await calling.admitted(await calling.worker())
     assert again != invocation
 
@@ -909,8 +918,10 @@ async def test_three_replies_the_service_refused_leave_a_person_to_decide(callin
 
 async def test_a_call_that_was_never_launched_is_not_one_of_the_three(calling: Calling) -> None:
     for _ in range(2):
+        await calling.waited()
         invocation = await calling.admitted(await calling.worker())
         await calling.invocations.record(invocation, NOT_STARTED)
+    await calling.waited()
     worker = await calling.worker()
     for _ in range(2):
         invocation = await calling.admitted(worker)

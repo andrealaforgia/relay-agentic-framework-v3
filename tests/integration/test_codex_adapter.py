@@ -20,6 +20,7 @@ from relay.providers.codex import (
     arguments,
     launch_identity,
     read_codex,
+    throttled,
 )
 from relay.providers.definitions import AgentDefinition
 from relay.providers.pricing import PRICES
@@ -412,3 +413,32 @@ async def test_a_working_directory_that_cannot_be_made_is_nothing_launched(
 
     assert result.outcome is Outcome.NOT_STARTED and "could not be made" in result.reason
     assert not (codex.home / "launched.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("said", "is_throttled"),
+    [
+        (
+            "The 'no-such-model-xyz' model is not supported when using Codex with a ChatGPT account.",
+            False,
+        ),
+        ("stream disconnected before completion: Rate limit reached for requests", True),
+        ("You've hit your usage limit. Upgrade or try again later.", True),
+        ("unexpected status 429 Too Many Requests", True),
+        ("The service is overloaded, please try again", True),
+        ("rate-limited", True),
+        (None, False),
+    ],
+)
+def test_a_failed_turn_is_throttled_only_when_it_says_so(
+    said: str | None, is_throttled: bool
+) -> None:
+    """S5-1.5: read from the provider's own words. The recorded real failure is a model
+    that does not exist, and is an ordinary error."""
+    assert throttled(said) is is_throttled
+
+
+def test_the_real_failed_turn_is_not_throttled() -> None:
+    read = read_codex((FIXTURES / "real-0.167.1-turn-failed.jsonl").read_text().splitlines())
+
+    assert not throttled(read.as_ended().terminal_reason)
