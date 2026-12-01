@@ -30,6 +30,7 @@ from relay.application.outages import Outages
 from relay.application.worker import Provider, Worker
 from relay.application.workers import LostIdentity, WorkerSession
 from relay.persistence.outbox import OutboxPublisher
+from relay.providers.confinement import boundary_digest
 from relay.runtime import Relay, channel, wake
 
 # How long work can wait for the control plane when a wake was lost.
@@ -73,6 +74,7 @@ async def control_plane(
     replaced = asyncio.Event()
     publisher = OutboxPublisher(relay.pool, relay.streams)
     outages = Outages(relay.pool)
+    said_about: dict[str, str] = {}
     tasks: dict[str, asyncio.Task[None]] = {}
     started_for: set[str] = set()
 
@@ -90,7 +92,12 @@ async def control_plane(
                 await relay.features.reconcile(project_id, starting=starting)
                 starting = False
                 started_for.add(project_id)
-                await publisher.publish_pending()
+                try:
+                    await publisher.publish_pending()
+                except (redis.RedisError, OSError) as unreachable:
+                    # Redis lost between two of the control plane's marks: an outage all
+                    # the same (S5-S2B-1.9). What is pending stays pending.
+                    await note_transport(outages, f"{unreachable!r}"[:300], said_about)
             except NotLeader as over:
                 _say(f"relay: {over}. This control plane stops.")
                 replaced.set()
@@ -166,11 +173,7 @@ async def control_plane(
                 failure = f"{unreachable!r}"[:300]
             # On every project's ledger, once per outage (S5-1.8): the transition is
             # recorded each turn it is seen, and is a no-op while it stands.
-            with contextlib.suppress(NotLeader):
-                if reached:
-                    await outages.reached()
-                else:
-                    await outages.unreachable(failure)
+            await note_transport(outages, None if reached else failure, said_about)
             async with relay.pool.connection() as connection:
                 projects = await (
                     await connection.execute("SELECT project_id FROM projects ORDER BY project_id")
@@ -180,8 +183,11 @@ async def control_plane(
                 if project_id not in tasks or tasks[project_id].done():
                     woken.setdefault(project_id, asyncio.Event())
                     tasks[project_id] = asyncio.create_task(one_project(project_id))
-            with contextlib.suppress(NotLeader, redis.RedisError, OSError):
-                await publisher.publish_pending()
+            with contextlib.suppress(NotLeader):
+                try:
+                    await publisher.publish_pending()
+                except (redis.RedisError, OSError) as unreachable:
+                    await note_transport(outages, f"{unreachable!r}"[:300], said_about)
             woken_for_all.clear()
             waiting = [asyncio.create_task(each.wait()) for each in (stop, replaced, woken_for_all)]
             await asyncio.wait(waiting, timeout=every, return_when=asyncio.FIRST_COMPLETED)
@@ -199,6 +205,25 @@ async def control_plane(
             _say(f"relay: {unwritten}")
         await relay.invocations.close()
         await leadership.release()
+
+
+async def note_transport(outages: Outages, unreachable: str | None, said: dict[str, str]) -> None:
+    """Record that Redis was reached (`unreachable` None) or why it was not. A failure to
+    record it is said, once, and tried again on the next turn: it never stops the control
+    plane, and what each project is owed is kept until it is written (S5-S2B-1.8)."""
+    try:
+        if unreachable is None:
+            await outages.reached()
+        else:
+            await outages.unreachable(unreachable)
+    except NotLeader:
+        return
+    except Exception as failure:  # noqa: BLE001 - said, and tried again next turn
+        if said.get("outages") != repr(failure):
+            _say(f"relay: an outage of Redis could not be put on the ledger yet: {failure!r}")
+        said["outages"] = repr(failure)
+    else:
+        said.pop("outages", None)
 
 
 # Set the marker, unless one of a later term is there: a control plane that has been
@@ -315,8 +340,7 @@ async def worker(
     serving: Any = Worker(
         session, relay.claims, relay.invocations, provider, relay.tasks[role], relay.boundaries,
         runtime, then=then, may_launch=may_launch, stated=stated, stopping=stop.is_set,
-        runtime_for=runtime_for,
-        **({"digest_of": digest_of} if digest_of is not None else {}),
+        runtime_for=runtime_for, digest_of=digest_of or boundary_digest,
     )  # fmt: skip
     try:
         while not stop.is_set():

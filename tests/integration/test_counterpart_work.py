@@ -1943,12 +1943,14 @@ async def test_a_waiver_for_one_wait_is_no_waiver_of_the_same_wait_again(
 # Astra's second review of step 3b.
 
 
+@pytest.mark.parametrize("rounds", [4, 1])
 async def test_a_best_effort_set_aside_buys_no_further_round_after_reconfirmation(
-    reviewing: Reviewing,
+    reviewing: Reviewing, rounds: int
 ) -> None:
     """S4-S3B-2.1: set aside while the proposal waited for its author; reconfirmed, its
-    gate opens, and no second call is wanted."""
-    await reviewing.with_counterpart(calls=4)
+    gate opens, and no second call is wanted. With a cap of one round, the person's
+    set-aside ended it, and not the cap (S5-S2B-1.10)."""
+    await reviewing.with_counterpart(calls=4, rounds=rounds)
     await reviewing.propose(STANDARD_RATE)
     call = await uncertain_call(reviewing)
     question = await reviewing.world.ask(None)
@@ -1963,6 +1965,9 @@ async def test_a_best_effort_set_aside_buys_no_further_round_after_reconfirmatio
             "SELECT * FROM assignments WHERE kind = 'counterpart' AND state = 'wanted'"
         )
         == []
+    )
+    assert (
+        await reviewing.rows("SELECT * FROM events WHERE event_type = 'exchange.cap_reached'") == []
     )
 
 

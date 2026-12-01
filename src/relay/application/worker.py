@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from psycopg_pool import PoolTimeout
 
 from relay.application.assignments import Assignments
 from relay.application.dead_letters import DeadLetters
-from relay.application.faults import MISSING, NO_PASS, Faults, answers
+from relay.application.faults import MISSING, NO_PASS, Fault, Faults
 from relay.application.invocations import (
     ADMISSION_UNHEARD,
     BOUNDS_NOT_SHOWN,
@@ -36,7 +37,7 @@ from relay.application.workers import LostIdentity, WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
 from relay.persistence.database import Connection
-from relay.providers.boundary_suite import policy_stated
+from relay.providers.boundary_suite import policy_stated, runtime_now
 from relay.providers.claude import (
     Confinement,
     Outcome,
@@ -129,11 +130,15 @@ class Worker:
         stopping: Callable[[], bool] | None = None,
         runtime_for: Callable[[Call], Mapping[str, str]] | None = None,
         digest_of: Callable[[Confinement, Mapping[str, str]], str] = boundary_digest,
+        discover: Callable[[str, str | None], Awaitable[Mapping[str, str]]] | None = None,
     ) -> None:
         # For a provider whose bounds are a pass of the model asked for (Codex's): the
         # runtime of this call, and what a pass of it is a pass of.
         self._runtime_for = runtime_for
         self._digest_of = digest_of
+        # How a later check works out a runtime as it is then: as runtime discovery does
+        # for an admission, the CLI asked its version afresh.
+        self._discover = discover or _discovered
         # Asked, without waiting on anything, at the moment the provider would be
         # called: every other check has waited on something, and a process told to stop
         # during the last of those waits makes no call.
@@ -168,7 +173,7 @@ class Worker:
         # Handlings that succeeded and were not seen to be marked resolved.
         self._unresolved: set[uuid.UUID] = set()
         # Calls whose admission was asked for and whose answer was not heard.
-        self._unheard: set[uuid.UUID] = set()
+        self._unheard: dict[uuid.UUID, uuid.UUID] = {}
         self._invocations = invocations
         self._provider = provider
         self._tasks = tasks
@@ -230,7 +235,7 @@ class Worker:
         async def passes(connection: Connection, boundary: str) -> bool:
             return await self._boundaries.authorising(connection, boundary) is not None
 
-        await self._faults.recheck(self._session.worker_id, answers, passes)
+        await self._faults.recheck(self._session.worker_id, self._discover, self._digest_of, passes)
 
     async def settle(self) -> None:
         """Finish what failed handlings left undone in the database: grants not yet
@@ -258,12 +263,14 @@ class Worker:
     async def _settle_unheard(self) -> None:
         """Admissions whose answer was not heard: a call admitted by one was not launched,
         and is recorded so, saying nothing of the provider and counting for nothing."""
-        for named in list(self._unheard):
-            if await self._invocations.exists(named):
+        for named, assignment_id in list(self._unheard.items()):
+            # Asked under the work's lock, which an admission still committing holds: an
+            # answer of "no such call" is then final (S5-S2B-1.2).
+            if await self._invocations.exists(named, assignment_id):
                 await self._invocations.record(
                     named, ProviderResult(Outcome.NOT_STARTED, reason=ADMISSION_UNHEARD)
                 )
-            self._unheard.discard(named)
+            self._unheard.pop(named, None)
 
     async def _handle(
         self, streams: Streams, stream: str, project_id: str, entry: Delivery | Unreadable
@@ -573,11 +580,12 @@ class Worker:
                         call.prepared,
                         authorised=authorised,
                         invocation_id=named,
+                        clears_fault=boundary,
                     )
                 except Exception:
                     # Whether it committed is not known here. If it did, the call it
                     # admitted was never launched, and is said to be (S5-3.2).
-                    self._unheard.add(named)
+                    self._unheard[named] = assignment_id
                     with contextlib.suppress(Exception):
                         await self._settle_unheard()
                     raise
@@ -589,17 +597,23 @@ class Worker:
                     # Said with the boundary it lacked: a pass of that, and nothing else,
                     # repairs it (S4-S3B-3.5).
                     await _cannot_serve(task, assignment, BOUNDS_NOT_SHOWN, boundary)
-                    # The host's fault, kept as what it is, with its remedy (S5-3.5).
+                    # The host's fault, kept as what it is, with its remedy, against the
+                    # boundary it lacked (S5-3.5, S5-S2B-1.3).
                     missing = runtime.get("cli") == "unavailable"
                     await self._faults.found(
-                        self._session.worker_id,
-                        runtime.get("executable", ""),
-                        MISSING if missing else NO_PASS,
-                        "its CLI does not answer"
-                        if missing
-                        else f"{BOUNDS_NOT_SHOWN}: {runtime.get('cli')}",
-                        str(assignment["project_id"]),
-                        boundary,
+                        Fault(
+                            self._session.worker_id,
+                            boundary,
+                            runtime,
+                            dataclasses.asdict(call.confinement),
+                            MISSING if missing else NO_PASS,
+                            "its CLI does not answer"
+                            if missing
+                            else f"{BOUNDS_NOT_SHOWN}: {runtime.get('cli')}",
+                            assignment["kind"] == "counterpart",
+                            assignment["feature_id"],
+                            str(assignment["project_id"]),
+                        )
                     )
                 if admission.outcome in ("refused", "stale"):
                     # Nothing will be done under this grant now. If it owns nothing, it
@@ -610,10 +624,6 @@ class Worker:
                 if admission.outcome == "finished":
                     return "finished"
                 assert admission.invocation_id is not None
-                # Admitted on this runtime: whatever stopped it here is no longer so.
-                await self._faults.cleared(
-                    self._session.worker_id, runtime.get("executable", ""), "admitted"
-                )
                 if admission.outcome == "apply":
                     # A result is already known for this work. Nothing is called.
                     return await self._invocations.apply(admission.invocation_id, self._session)
@@ -820,3 +830,7 @@ async def _cannot_serve(
     hook = getattr(task, "cannot_serve", None)
     if hook is not None:
         await hook(assignment, why, lacking)
+
+
+async def _discovered(executable: str, remote_policy: str | None) -> Mapping[str, str]:
+    return await asyncio.to_thread(runtime_now, remote_policy, executable)

@@ -132,3 +132,53 @@ async def test_two_tellers_at_once_tell_each_project_once(
 
     for project in ("a", "b", "c"):
         assert [kind for kind, _ in await told(database, project)] == ["transport.unreachable"]
+
+
+async def test_an_outage_is_recorded_under_the_terms_that_saw_it_begin_and_end(
+    database: AsyncConnectionPool,
+) -> None:
+    """Begun under one control plane's term and ended under its successor's."""
+    from relay.application import leadership
+
+    await projects(database, "a")
+    async with database.connection() as connection:
+        await connection.execute("UPDATE installation SET term = 7")
+    token = leadership._TERM.set(7)
+    try:
+        await Outages(database).unreachable("down")
+    finally:
+        leadership._TERM.reset(token)
+    async with database.connection() as connection:
+        await connection.execute("UPDATE installation SET term = 8")
+    token = leadership._TERM.set(8)
+    try:
+        await Outages(database).reached()
+    finally:
+        leadership._TERM.reset(token)
+
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute("SELECT began_term, ended_term FROM transport_outages")
+        ).fetchone()
+    assert row is not None and (row["began_term"], row["ended_term"]) == (7, 8)
+
+
+async def test_a_failure_to_record_an_outage_is_said_and_stops_nothing(
+    database: AsyncConnectionPool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S5-S2B-1.8: the control plane's loop goes on, and the next turn tries again."""
+    from relay.processes import note_transport
+
+    class Failing(Outages):
+        async def unreachable(self, why: str) -> None:
+            raise ConnectionError("the database went away")
+
+    said: dict[str, str] = {}
+    await note_transport(Failing(database), "down", said)
+    await note_transport(Failing(database), "down", said)
+
+    assert capsys.readouterr().err.count("could not be put on the ledger yet") == 1
+    await projects(database, "a")
+    await note_transport(Outages(database), "down", said)
+    assert said == {}
+    assert [kind for kind, _ in await told(database, "a")] == ["transport.unreachable"]

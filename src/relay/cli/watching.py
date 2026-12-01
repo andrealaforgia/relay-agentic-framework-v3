@@ -74,6 +74,13 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
             await connection.execute("SELECT worker_id, role FROM workers ORDER BY role")
         ).fetchall()
         reviews = await reviews_under_way(connection, project_id)
+        # What stops each worker launching, as it last found it (S5-2.6, S5-S2B-1.7).
+        faults = await (
+            await connection.execute(
+                "SELECT worker_id, kind, executable, why, remedy FROM worker_faults "
+                "WHERE cleared_at IS NULL ORDER BY observed_at"
+            )
+        ).fetchall()
         living = {
             str(each["worker_id"])
             for each in workers
@@ -92,9 +99,22 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
                 "worker": str(each["worker_id"]),
                 "role": str(each["role"]),
                 "alive": str(each["worker_id"]) in living,
+                "cannot_launch": [
+                    {
+                        "kind": fault["kind"],
+                        "executable": fault["executable"],
+                        "why": fault["why"],
+                        "remedy": fault["remedy"],
+                    }
+                    for fault in faults
+                    if fault["worker_id"] == each["worker_id"]
+                ],
             }
             for each in workers
         ],
+        # A role whose every live worker has said it cannot launch: work for it waits
+        # for the hosts to be put right, not for a worker to be started.
+        "roles_no_live_worker_can_serve": _unserved(workers, living, faults),
         "features": standing["features"],
         "owed": [
             {
@@ -134,6 +154,23 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
     }
 
 
+def _unserved(
+    workers: list[dict[str, Any]], living: set[str], faults: list[dict[str, Any]]
+) -> list[str]:
+    """The roles whose every live worker has said it cannot launch."""
+    faulty = {each["worker_id"] for each in faults}
+    unserved = []
+    for role in sorted({str(each["role"]) for each in workers}):
+        live = [
+            each
+            for each in workers
+            if str(each["role"]) == role and str(each["worker_id"]) in living
+        ]
+        if live and all(each["worker_id"] in faulty for each in live):
+            unserved.append(role)
+    return unserved
+
+
 def board_text(facts: dict[str, Any]) -> str:
     processes = facts["processes"]
     workers = "  ".join(
@@ -151,6 +188,18 @@ def board_text(facts: dict[str, Any]) -> str:
         lines.append(
             f"  {each['role']:<9} {name(each['worker'])}  "
             + ("lock held" if each["alive"] else "lock not held: gone")
+        )
+        if each["alive"]:
+            for fault in each["cannot_launch"]:
+                lines.append(
+                    visible(
+                        f"    cannot launch {fault['executable']} ({fault['kind']}): {fault['why']}"
+                    )
+                    + f"   ({fault['remedy']})"
+                )
+    for role in facts["roles_no_live_worker_can_serve"]:
+        lines.append(
+            f"  no live {role} worker can launch: its work waits for a host to be put right"
         )
     lines.append("")
     if not facts["features"]:

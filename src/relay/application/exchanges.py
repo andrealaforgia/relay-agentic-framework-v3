@@ -394,7 +394,13 @@ async def _next(
         and not exchange.get("no_more_rounds")
     ):
         return {"held": await issue_round(connection, exchange, rounds, revision, material)}
-    if exchange["policy"] != "disabled" and len(issued) >= exchange["cap"]:
+    if (
+        exchange["policy"] != "disabled"
+        and len(issued) >= exchange["cap"]
+        # A person's set-aside, and not the rounds being spent, ended a review that has
+        # no more rounds (S5-S2B-1.10).
+        and not exchange.get("no_more_rounds")
+    ):
         # The rounds being spent is why this goes on to its gate, or waits.
         await _cap_reached(connection, exchange, len(issued))
     # No round left, or none to have: the gate opens, as what it is. Except that a

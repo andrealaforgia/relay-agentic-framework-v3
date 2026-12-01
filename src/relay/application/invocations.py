@@ -42,6 +42,7 @@ from relay.application.closure import (
     story_basis,
 )
 from relay.application.exchanges import release_slot, reserve_slot
+from relay.application.faults import clear
 from relay.application.inbox import parked_basis, parked_evidence
 from relay.application.leadership import current_term, require_term, term, term_is_over
 from relay.application.stories import _record as record_receipt
@@ -250,6 +251,7 @@ class Invocations:
         *,
         authorised: Callable[[Connection], Awaitable[uuid.UUID | str | None]] | None = None,
         invocation_id: uuid.UUID | None = None,
+        clears_fault: str | None = None,
     ) -> Admission:
         """Decide, under the assignment's lock, whether a provider may be called now.
 
@@ -413,6 +415,11 @@ class Invocations:
                 (assignment_id,),
             )
             await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
+            if clears_fault is not None:
+                # A new call admitted within this boundary: whatever stopped this worker
+                # launching within it is no longer so, said in this transaction, and only
+                # for a new call (S5-S2B-1.1).
+                await clear(connection, worker.worker_id, clears_fault, "admitted")
             return Admission("admitted", invocation_id, attempt)
 
     async def record(
@@ -1121,8 +1128,14 @@ class Invocations:
         reason: str | None = latest["reason"]
         return reason
 
-    async def exists(self, invocation_id: uuid.UUID) -> bool:
-        async with self._pool.connection() as connection:
+    async def exists(self, invocation_id: uuid.UUID, assignment_id: uuid.UUID) -> bool:
+        """Whether this call was admitted, asked under the lock of the work it would be
+        for: an admission still committing holds that lock, so this waits for it."""
+        async with self._pool.connection() as connection, connection.transaction():
+            await connection.execute(
+                "SELECT 1 FROM assignments WHERE assignment_id = %s FOR UPDATE",
+                (assignment_id,),
+            )
             row = await (
                 await connection.execute(
                     "SELECT 1 FROM invocations WHERE invocation_id = %s", (invocation_id,)
