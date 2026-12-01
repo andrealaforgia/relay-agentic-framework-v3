@@ -20,7 +20,7 @@ from tests.integration.test_invocations import (  # noqa: F401 - the fixture
 from tests.integration.trunk_world import PROJECT
 
 
-async def on(calling: Calling, request: str, revision: int = 0, **limits: Any) -> None:  # noqa: F811
+async def on(calling: Calling, request: str, revision: str = "0", **limits: Any) -> None:  # noqa: F811
     receipt = await set_autonomy(
         calling.world.database,
         PROJECT,
@@ -35,7 +35,7 @@ async def on(calling: Calling, request: str, revision: int = 0, **limits: Any) -
                     each: str(limits.get(each, "none"))
                     for each in ("hours", "cost_usd", "retries", "findings")
                 },
-                "revision": str(revision),
+                "revision": revision,
             },
         ),
     )
@@ -92,7 +92,58 @@ async def test_a_call_that_never_started_costs_nothing_and_that_is_known(
     _, counted, would = await standing(calling)
 
     assert (counted["calls_of_unknown_cost"], float(counted["cost_usd_known"])) == (0, 0.0)
-    assert counted["retries"] == 0 and would == (True, "")
+    # It could not be launched: it cost nothing, and it is a call that gave nothing.
+    assert counted["retries"] == 1 and would == (True, "")
+
+
+async def test_a_launch_that_failed_is_a_retry_and_an_orderly_stop_is_not(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S2-1.2: by the classification the recorder itself uses."""
+    from relay.application.invocations import STOPPED_BEFORE_THE_CALL
+    from relay.providers.claude import Outcome, ProviderResult
+
+    await on(calling, "a-1", retries=1)
+    worker = await calling.worker()
+    stopped = await calling.admitted(worker)
+    await calling.invocations.record(
+        stopped, ProviderResult(Outcome.NOT_STARTED, reason=f"{STOPPED_BEFORE_THE_CALL}: told to")
+    )
+    policy, counted, _ = await standing(calling)
+    assert (policy["state"], counted["retries"]) == ("on", 0)
+
+    await calling.waited()
+    failed = await calling.admitted(worker)
+    await calling.invocations.record(failed, NOT_STARTED)
+
+    reached = await calling.world.column(
+        "SELECT payload->>'reached_by' FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    assert reached == [str(failed)]
+
+
+async def test_a_charge_that_cannot_be_gives_no_headroom_under_a_cost_limit(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S2-1.1: the figure a budget would use for the same call. A negative charge
+    with a valid estimate is the estimate; with none, the cost is unknown."""
+    await on(calling, "a-1", cost_usd="0.001")
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE invocations SET provider_cost_usd = -1, estimated_cost_usd = 0.0012"
+        )
+
+    _, counted, would = await standing(calling)
+    assert counted["cost_usd_known"] == "0.0012" and counted["calls_of_unknown_cost"] == 0
+    assert would[0] is False and "at or over its limit" in would[1]
+
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE invocations SET estimated_cost_usd = NULL")
+    _, counted, would = await standing(calling)
+    assert counted["calls_of_unknown_cost"] == 1 and "cannot be known" in would[1]
 
 
 async def test_the_last_failure_a_policy_allows_ends_it_where_it_is_recorded_and_once(
@@ -116,7 +167,7 @@ async def test_the_last_failure_a_policy_allows_ends_it_where_it_is_recorded_and
     assert (policy["state"], policy["ended_because"]) == ("ended", "limit reached: retries")
 
     # A new revision starts from nought: the earlier call is not its.
-    await on(calling, "a-2", retries=1)
+    await on(calling, "a-2", revision="1:ended", retries=1)
     policy, counted, would = await standing(calling)
     assert (policy["revision"], counted["retries"], would) == (2, 0, (True, ""))
     assert (

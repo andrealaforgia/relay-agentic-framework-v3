@@ -827,6 +827,18 @@ async def _evaluate_story_gate(connection: Connection, project_id: str, story_id
         await _locked_project(connection, project_id)
         await _locked_feature(connection, project_id, story["feature_id"])
         policy = await autonomy.in_force(connection, project_id, story["feature_id"], lock=True)
+    if policy is None:
+        # A revision a limit ended hands its gates back, and the gate says which revision,
+        # which limit, the count and what reached it: as the ledger does (S6-S2-1.7).
+        last = await autonomy.latest(connection, project_id, story["feature_id"])
+        if last is not None and last["state"] == "ended":
+            manifest["autonomy"] = {
+                "revision": last["revision"],
+                "decides": False,
+                "why_not": f"the policy ended: {last['ended_because']}",
+                "ended_by": await autonomy.how_it_ended(connection, last),
+                "counted": await autonomy.counted(connection, last),
+            }
     if policy is not None:
         approves, why_not = await autonomy.may_approve(connection, policy, assessment["verdict"])
         # What the policy stood at when the gate opened, and why it did not decide it,
@@ -837,6 +849,10 @@ async def _evaluate_story_gate(connection: Connection, project_id: str, story_id
             "why_not": why_not or None,
             "counted": await autonomy.counted(connection, policy),
         }
+        if not approves:
+            ended = await autonomy.latest(connection, project_id, story["feature_id"])
+            if ended is not None and ended["state"] == "ended":
+                manifest["autonomy"]["ended_by"] = await autonomy.how_it_ended(connection, ended)
         if approves:
             await _approve_under(connection, story, policy, basis, manifest)
             return
@@ -893,6 +909,7 @@ async def _approve_under(
         connection, project_id, "autonomy.approved", subject_id=story_id, payload=said
     )
     await append_event(connection, project_id, "gate.approved", subject_id=story_id, payload=said)
+    await autonomy.spent(connection, now, str(gate_id))
     await release_next(connection, project_id)
     await evaluate_completion(connection, project_id, feature_id)
 
@@ -2877,7 +2894,7 @@ async def set_autonomy(pool: Pool, project_id: str, action: HumanAction) -> Rece
     require_well_formed(action, ON_AUTONOMY)
     feature_id, said = action.target, action.payload
     try:
-        shown = int(said["revision"])
+        shown = str(said["revision"])
         bounds = (
             autonomy.Bounds(
                 int(said["stories"]),
@@ -2901,8 +2918,12 @@ async def set_autonomy(pool: Pool, project_id: str, action: HumanAction) -> Rece
             raise ActionRefused(f"there is no feature {feature_id} in {project_id}") from None
         if (seen := answer_again(action, await _recorded(connection, action))) is not None:
             return seen
-        now = await autonomy.in_force(connection, project_id, feature_id, lock=True)
-        if (now["revision"] if now else 0) != shown:
+        await autonomy.in_force(connection, project_id, feature_id, lock=True)
+        last = await autonomy.latest(connection, project_id, feature_id)
+        # Held to the latest revision there has been and how it stands, in force or not:
+        # "none in force" shown before a policy was set, and since turned off, is not
+        # what is there now (S6-S2-1.3).
+        if (f"{last['revision']}:{last['state']}" if last else "0") != shown:
             receipt = Receipt(
                 "stale", "nothing changed: this feature's policy has changed since it was shown"
             )

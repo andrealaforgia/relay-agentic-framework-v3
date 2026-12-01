@@ -276,8 +276,12 @@ async def _on_autonomy(
         if known is None:
             raise CannotDecide(f"there is no feature {feature_id} in {project_id}")
         now = await autonomy.in_force(connection, project_id, feature_id)
+        last = await autonomy.latest(connection, project_id, feature_id)
         counted = await autonomy.counted(connection, now) if now else None
     revision = now["revision"] if now else 0
+    # The latest revision there has been, and how it stands: what the decision is held to
+    # (S6-S2-1.3).
+    as_shown = f"{last['revision']}:{last['state']}" if last else "0"
     if not turning_on:
         if now is None:
             raise CannotDecide(f"no autonomy policy is in force for {feature_id}")
@@ -287,7 +291,7 @@ async def _on_autonomy(
             f"{now['stories_limit']} story(ies). From now every story gate of {feature_id} "
             "waits for you. Work under way goes on.\n"
         )
-        payload = {"revision": str(revision)}
+        payload = {"revision": as_shown}
         action = "autonomy_off"
     else:
         stories, hours, cost, retries, findings = typed[1:]
@@ -347,17 +351,39 @@ async def _on_autonomy(
                 else ""
             )
             + (
-                f"\nThis replaces revision {revision}, in force now, which had approved "
-                f"{now['stories_approved']} of {now['stories_limit']} story(ies)"
-                + (f", with {counted['retries']} retries counted" if counted else "")
-                + ". What it had left is not carried over.\n"
-                if now
+                f"\nThis replaces revision {revision}, in force now. What it has left, which "
+                "is not carried over:\n"
+                f"  stories:  {now['stories_limit'] - now['stories_approved']} of "
+                f"{now['stories_limit']}\n"
+                + (
+                    f"  hours:    until {now['deadline']:%Y-%m-%d %H:%M %Z}\n"
+                    if now["deadline"]
+                    else ""
+                )
+                + (
+                    f"  cost:     {counted['cost_usd_known']} known used of "
+                    f"{now['cost_limit_usd']} US dollars; {counted['calls_of_unknown_cost']} "
+                    "call(s) of unknown cost\n"
+                    if now["cost_limit_usd"] is not None
+                    else ""
+                )
+                + (
+                    f"  retries:  {counted['retries']} counted of {now['retries_limit']}\n"
+                    if now["retries_limit"] is not None
+                    else ""
+                )
+                + (
+                    f"  findings: {counted['findings']} counted of {now['findings_limit']}\n"
+                    if now["findings_limit"] is not None
+                    else ""
+                )
+                if now and counted
                 else ""
             )
         )
         payload = {
             "stories": stories, "hours": hours, "cost_usd": cost, "retries": retries,
-            "findings": findings, "revision": str(revision),
+            "findings": findings, "revision": as_shown,
         }  # fmt: skip
         action = "autonomy_on"
 
@@ -368,7 +394,7 @@ async def _on_autonomy(
 
     return Decision(
         "autonomy", shown, f"{project_id}:autonomy:{feature_id}:{asked}",
-        f"autonomy:{feature_id}:{revision}", carry_out, feature_id,
+        f"autonomy:{feature_id}:{as_shown}", carry_out, feature_id,
         f"turn autonomy {'on' if turning_on else 'off'} for {feature_id} in {project_id}",
     )  # fmt: skip
 

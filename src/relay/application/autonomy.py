@@ -40,6 +40,13 @@ class Bounds:
 async def in_force(
     connection: Connection, project_id: str, feature_id: str, *, lock: bool = False
 ) -> dict[str, Any] | None:
+    if lock:
+        # The project's row before the policy's, by whoever takes both: an event written
+        # after the policy is locked takes the project's row, and a decision on the
+        # policy holds it already (S6-S2-1.5).
+        await connection.execute(
+            "SELECT 1 FROM projects WHERE project_id = %s FOR NO KEY UPDATE", (project_id,)
+        )
     return await (
         await connection.execute(
             "SELECT * FROM autonomy_policies WHERE project_id = %s AND feature_id = %s "
@@ -183,33 +190,52 @@ async def bind(connection: Connection, project_id: str, feature_id: str, call: u
     )
 
 
+# A cost that can be one: not negative, and a number. The provider's if it is, else
+# Relay's estimate if that is: the figure a budget uses for the same call (S6-S2-1.1).
+_COST = (
+    "coalesce(CASE WHEN provider_cost_usd >= 0 AND provider_cost_usd < 'Infinity'::numeric "
+    "THEN provider_cost_usd END, CASE WHEN estimated_cost_usd >= 0 AND estimated_cost_usd < "
+    "'Infinity'::numeric THEN estimated_cost_usd END)"
+)
+
+
 async def counted(connection: Connection, policy: Mapping[str, Any]) -> dict[str, Any]:
-    """What a policy's limits are measured against, now."""
+    """What a policy's limits are measured against: now, or as it stood when it ended."""
     calls = await (
         await connection.execute(
-            "SELECT count(*) FILTER (WHERE state = ANY(%s)) AS retries, "
+            "SELECT count(*) FILTER (WHERE autonomy_failure) AS retries, "
             # Unknown: in flight or of unknown end, or ended with no price. One proved
             # never to have started cost nothing, and that is known (S6-3.4).
             "count(*) FILTER (WHERE state IN ('intended', 'uncertain') OR (state <> "
-            "'not_started' AND provider_cost_usd IS NULL AND estimated_cost_usd IS NULL)) "
-            "AS of_unknown_cost, coalesce(sum(coalesce(provider_cost_usd, estimated_cost_usd)) "
-            "FILTER (WHERE state <> 'not_started'), 0) AS cost_known "
+            f"'not_started' AND {_COST} IS NULL)) AS of_unknown_cost, "
+            f"coalesce(sum({_COST}) FILTER (WHERE state <> 'not_started'), 0) AS cost_known "
             "FROM invocations WHERE autonomy_policy = %s",
-            (list(GAVE_NOTHING), policy["policy_id"]),
+            (policy["policy_id"],),
         )
     ).fetchone()
     findings = await (
         await connection.execute(
             # By the identity each was first raised under: one that stands in a later
             # round, or is carried to a successor review, is the same finding (S6-1.8).
+            # Raised while the revision was in force: from when it was set, to when it
+            # ended if it has (S6-S2-1.8).
             "SELECT (SELECT count(*) FROM findings f JOIN behaviours b "
             "ON b.project_id = f.project_id AND b.behaviour_id = f.behaviour_id "
             "JOIN stories s ON s.project_id = b.project_id AND s.story_id = b.story_id "
-            "WHERE f.project_id = %s AND s.feature_id = %s AND f.raised_at >= %s) "
+            "WHERE f.project_id = %s AND s.feature_id = %s AND f.raised_at >= %s "
+            "AND (%s::timestamptz IS NULL OR f.raised_at <= %s)) "
             "+ (SELECT count(*) FROM exchange_findings x JOIN exchanges e USING (exchange_id) "
             "WHERE e.project_id = %s AND e.feature_id = %s AND x.inherited_of IS NULL "
-            "AND x.raised_at >= %s) AS findings",
-            (policy["project_id"], policy["feature_id"], policy["set_at"]) * 2,
+            "AND x.raised_at >= %s AND (%s::timestamptz IS NULL OR x.raised_at <= %s)) "
+            "AS findings",
+            (
+                policy["project_id"],
+                policy["feature_id"],
+                policy["set_at"],
+                policy["ended_at"],
+                policy["ended_at"],
+            )
+            * 2,
         )
     ).fetchone()
     assert calls is not None and findings is not None
@@ -257,13 +283,26 @@ async def finding_raised(
 
 
 async def failed(connection: Connection, call: uuid.UUID) -> None:
-    """A call has just ended giving nothing. It counts once, by its identity, against the
-    revision it was admitted under, and against no later one (S6-2.6)."""
+    """A call has just ended giving nothing, as its recorder classifies endings. It is
+    marked, once, by its identity; and counts against the revision it was admitted under,
+    if that is still in force, and against no later one (S6-1.8, S6-2.6)."""
+    marked = await (
+        await connection.execute(
+            "UPDATE invocations SET autonomy_failure = true WHERE invocation_id = %s "
+            "AND NOT autonomy_failure AND autonomy_policy IS NOT NULL "
+            "RETURNING project_id, autonomy_policy",
+            (call,),
+        )
+    ).fetchone()
+    if marked is None:
+        return
+    await connection.execute(
+        "SELECT 1 FROM projects WHERE project_id = %s FOR NO KEY UPDATE", (marked["project_id"],)
+    )
     of = await (
         await connection.execute(
-            "SELECT p.* FROM invocations i JOIN autonomy_policies p ON p.policy_id = "
-            "i.autonomy_policy WHERE i.invocation_id = %s AND p.state = 'on' FOR UPDATE OF p",
-            (call,),
+            "SELECT * FROM autonomy_policies WHERE policy_id = %s AND state = 'on' FOR UPDATE",
+            (marked["autonomy_policy"],),
         )
     ).fetchone()
     if of is None or of["retries_limit"] is None:
@@ -293,20 +332,22 @@ async def may_approve(
     caller holds the decision's locks and the policy's row: the deadline is read against
     the database's clock here, after them (S6-3.5). A limit found reached here ends the
     policy."""
+    # The deadline first, whatever the verdict: a policy whose hours have passed is over,
+    # and says so, whether or not this gate would have been its to approve (S6-S2-1.6).
+    late = await (
+        await connection.execute("SELECT clock_timestamp() >= %s AS late", (policy["deadline"],))
+    ).fetchone()
+    assert late is not None
+    if policy["deadline"] is not None and late["late"]:
+        await _reached(connection, policy, "hours", str(policy["hours_limit"]), None)
+        return False, f"the policy's {policy['hours_limit']} hour(s) have passed"
     if verdict != "met":
         return False, (
             "the Analyst's assessment has no verdict: it was made before there was one"
             if verdict is None
             else f"the Analyst's verdict is {verdict}"
         )
-    late = await (
-        await connection.execute("SELECT clock_timestamp() >= %s AS late", (policy["deadline"],))
-    ).fetchone()
-    assert late is not None
     now = await counted(connection, policy)
-    if policy["deadline"] is not None and late["late"]:
-        await _reached(connection, policy, "hours", str(policy["hours_limit"]), None)
-        return False, f"the policy's {policy['hours_limit']} hour(s) have passed"
     if policy["stories_approved"] >= policy["stories_limit"]:
         await _reached(connection, policy, "stories", policy["stories_approved"], None)
         return False, (
@@ -334,6 +375,8 @@ async def may_approve(
 
 
 async def approved(connection: Connection, policy: Mapping[str, Any]) -> dict[str, Any]:
+    """One more story approved under the policy. The last it was set for ends it there,
+    in the transaction that spends it: no later gate need come to say so (S6-S2-1.6)."""
     row = await (
         await connection.execute(
             "UPDATE autonomy_policies SET stories_approved = stories_approved + 1 "
@@ -343,3 +386,26 @@ async def approved(connection: Connection, policy: Mapping[str, Any]) -> dict[st
     ).fetchone()
     assert row is not None
     return row
+
+
+async def spent(connection: Connection, policy: Mapping[str, Any], gate: str) -> None:
+    """After an approval is on the ledger: if it was the last the policy was set for, the
+    policy ends here, naming the gate that spent it."""
+    if policy["stories_approved"] >= policy["stories_limit"]:
+        await _reached(connection, policy, "stories", policy["stories_approved"], gate)
+
+
+async def how_it_ended(connection: Connection, policy: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What ended a revision that a limit ended, as the ledger has it: which limit, the
+    count, and the call or finding that reached it."""
+    row = await (
+        await connection.execute(
+            "SELECT payload FROM events WHERE project_id = %s AND event_type = "
+            "'autonomy.limit_reached' AND payload->>'policy_id' = %s ORDER BY sequence DESC LIMIT 1",
+            (policy["project_id"], str(policy["policy_id"])),
+        )
+    ).fetchone()
+    if row is None:
+        return None
+    said = row["payload"]
+    return {"limit": said["limit"], "count": said["count"], "reached_by": said["reached_by"]}

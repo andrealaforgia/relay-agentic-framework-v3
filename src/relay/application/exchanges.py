@@ -817,18 +817,18 @@ async def record_reply(
                 (round_id, uuid.UUID(each["finding"])),
             )
     for each in reply.get("findings", []):
+        finding_id = uuid.uuid7()
         await connection.execute(
             "INSERT INTO exchange_findings (finding_id, exchange_id, raised_in, claim, evidence, "
             "resolution, blocking, state) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-            (uuid.uuid7(), exchange["exchange_id"], round_id, each["claim"], each["evidence"],
+            (finding_id, exchange["exchange_id"], round_id, each["claim"], each["evidence"],
              each["resolution"], each["blocking"],
              "outstanding" if each["blocking"] else "reservation"),
         )  # fmt: skip
-    if reply.get("findings"):
+        # Each as it is raised: the one that reaches a policy's limit is named (S6-S2-1.8).
         await autonomy.check_limits(
-            connection, exchange["project_id"], exchange["feature_id"],
-            reached_by=f"review {exchange['exchange_id']}",
-        )  # fmt: skip
+            connection, exchange["project_id"], exchange["feature_id"], reached_by=str(finding_id)
+        )
     # What it asks again keeps its answer as history, seen in this round, and is open
     # again (S4-S2-1.8). Anything else it was answered and does not ask again is closed.
     for repeated in reply.get("repeats", []):

@@ -25,7 +25,7 @@ async def world(database: AsyncConnectionPool, tmp_path: Path, runner_image: str
     return world
 
 
-async def on(world: StoryWorld, request: str, revision: int = 0, **limits: Any) -> Receipt:
+async def on(world: StoryWorld, request: str, revision: str = "0", **limits: Any) -> Receipt:
     return await set_autonomy(
         world.database,
         PROJECT,
@@ -40,17 +40,17 @@ async def on(world: StoryWorld, request: str, revision: int = 0, **limits: Any) 
                     each: str(limits.get(each, "none"))
                     for each in ("hours", "cost_usd", "retries", "findings")
                 },
-                "revision": str(revision),
+                "revision": revision,
             },
         ),
     )
 
 
-async def off(world: StoryWorld, request: str, revision: int) -> Receipt:
+async def off(world: StoryWorld, request: str, revision: str) -> Receipt:
     return await set_autonomy(
         world.database,
         PROJECT,
-        HumanAction(PRODUCT_OWNER, request, "F1", "autonomy_off", {"revision": str(revision)}),
+        HumanAction(PRODUCT_OWNER, request, "F1", "autonomy_off", {"revision": revision}),
     )
 
 
@@ -99,8 +99,15 @@ async def test_a_story_whose_verdict_is_met_is_approved_under_the_policy_and_the
     [manifest] = await world.column(f"SELECT manifest FROM gates WHERE gate_id = '{gate}'")
     assert manifest["assessment"]["verdict"] == "met"
     assert manifest["autonomy"]["decides"] is True and manifest["autonomy"]["revision"] == 1
+    # The one story it was set for is spent: it is over there and then, and says so,
+    # with no later gate needed to find it out (S6-S2-1.6).
     [policy] = await policies(world)
-    assert policy["stories_approved"] == 1 and policy["state"] == "on"
+    assert (policy["stories_approved"], policy["state"]) == (1, "ended")
+    [reached] = await world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    assert (reached["limit"], reached["count"]) == ("stories", 1)
+    assert events.index("autonomy.approved") < events.index("autonomy.limit_reached")
 
 
 @pytest.mark.parametrize("verdict", ["not_met", "inconclusive", None])
@@ -139,15 +146,15 @@ async def test_an_opt_in_sent_again_renews_nothing_and_a_fresh_one_is_a_new_revi
 ) -> None:
     """S6-3.5."""
     await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
-    first = await on(world, "a-1", stories=1, hours="2")
+    first = await on(world, "a-1", stories=2, hours="2")
     await delivered(world, "met")
     [before] = await policies(world)
 
-    assert await on(world, "a-1", stories=1, hours="2") == first
+    assert await on(world, "a-1", stories=2, hours="2") == first
     assert await policies(world) == [before] and before["stories_approved"] == 1
 
     assert (await on(world, "a-2", stories=1)).disposition == "stale"  # shown none: there is one
-    fresh = await on(world, "a-3", revision=1, stories=3)
+    fresh = await on(world, "a-3", revision="1:on", stories=3)
     assert "revision 2" in fresh.outcome
     replaced, now = await policies(world)
     assert (replaced["state"], replaced["ended_because"]) == ("off", "replaced")
@@ -160,15 +167,19 @@ async def test_turned_off_the_next_gate_waits_and_a_stale_or_empty_off_changes_n
 ) -> None:
     await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
     await on(world, "a-1", stories=2)
-    assert (await off(world, "o-0", 7)).disposition == "stale"
+    assert (await off(world, "o-0", "7:on")).disposition == "stale"
 
-    assert (await off(world, "o-1", 1)).disposition == "effective"
+    assert (await off(world, "o-1", "1:on")).disposition == "effective"
     await delivered(world, "met")
 
     assert await world.story("S1") is StoryState.AWAITING_APPROVAL
     [item] = await world.stories.inbox(PROJECT)
     assert "autonomy" not in item.manifest
-    assert (await off(world, "o-2", 0)).disposition == "stale"
+    assert (await off(world, "o-2", "0")).disposition == "stale"
+    # An opt-in shown before any of that, when there was no policy, is not of what there
+    # is now, and does not undo the off (S6-S2-1.3).
+    assert (await on(world, "a-old", stories=9)).disposition == "stale"
+    assert [each["state"] for each in await policies(world)] == ["off"]
 
 
 @pytest.mark.parametrize(
@@ -236,11 +247,11 @@ async def test_the_command_says_what_a_policy_will_do_and_a_gate_it_decided_can_
         ),
     )
     await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
-    asked = "on|1|2|0.50|3|none"
+    asked = "on|2|2|0.50|3|none"
 
     turning_on = await deciding.resolve(relay, PROJECT, "autonomy", "F1", asked)
 
-    assert "approve up to 1 story(ies) without you" in turning_on.shown
+    assert "approve up to 2 story(ies) without you" in turning_on.shown
     assert "The story after the last of them will be started" in turning_on.shown
     assert "one call with no price" in turning_on.shown and "not a bill" in turning_on.shown
     assert "a gate already waiting for you stays yours" in turning_on.shown
@@ -259,13 +270,21 @@ async def test_the_command_says_what_a_policy_will_do_and_a_gate_it_decided_can_
     assert again == receipt
     with pytest.raises(deciding.CannotDecide, match="something else"):
         await deciding.receipt_on_record(
-            world.database, "cli-1", PROJECT, "autonomy", "F1", "on|2|2|0.50|3|none", None
+            world.database, "cli-1", PROJECT, "autonomy", "F1", "on|3|2|0.50|3|none", None
         )
     replacing = await deciding.resolve(relay, PROJECT, "autonomy", "F1", "on|4|none|none|none|none")
     assert "This replaces revision 1" in replacing.shown and "not carried over" in replacing.shown
+    # What is being given up, limit by limit (S6-S2-1.9).
+    for left in (
+        "stories:  2 of 2",
+        "hours:    until ",
+        "0 known used of 0.50",
+        "retries:  0 counted of 3",
+    ):
+        assert left in replacing.shown, left
 
     shown = reading.autonomy_text(await reading.autonomy_of(world.database, PROJECT, None))
-    assert "F1: ON" in shown and "stories   0 approved of 1" in shown
+    assert "F1: ON" in shown and "stories   0 approved of 2" in shown
     assert "while there is one no gate is approved" in shown
 
     await delivered(world, "met")  # no call was made under it: its cost is known, and nought
@@ -282,7 +301,64 @@ async def test_the_command_says_what_a_policy_will_do_and_a_gate_it_decided_can_
     assert await reading.gate(world.database, "another", said["gate_id"]) is None
 
     turning_off = await deciding.resolve(relay, PROJECT, "autonomy", "F1", "off")
-    assert "has approved 1 of 1" in turning_off.shown
+    assert "has approved 1 of 2" in turning_off.shown
     assert (await turning_off.carry_out("cli-2")).disposition == "effective"
     with pytest.raises(deciding.CannotDecide, match="no autonomy policy is in force"):
         await deciding.resolve(relay, PROJECT, "autonomy", "F1", "off")
+
+
+async def test_hours_passed_end_the_policy_whatever_the_verdict_and_the_gate_says_what_ended_it(
+    world: StoryWorld,
+) -> None:
+    """S6-S2-1.6, S6-S2-1.7."""
+    from relay.cli import reading
+
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    await on(world, "a-1", stories=3, hours="1")
+    async with world.database.connection() as connection:
+        await connection.execute("UPDATE autonomy_policies SET deadline = clock_timestamp()")
+    shown = reading.autonomy_text(await reading.autonomy_of(world.database, PROJECT, "F1"))
+    assert "ON, but its hours have passed" in shown
+
+    await delivered(world, "inconclusive")
+
+    [item] = await world.stories.inbox(PROJECT)
+    told = item.manifest["autonomy"]
+    assert "hour(s) have passed" in told["why_not"]
+    assert told["ended_by"] == {"limit": "hours", "count": "1", "reached_by": None}
+    assert (await policies(world))[0]["state"] == "ended"
+
+
+async def test_a_gate_that_opens_after_a_limit_ended_the_policy_says_which_and_what_reached_it(
+    world: StoryWorld,
+) -> None:
+    """S6-S2-1.7: the gate and the ledger say the same."""
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    await on(world, "a-1", stories=3, findings=0)
+    async with world.database.connection() as connection, connection.transaction():
+        await autonomy.check_limits(connection, PROJECT, "F1", reached_by="F-one")
+
+    await delivered(world, "met")
+
+    [item] = await world.stories.inbox(PROJECT)
+    told = item.manifest["autonomy"]
+    assert (told["revision"], told["decides"]) == (1, False)
+    assert told["why_not"] == "the policy ended: limit reached: findings"
+    assert told["ended_by"] == {"limit": "findings", "count": 0, "reached_by": "F-one"}
+    [reached] = await world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    assert {each: reached[each] for each in ("limit", "count", "reached_by")} == told["ended_by"]
+
+
+def test_an_assessment_asked_for_before_there_was_a_verdict_is_still_taken() -> None:
+    """S6-S2-1.4: its statement is kept and its gate is the person's. A verdict that is
+    given must be one."""
+    from relay.application.authoring import AssessTask
+
+    check = AssessTask._problem_with_delivered
+    assert check(None, {"statement": "it shows 120"}) is None  # type: ignore[arg-type]
+    assert check(None, {"statement": "it shows 120", "verdict": "met"}) is None  # type: ignore[arg-type]
+    assert check(None, {"statement": "it shows 120", "verdict": "yes"}) is not None  # type: ignore[arg-type]
+    assert check(None, {"statement": " ", "verdict": "met"}) is not None  # type: ignore[arg-type]
+    assert AssessTask.delivered["required"] == ["statement", "verdict"]

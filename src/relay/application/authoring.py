@@ -1097,7 +1097,14 @@ class AssessTask(Authoring):
     def _problem_with_delivered(self, delivered: Any) -> str | None:
         if not str(delivered.get("statement", "")).strip():
             return "a statement says something"
-        if delivered.get("verdict") not in ("met", "not_met", "inconclusive"):
+        # A reply with no verdict is one asked for before there was one, in flight when
+        # Relay was upgraded: its statement is kept, and its gate is the person's
+        # (S6-S2-1.4). A call admitted now is given a schema that requires one.
+        if "verdict" in delivered and delivered["verdict"] not in (
+            "met",
+            "not_met",
+            "inconclusive",
+        ):
             return "a verdict is one of met, not_met and inconclusive"
         return None
 
@@ -1115,7 +1122,7 @@ class AssessTask(Authoring):
             work["project_id"],
             work["story_id"],
             str(run.invocation["reply"]["delivered"]["statement"]),
-            verdict=str(run.invocation["reply"]["delivered"]["verdict"]),
+            verdict=run.invocation["reply"]["delivered"].get("verdict"),
             story_revision=expects["story_revision"],
             list_revision=expects["list_revision"],
             basis=expects["basis"],

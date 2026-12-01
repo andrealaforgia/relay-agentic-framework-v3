@@ -621,7 +621,7 @@ class Invocations:
                 ),
             )
             await _keep_limits(connection, invocation_id, result)
-            if state in autonomy.GAVE_NOTHING:
+            if _gave_nothing(state, reason):
                 # Counted once, where its end is recorded, against the revision that
                 # admitted it (S6-1.8).
                 await autonomy.failed(connection, invocation_id)

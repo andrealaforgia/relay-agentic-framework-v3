@@ -504,13 +504,22 @@ async def autonomy_of(pool: Pool, project_id: str, feature_id: str | None) -> li
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
-                "SELECT DISTINCT ON (feature_id) * FROM autonomy_policies WHERE project_id = %s "
+                "SELECT DISTINCT ON (feature_id) *, (state = 'on' AND deadline IS NOT NULL "
+                "AND clock_timestamp() >= deadline) AS hours_passed "
+                "FROM autonomy_policies WHERE project_id = %s "
                 "AND (%s::text IS NULL OR feature_id = %s) ORDER BY feature_id, revision DESC",
                 (project_id, feature_id, feature_id),
             )
         ).fetchall()
         return [
-            {**autonomy.facts(each), "counted": await autonomy.counted(connection, each)}
+            {
+                **autonomy.facts(each),
+                "counted": await autonomy.counted(connection, each),
+                # In force on record, and over: the next gate will say so and wait
+                # (S6-S2-1.6).
+                "hours_passed": each["hours_passed"],
+                "ended_by": await autonomy.how_it_ended(connection, each),
+            }
             for each in rows
         ]
 
@@ -534,7 +543,9 @@ def autonomy_text(found: list[dict[str, Any]]) -> str:
         lines.append(
             f"{each['feature_id']}: "
             + (
-                "ON"
+                "ON, but its hours have passed: the next story gate waits for you"
+                if each["state"] == "on" and each.get("hours_passed")
+                else "ON"
                 if each["state"] == "on"
                 else f"off ({each['ended_because']}): its story gates wait for you"
             )
