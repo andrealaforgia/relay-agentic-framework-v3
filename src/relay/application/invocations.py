@@ -27,6 +27,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application import budgets
 from relay.application.assignments import (
     BUILD,
     CORRECT,
@@ -427,6 +428,17 @@ class Invocations:
                     retry_of,
                 ),
             )
+            # Bound to the budgets in force for its work, and counted there as a call. The
+            # call that reaches a budget's limit is admitted, and its scope is stopped
+            # with it; one for a scope already stopped was refused above, before anything
+            # was written or taken (S6-1.2, S6-1.5).
+            await budgets.draw(
+                connection,
+                assignment["project_id"],
+                assignment["feature_id"],
+                assignment["story_id"],
+                invocation_id,
+            )
             # The paid call is the grant's first effect: a pause from here on leaves the
             # grant alone, and what the call returns is held, not lost.
             await connection.execute(
@@ -600,6 +612,18 @@ class Invocations:
                 ),
             )
             await _keep_limits(connection, invocation_id, result)
+            if state != "uncertain":
+                # What it used is added to the budgets it was bound to when admitted, once,
+                # whatever has become of its work since; a budget this takes to its limit
+                # stops its scope here, before anything is applied (S6-1.2, S6-2.3). A
+                # call whose end is not known has nothing to add yet.
+                await budgets.settle(
+                    connection,
+                    invocation_id,
+                    budgets.use_of(
+                        usage, observed, estimated, never_started=state == "not_started"
+                    ),
+                )
             if (
                 late
                 and live
