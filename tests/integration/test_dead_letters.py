@@ -602,12 +602,14 @@ async def test_a_rejected_call_then_a_failure_leaves_the_work_to_be_taken_up(
     assert len(provider.asked) == 1
 
 
-async def test_a_late_result_then_a_failure_under_the_fresh_grant_is_taken_up_by_the_pass(
+async def test_a_late_review_then_a_failure_under_the_fresh_grant_leaves_the_work_to_be_done(
     served: Served,  # noqa: F811
 ) -> None:
-    """S5-3.1: no call was admitted under the fresh grant, but the work now has a known
-    result from the old one. The grant keeps it, and the pass takes it up: no second
-    launch is made for it."""
+    """S5-3.1, as slice 5's step 3 left a late review: one written from a checkout whose
+    grant was taken back is unusable when it is recorded (S5-S3-3.3), so the fresh grant
+    owns nothing. Its handler's failure gives it back, and the review is done by one
+    launch. (A late result that is adopted and applied with no launch is the Analyst's,
+    in `test_scenario_10.py`.)"""
     await served.worker("qa", Reviewer())
     one = served.sessions[-1]
     owed = await served.owed("qa")
@@ -620,22 +622,21 @@ async def test_a_late_result_then_a_failure_under_the_fresh_grant_is_taken_up_by
     await served.invocations.decide(
         HumanAction(PRODUCT_OWNER, "retry-the-review", str(admission.invocation_id), "retry", {})
     )
-    provider = Reviewer(NOTHING_FOUND)
-    second = await served.worker("qa", provider)
+    failing = await served.worker("qa", Reviewer())
     two = served.sessions[-1]
     await served.world.claims.claim(two.principal, owed["assignment_id"], two.worker_id)
     late = replying({"findings": [NO_USAGE_MESSAGE], "carried": []})
-    assert await served.invocations.record(admission.invocation_id, late) == "returned"
-    second._invocations = Broken(second._invocations, "last_problem")  # type: ignore[assignment]
+    assert await served.invocations.record(admission.invocation_id, late) == "overtaken"
+    failing._invocations = Broken(failing._invocations, "last_problem")  # type: ignore[assignment]
 
-    (left,) = await second.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
+    (left,) = await failing.serve_once(served.streams, PROJECT, abandoned_after_ms=0)
 
     assert left == "failed: ConnectionError('last_problem failed')"
-    assert (await served.owed("qa"))["state"] == "granted"  # it owns the late result
-    await served.invocations.recover(PROJECT)
-    assert await served.world.column("SELECT state FROM invocations") == ["overtaken"]
-    assert (await served.owed("qa"))["state"] == "wanted"
-    assert provider.asked == []
+    assert (await served.owed("qa"))["state"] == "wanted"  # the grant owned nothing
+    provider = Reviewer(NOTHING_FOUND)
+    another = await served.worker("qa", provider)
+    assert await another.carry_out(await served.owed("qa")) == "applied"
+    assert len(provider.asked) == 1
 
 
 async def test_a_handler_failing_after_its_grant_was_taken_over_leaves_the_new_one(

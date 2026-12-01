@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 from decimal import Decimal
 from pathlib import Path
 
@@ -128,7 +127,6 @@ async def test_an_installation_made_by_the_last_build_keeps_what_it_is_across_th
     projects are as they were."""
     from importlib import resources
 
-    from relay.application.leadership import Leadership
     from relay.persistence import database as database_module
     from relay.persistence.database import open_pool
     from tests.integration.conftest import DATABASE_URL
@@ -153,10 +151,10 @@ async def test_an_installation_made_by_the_last_build_keeps_what_it_is_across_th
                 then.setattr(database_module, "resources", TheLastBuild)
                 assert sorted(await migrate(pool)) == sorted(BEFORE_0019)
 
-            async def led() -> None:
-                await (await Leadership.take(pool)).release()
-
-            await asyncio.create_task(led(), context=contextvars.copy_context())
+            async with pool.connection() as connection:
+                # A control plane of the last build has led it: as that build left it, a
+                # term opened. Today's `Leadership.take` writes what that schema has not.
+                await connection.execute("UPDATE installation SET term = term + 1")
             async with pool.connection() as connection:
                 await connection.execute(
                     "INSERT INTO projects (project_id, repository, trunk) VALUES ('vat', 'r', 'main')"

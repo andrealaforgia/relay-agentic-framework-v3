@@ -124,4 +124,9 @@ Carried from the steps' records, and from this one:
 
 ## The gate
 
-GATE
+`make check` on the commit that closes the slice (`1913969`), in a checkout of its own with compiled files cleared: 1856 tests passed, 2 failed, 7 skipped (the ones that call real providers). Both failures were tests that held to what this slice changed, and no code of Relay's was changed for them:
+
+- a step 1 test expected a late review to be recorded as returned. It is now overtaken when recorded (S5-S3-3.3), and the test was rewritten to that;
+- the upgrade test stood in for the last build by calling today's `Leadership.take` on that build's schema, which has no `leader_pid`. It now leaves what that build left, a term opened. `relay up` migrates before it takes the installation.
+
+The two files pass with those corrections, 57 tests.
