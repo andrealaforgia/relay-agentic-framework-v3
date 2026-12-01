@@ -39,6 +39,14 @@ async def standing(on: Calling) -> list[dict[str, Any]]:
         return await budgets.of_project(connection, PROJECT)
 
 
+async def occasion(on: Calling) -> str:
+    """The exhaustion the one budget that is used up is in."""
+    [found] = await on.world.column(
+        "SELECT occasion_id::text FROM budgets WHERE occasion_id IS NOT NULL"
+    )
+    return str(found)
+
+
 async def events(on: Calling, kind: str) -> list[Any]:
     return await on.world.column(
         f"SELECT payload FROM events WHERE event_type = '{kind}' ORDER BY sequence"
@@ -206,6 +214,8 @@ def asking(request: str, target: str, revision: int, calls: int, **more: Any) ->
             "cost_usd": str(more.get("cost_usd", "none")),
             "tokens": str(more.get("tokens", "none")),
             "revision": str(revision),
+            "occasion": str(more.get("occasion", "none")),
+            "asked": f"{calls}",
         },
     )
 
@@ -227,7 +237,12 @@ async def test_a_budget_is_set_by_the_product_owner_held_to_what_was_shown_and_o
     assert (await features.budget(PROJECT, asking("b-2", "feature:F1", 0, 9))).disposition == (
         "stale"
     )
-    raised = await features.budget(PROJECT, asking("b-3", "feature:F1", 1, 3))
+    # Shown available, and used up since: not what was confirmed (S6-3.3).
+    unseen = await features.budget(PROJECT, asking("b-3", "feature:F1", 1, 3))
+    assert unseen.disposition == "stale" and "used up" in unseen.outcome
+    raised = await features.budget(
+        PROJECT, asking("b-4", "feature:F1", 1, 3, occasion=await occasion(calling))
+    )
     assert "allows 3 call(s), 1 used" in raised.outcome
     again = await features.budget(PROJECT, first)  # the first request, sent again
     assert again == receipt
@@ -247,7 +262,9 @@ async def test_raising_the_budget_lets_the_pass_apply_what_was_held(
     await calling.invocations.recover(PROJECT)
     assert await calling.states() == ["returned"] and calling.applying.ran == []
 
-    await features.budget(PROJECT, asking("b-2", "feature:F1", 1, 5))
+    await features.budget(
+        PROJECT, asking("b-2", "feature:F1", 1, 5, occasion=await occasion(calling))
+    )
 
     assert await calling.states() == ["applied"]
     assert calling.applying.ran == ["first:1", "second:1"]
@@ -372,12 +389,11 @@ async def test_a_budget_used_up_is_in_the_inbox_with_what_can_be_done_for_its_sc
     [of_the_project] = [each for each in items if each.evidence["of"] == "the project"]
     assert of_the_story.feature_id == "F1" and of_the_project.feature_id is None
     assert "not a bill" in of_the_story.evidence["what_the_figures_are"]
-    assert any(
-        "relay budget set --story S1" in each for each in of_the_story.evidence["what_can_be_done"]
-    )
+    assert of_the_story.actions == ("raise",) and of_the_story.evidence["scope"] == "story:S1"
+    assert any("relay budget raise" in each for each in of_the_story.evidence["what_can_be_done"])
     assert any("relay cancel" in each for each in of_the_story.evidence["what_can_be_done"])
     assert not any("relay cancel" in each for each in of_the_project.evidence["what_can_be_done"])
-    assert any("--whole-project" in each for each in of_the_project.evidence["what_can_be_done"])
+    assert of_the_project.evidence["scope"] == "project"
 
     await budget(calling, "story", "S1", calls=5)
     left = [
@@ -388,31 +404,244 @@ async def test_a_budget_used_up_is_in_the_inbox_with_what_can_be_done_for_its_sc
     assert left == ["the project"]
 
 
+def commanding(calling: Calling) -> Any:  # noqa: F811
+    from types import SimpleNamespace
+
+    return SimpleNamespace(pool=calling.world.database, features=calling.world.features)
+
+
 async def test_the_command_shows_what_a_budget_is_before_it_is_confirmed_and_sets_it(
     calling: Calling,  # noqa: F811
 ) -> None:
     """The preview says what the figures are, what is used already, and when the change
-    would itself stop the scope (S6-3.1)."""
-    from types import SimpleNamespace
-
+    would itself stop the scope, by whichever limit (S6-3.1, S6-S1-1.5). A limit not
+    named stays as it is (S6-S1-1.4)."""
     from relay.cli import deciding, reading
 
-    relay: Any = SimpleNamespace(pool=calling.world.database, features=calling.world.features)
-    first = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "2,1.50,none")
+    relay = commanding(calling)
+    first = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "2|1.50|keep")
     assert "set the budget of feature F1" in first.shown and "not a bill" in first.shown
     assert (await first.carry_out("cli-1")).disposition == "effective"
     worker = await calling.worker()
     await calling.invocations.record(await calling.admitted(worker), said(), retained=KEPT)
 
-    lowering = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "1,none,none")
+    lowering = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "1|keep|keep")
 
-    assert "1 used already" in lowering.shown
+    assert "(1 used)" in lowering.shown and "1.50 US dollars" in lowering.shown  # cost kept
+    assert "reaches these limits (calls)" in lowering.shown
     assert "will be used up at once" in lowering.shown
     assert (await lowering.carry_out("cli-2")).outcome.endswith("its work is stopped")
-    text = reading.budgets_text(await standing(calling))
+    [now] = await standing(calling)
+    assert Decimal(now["limits"]["cost_usd"]) == Decimal("1.50")
+    text = reading.budgets_text([now])
     assert "feature F1: USED UP (calls): its work is stopped" in text and "calls   1 of 1" in text
-    with pytest.raises(deciding.CannotDecide, match="a limit on calls"):
-        await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "many,none,none")
+    # Calls above what is used, and a cost at what is used: the cost is what stops it.
+    by_cost = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "9|0|keep")
+    assert "reaches these limits (cost)" in by_cost.shown and "stays stopped" in by_cost.shown
+    lifting = await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "9|none|keep")
+    assert "This lifts the stop" in lifting.shown and "cost:   no limit" in lifting.shown
+
+
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "many|none|none",
+        "2147483648|none|none",
+        "1|1,5|none",
+        "1|NaN|none",
+        "1|none|-3",
+        "-1|keep|keep",
+    ],
+)
+async def test_a_limit_that_cannot_be_held_is_refused_before_anything_is_asked(
+    calling: Calling,  # noqa: F811
+    asked: str,
+) -> None:
+    """S6-S1-1.9."""
+    from relay.cli import deciding
+
+    with pytest.raises(deciding.CannotDecide):
+        await deciding.resolve(commanding(calling), PROJECT, "budget", "feature:F1", asked)
+
+
+async def test_the_service_refuses_what_a_budget_cannot_hold(
+    calling: Calling,  # noqa: F811
+) -> None:
+    with pytest.raises(BudgetRefused, match="at most"):
+        await budget(calling, "feature", "F1", calls=2**31)
+    with pytest.raises(BudgetRefused, match="cost"):
+        await budget(calling, "feature", "F1", calls=1, cost_usd=Decimal("NaN"))
+
+
+async def test_a_used_up_budget_is_raised_from_its_item_and_not_once_that_has_gone(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-3.3, S6-S1-1.4: a raise prepared from an item is of that exhaustion. Its
+    feature cancelled meanwhile, it is stale when confirmed, and changes nothing."""
+    from relay.cli import deciding
+
+    relay = commanding(calling)
+    await budget(calling, "story", "S1", calls=1, tokens=10**9)
+    await calling.admitted(await calling.worker())
+    [item] = [
+        each
+        for each in await Inbox(calling.world.database).items(PROJECT)
+        if each.kind == "budget_used_up"
+    ]
+    handle = str(item.item_id)[:8]
+    with pytest.raises(deciding.CannotDecide, match="used-up budget"):
+        await deciding.resolve(relay, PROJECT, "raise", "nothing", "5|keep|keep")
+
+    prepared = await deciding.resolve(relay, PROJECT, "raise", handle, "5|keep|keep")
+    assert "This lifts the stop on the work of story S1" in prepared.shown
+    await calling.world.features.close(
+        PROJECT, HumanAction(PRODUCT_OWNER, "c-1", "F1", "cancel", {"reason": "enough"})
+    )
+    confirmed = await prepared.carry_out("r-1")
+
+    assert confirmed.disposition == "stale"
+    [now] = await standing(calling)
+    assert now["limits"] == {"calls": 1, "cost_usd": None, "tokens": 10**9}
+    # Sent again as it was typed, it is that request, answered as before; with another
+    # limit it is a request for something else (S6-S1-1.3).
+    again = await deciding.receipt_on_record(
+        calling.world.database, "r-1", PROJECT, "raise", handle, "5|keep|keep", None
+    )
+    assert again == confirmed
+    with pytest.raises(deciding.CannotDecide, match="something else"):
+        await deciding.receipt_on_record(
+            calling.world.database, "r-1", PROJECT, "raise", handle, "6|keep|keep", None
+        )
+
+
+async def test_a_budget_command_sent_again_is_answered_as_before_after_a_later_change(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S1-1.3."""
+    from relay.cli import deciding
+
+    relay, pool = commanding(calling), calling.world.database
+    first = await (
+        await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "2|none|keep")
+    ).carry_out("cli-1")
+    await (await deciding.resolve(relay, PROJECT, "budget", "feature:F1", "7|keep|keep")).carry_out(
+        "cli-2"
+    )
+
+    again = await deciding.receipt_on_record(
+        pool, "cli-1", PROJECT, "budget", "feature:F1", "2|none|keep", None
+    )
+
+    assert again == first and (await standing(calling))[0]["limits"]["calls"] == 7
+    for target, asked in (("feature:F1", "3|none|keep"), ("story:F1", "2|none|keep")):
+        with pytest.raises(deciding.CannotDecide, match="something else"):
+            await deciding.receipt_on_record(pool, "cli-1", PROJECT, "budget", target, asked, None)
+
+
+def test_a_partial_report_counts_for_what_it_says_and_a_bad_figure_for_nothing() -> None:
+    """S6-S1-1.1, S6-S1-1.2."""
+    partial = budgets.use_of([{"input_tokens": 150, "output_tokens": 10}], None, None)
+    assert (partial.tokens, partial.tokens_complete, partial.cost_usd) == (160, False, None)
+    whole = budgets.use_of(
+        [{"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 3, "cache_write_tokens": 4}],
+        Decimal("0.5"),
+        None,
+    )
+    assert (whole.tokens, whole.tokens_complete, whole.cost_usd) == (10, True, Decimal("0.5"))
+    codex = budgets.use_of(
+        [{"provider_counters": {"input_tokens": 40, "reasoning": 2}}], None, None
+    )
+    assert (codex.tokens, codex.tokens_complete) == (0, False)
+    assert codex.counters == {"input_tokens": 40, "reasoning": 2}
+    bad = budgets.use_of(
+        [{"input_tokens": -500, "output_tokens": 5, "provider_counters": {"x": -1}}],
+        Decimal(-3),
+        None,
+    )
+    assert (bad.tokens, bad.tokens_complete, bad.cost_usd, bad.counters) == (5, False, None, None)
+    assert budgets.use_of(None, Decimal("Infinity"), None).cost_usd is None
+
+
+async def test_what_was_reported_reaches_the_token_limit_and_nothing_reported_lifts_a_stop(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S1-1.1, S6-S1-1.2, S6-2.8: a partial report's tokens are enforced; a provider's
+    own counters are shown and not added; only a person's change lifts a stop."""
+    from relay.cli import reading
+
+    await budget(calling, "feature", "F1", calls=10, tokens=100)
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    partial = budgets.use_of(
+        [{"input_tokens": 150, "output_tokens": 10}, {"provider_counters": {"reasoning": 7}}],
+        None,
+        None,
+    )
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.settle(connection, invocation, partial)
+
+    [now] = await standing(calling)
+    assert now["exhausted"] and now["reached"] == ["tokens"]
+    assert now["used"]["tokens_known"] == 160 and now["used"]["other_counters"] == {"reasoning": 7}
+    assert now["used"]["calls_with_incomplete_tokens"] == 1
+    text = reading.budgets_text([now])
+    assert "tokens  160 known of 100" in text and "reasoning 7" in text
+
+    # Use brought under the limit by anything but a person's change leaves it stopped.
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await connection.execute("UPDATE budgets SET tokens_used = 0")
+        row = await (await connection.execute("SELECT * FROM budgets")).fetchone()
+        assert row is not None
+        await budgets._settle_state(connection, row)
+    assert (await standing(calling))[0]["exhausted"]
+    assert await events(calling, "budget.available") == []
+
+
+async def test_a_call_not_known_to_have_ended_is_shown_apart_from_one_with_no_price(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S1-1.6."""
+    from relay.cli import reading
+
+    await budget(calling, "feature", "F1", calls=10, cost_usd=Decimal(50))
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    assert await calling.invocations.record(invocation, UNCERTAIN) == "uncertain"
+
+    [now] = await standing(calling)
+    assert now["calls_unresolved"] == 1 and now["used"]["calls_of_unknown_cost"] == 0
+    assert "1 of them not yet known to have ended" in reading.budgets_text([now])
+
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    [known] = await standing(calling)
+    assert known["calls_unresolved"] == 0 and known["used"]["calls_of_unknown_cost"] == 0
+
+
+async def test_a_budgets_stop_takes_back_a_grant_that_has_had_no_effect_and_no_other(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S1-1.8: as a pause does. The call admitted on the last slot keeps its grant."""
+    worker = await calling.worker()
+    await calling.claimed(worker)
+
+    await budget(calling, "feature", "F1", calls=0)
+
+    assert await calling.world.column("SELECT state FROM assignments WHERE state = 'granted'") == []
+    assert len(await events(calling, "assignment.grant_revoked")) == 1
+
+    await budget(calling, "feature", "F1", calls=1)
+    await calling.admitted(worker)  # the last call: the stop is set with it
+    assert (await standing(calling))[0]["exhausted"]
+    assert len(await events(calling, "assignment.grant_revoked")) == 1
+    assert (
+        len(
+            await calling.world.column(
+                "SELECT 1 FROM assignments WHERE state = 'granted' AND first_effect_at IS NOT NULL"
+            )
+        )
+        == 1
+    )
 
 
 async def test_status_says_which_work_a_budget_has_stopped(

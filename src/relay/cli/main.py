@@ -1447,13 +1447,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     whose.add_argument("--whole-project", action="store_true", help="the project's own budget")
     whose.add_argument("--feature", metavar="FEATURE", help="a feature's budget")
     whose.add_argument("--story", metavar="STORY", help="a story's budget")
-    setting_budget.add_argument(
-        "--calls", required=True, type=int, help="the most calls: every budget has this"
+    raising_budget = of_budget.add_parser(
+        "raise",
+        help="change the limits of a budget that is used up, from its item in `relay inbox`",
     )
-    setting_budget.add_argument(
-        "--cost", help="the most cost, in US dollars at API prices (use, not a bill)"
+    raising_budget.set_defaults(verb="raise", reason=None)
+    raising_budget.add_argument(
+        "target", metavar="ITEM", help="the item, as `relay inbox` names it"
     )
-    setting_budget.add_argument("--tokens", type=int, help="the most tokens")
+    for each in (setting_budget, raising_budget):
+        each.add_argument(
+            "--calls", help="the most calls: every budget has this. Not named, it stays as it is"
+        )
+        each.add_argument(
+            "--cost",
+            help="the most cost, in US dollars at API prices (use, not a bill); `none` for no "
+            "such limit. Not named, it stays as it is",
+        )
+        each.add_argument(
+            "--tokens", help="the most tokens; `none` for no such limit. Not named, it stays"
+        )
+        if each is raising_budget:
+            each.add_argument(
+                "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+            )
+            each.add_argument(
+                "--request-id",
+                help="repeat a request: what it did is returned, nothing is done again",
+            )
     setting_budget.add_argument(
         "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
     )
@@ -1613,6 +1634,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if asked.command == "budget" and asked.doing == "show":
             return asyncio.run(_budgets(asked))
         if asked.command == "budget":
+            # A limit that is not named stays as it is; `none` takes one away (S6-S1-1.4).
+            asked.text = "|".join(
+                "keep" if each is None else each.strip()
+                for each in (asked.calls, asked.cost, asked.tokens)
+            )
+        if asked.command == "budget" and asked.doing == "raise":
+            return asyncio.run(_decide(asked, given))
+        if asked.command == "budget":
             # A scope has a type as well as a name: a feature and a story may share one
             # (S6-2.7).
             asked.target = (
@@ -1622,7 +1651,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if asked.feature
                 else f"story:{asked.story}"
             )
-            asked.text = f"{asked.calls},{asked.cost or 'none'},{asked.tokens if asked.tokens is not None else 'none'}"
             return asyncio.run(_decide(asked, given))
         if asked.command == "counterpart" and asked.doing == "extend":
             # The contract's name for `relay extend` (S4-3.6, S4-S3B-1.13).

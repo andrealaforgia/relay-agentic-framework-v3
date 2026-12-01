@@ -428,17 +428,6 @@ class Invocations:
                     retry_of,
                 ),
             )
-            # Bound to the budgets in force for its work, and counted there as a call. The
-            # call that reaches a budget's limit is admitted, and its scope is stopped
-            # with it; one for a scope already stopped was refused above, before anything
-            # was written or taken (S6-1.2, S6-1.5).
-            await budgets.draw(
-                connection,
-                assignment["project_id"],
-                assignment["feature_id"],
-                assignment["story_id"],
-                invocation_id,
-            )
             # The paid call is the grant's first effect: a pause from here on leaves the
             # grant alone, and what the call returns is held, not lost.
             await connection.execute(
@@ -458,6 +447,20 @@ class Invocations:
                     "admitted",
                     also=assignment["project_id"],
                 )
+            # Bound to the budgets in force for its work, and counted there as a call. The
+            # call that reaches a budget's limit is admitted, and its scope is stopped
+            # with it; one for a scope already stopped was refused above, before anything
+            # was written or taken (S6-1.2, S6-1.5). After the call is the grant's first
+            # effect, so that a stop set here takes back other grants and not this one
+            # (S6-S1-1.8); and after the faults are cleared, whose locks on projects are
+            # taken in one order before any event of this transaction (S6-S1-1.7).
+            await budgets.draw(
+                connection,
+                assignment["project_id"],
+                assignment["feature_id"],
+                assignment["story_id"],
+                invocation_id,
+            )
             await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             return Admission("admitted", invocation_id, attempt)
 

@@ -48,9 +48,9 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     # Want the counterpart's work again, or go on without it. More calls are allowed by
     # `relay extend`, of the feature.
     COUNTERPART_NEEDED: ("retry", "waive"),
-    # Nothing is done to the item itself: the budget is raised, by `relay budget set` of
-    # its scope, or its feature cancelled, or it is left stopped. The item says which.
-    BUDGET_USED_UP: (),
+    # Raised, by `relay budget raise` of the item: bound to this exhaustion, and keeping
+    # the limits that are not raised. Or its feature is cancelled, or it is left stopped.
+    BUDGET_USED_UP: ("raise",),
 }
 
 
@@ -497,7 +497,9 @@ async def items_in(connection: Connection, project_id: str) -> list[Item]:
     used_up = await (
         await connection.execute(
             "SELECT b.*, o.opened_at, (SELECT s.feature_id FROM stories s WHERE "
-            "s.project_id = b.project_id AND s.story_id = b.scope_id) AS story_of "
+            "s.project_id = b.project_id AND s.story_id = b.scope_id) AS story_of, "
+            "(SELECT count(*) FROM budget_draws d WHERE d.budget_id = b.budget_id "
+            "AND NOT d.settled) AS unresolved "
             "FROM budgets b JOIN budget_occasions o ON o.occasion_id = b.occasion_id "
             "WHERE b.project_id = %s",
             (project_id,),
@@ -536,7 +538,6 @@ def budget_evidence(budget: Any) -> dict[str, Any]:
     prices: on a subscription, not a bill (D-20, D-22)."""
     scope, scope_id = budget["scope"], budget["scope_id"]
     of = "the project" if scope == "project" else f"{scope} {scope_id}"
-    select = "--whole-project" if scope == "project" else f"--{scope} {scope_id}"
     reached = [
         name
         for name, used, limit in (
@@ -548,6 +549,7 @@ def budget_evidence(budget: Any) -> dict[str, Any]:
     ]
     return {
         "of": of,
+        "scope": scope if scope == "project" else f"{scope}:{scope_id}",
         "reached": reached,
         "revision": budget["revision"],
         "limits": {
@@ -561,6 +563,10 @@ def budget_evidence(budget: Any) -> dict[str, Any]:
             "calls_of_unknown_cost": budget["calls_of_unknown_cost"],
             "tokens_known": budget["tokens_used"],
             "calls_with_incomplete_tokens": budget["calls_with_incomplete_tokens"],
+            "other_counters": dict(budget["provider_counters"] or {}),
+            # Admitted and not yet known to have ended: counted as calls, with nothing
+            # yet of what they will have used.
+            "calls_unresolved": budget["unresolved"],
         },
         "what_the_figures_are": (
             "use as Relay measures it, in US dollars at API prices: on a subscription it "
@@ -568,8 +574,8 @@ def budget_evidence(budget: Any) -> dict[str, Any]:
         ),
         "what_can_be_done": [
             (
-                f"raise it: `relay budget set {select} --calls N` (with --cost and --tokens if "
-                "it has them); what was used stays used"
+                "raise it: `relay budget raise <this item> --calls N` (and --cost, --tokens): "
+                "the limits you do not name stay as they are, and what was used stays used"
             ),
             *(
                 []

@@ -17,6 +17,7 @@ from typing import Any
 
 from relay.application import budgets
 from relay.application.inbox import (
+    BUDGET_USED_UP,
     COUNTERPART_NEEDED,
     FINAL_CHECK,
     GATE,
@@ -42,7 +43,7 @@ from relay.runtime import Relay
 PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 
 # The verbs that carry words of the person's own, and which.
-TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget")
+TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget", "raise")
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
 VERBS = (
@@ -153,6 +154,14 @@ async def resolve(
     if verb == "budget":
         return await _on_a_budget(relay, project_id, target, text)
     item = await Inbox(relay.pool).item(project_id, target)
+    if verb == "raise":
+        # A budget that is used up, raised from its item: bound to that exhaustion.
+        if item is None or item.kind != BUDGET_USED_UP:
+            raise CannotDecide(
+                f"nothing waiting in {project_id} is a used-up budget named {target!r}: see "
+                "`relay inbox`, or set a budget by its scope with `relay budget set`"
+            )
+        return await _on_a_budget(relay, project_id, item.evidence["scope"], text, "raise")
     if item is None:
         if verb == "reject":
             return await _on_a_story_at_work(relay, project_id, target, reason)
@@ -226,19 +235,16 @@ async def resolve(
     )  # fmt: skip
 
 
-async def _on_a_budget(relay: Relay, project_id: str, scope: str, limits: str | None) -> Decision:
+async def _on_a_budget(
+    relay: Relay, project_id: str, scope: str, asked: str | None, verb: str = "budget"
+) -> Decision:
     """Set a scope's budget, or change its limits. `scope` is `project`, `feature:F1` or
-    `story:S1`; `limits` is calls, cost and tokens, each a number or `none`."""
-    calls, cost, tokens = (limits or ",,").split(",")
-    try:
-        if int(calls) < 0 or (cost != "none" and Decimal(cost) < 0):
-            raise ValueError
-        if tokens != "none" and int(tokens) < 0:
-            raise ValueError
-    except ValueError, ArithmeticError:
-        raise CannotDecide(
-            "a budget has a limit on calls, a whole number, and may have --cost and --tokens"
-        ) from None
+    `story:S1`. `asked` is calls, cost and tokens as typed, each a number, `none` to have
+    no such limit, or `keep` to leave it as it is (S6-S1-1.4). Each is checked here, before
+    a code is given or a passphrase asked (S6-S1-1.9)."""
+    typed = (asked or "").split("|")
+    if len(typed) != 3:
+        raise CannotDecide("a budget is given as calls, cost and tokens")
     kind, _, named = scope.partition(":")
     of = "the project" if kind == "project" else f"{kind} {named}"
     async with relay.pool.connection() as connection:
@@ -247,22 +253,67 @@ async def _on_a_budget(relay: Relay, project_id: str, scope: str, limits: str | 
             for each in await budgets.of_project(connection, project_id)
             if (each["scope"], each["scope_id"] or "") == (kind, named)
         ]
-    revision = now[0]["revision"] if now else 0
-    used = now[0]["used"]["calls"] if now else 0
+    current = now[0] if now else None
+    kept = current["limits"] if current else {"calls": None, "cost_usd": None, "tokens": None}
+    try:
+        calls = kept["calls"] if typed[0] == "keep" else int(typed[0])
+        cost = (
+            (None if kept["cost_usd"] is None else Decimal(kept["cost_usd"]))
+            if typed[1] == "keep"
+            else None
+            if typed[1] == "none"
+            else Decimal(typed[1])
+        )
+        tokens = (
+            kept["tokens"] if typed[2] == "keep" else None if typed[2] == "none" else int(typed[2])
+        )
+    except ValueError, ArithmeticError:
+        raise CannotDecide(
+            "a budget's limits are numbers: --calls and --tokens whole, --cost in US dollars"
+        ) from None
+    if calls is None:
+        raise CannotDecide(f"{of} has no budget yet: a budget has a limit on calls (--calls N)")
+    if cost is not None and not cost.is_finite():
+        raise CannotDecide("a limit on cost is a number of US dollars")
+    if calls < 0 or (tokens is not None and tokens < 0) or (cost is not None and cost < 0):
+        raise CannotDecide("a limit cannot be negative")
+    if calls > budgets.MOST_CALLS or (tokens is not None and tokens > budgets.MOST_TOKENS):
+        raise CannotDecide(
+            f"a budget holds at most {budgets.MOST_CALLS} calls and {budgets.MOST_TOKENS} tokens"
+        )
+    revision = current["revision"] if current else 0
+    occasion = current["occasion_id"] if current and current["exhausted"] else None
+    used = current["used"] if current else None
+    # The same question the budget itself asks, of the limits as they would be (S6-S1-1.5).
+    would_reach = [
+        name
+        for name, limit, spent in (
+            ("calls", calls, used["calls"] if used else 0),
+            ("cost", cost, Decimal(used["cost_usd_known"]) if used else Decimal(0)),
+            ("tokens", tokens, used["tokens_known"] if used else 0),
+        )
+        if limit is not None and spent >= limit
+    ]
     shown = (
         f"In {project_id}, you are about to "
-        + ("change" if now else "set")
-        + f" the budget of {of}:\n\n  calls: {calls}"
-        + (f", {used} used already" if now else "")
-        + f"\n  cost: {cost} US dollars at API prices\n  tokens: {tokens}\n\n"
+        + ("change" if current else "set")
+        + f" the budget of {of}:\n\n"
+        f"  calls:  {calls}" + (f"   ({used['calls']} used)" if used else "") + "\n"
+        f"  cost:   {'no limit' if cost is None else str(cost) + ' US dollars at API prices'}"
+        + (f"   ({used['cost_usd_known']} known used)" if used else "")
+        + "\n"
+        f"  tokens: {'no limit' if tokens is None else tokens}"
+        + (f"   ({used['tokens_known']} known used)" if used else "")
+        + "\n\n"
         "A budget bounds use as Relay measures it. Cost is at API prices: on a subscription "
         "it counts against your plan's limits and is not a bill. A call with no price "
         "Relay knows is bounded by the limit on calls alone. What was used stays used.\n"
         + (
-            "\nThis limit is at or below what is used: the budget will be used up at once, "
-            f"and the work of {of} stopped.\n"
-            if int(calls) <= used
-            else ""
+            f"\nUsed already reaches these limits ({', '.join(would_reach)}): the budget will "
+            f"be used up at once, and the work of {of} "
+            + ("stays stopped.\n" if occasion else "stopped.\n")
+            if would_reach
+            else (f"\nThis lifts the stop on the work of {of}.\n" if occasion else "")
         )
     )
 
@@ -271,13 +322,17 @@ async def _on_a_budget(relay: Relay, project_id: str, scope: str, limits: str | 
             project_id,
             HumanAction(
                 PRODUCT_OWNER, request_id, scope, "budget",
-                {"calls": calls, "cost_usd": cost, "tokens": tokens, "revision": str(revision)},
+                {"calls": str(calls), "cost_usd": "none" if cost is None else str(cost),
+                 "tokens": "none" if tokens is None else str(tokens),
+                 "revision": str(revision), "occasion": occasion or "none",
+                 "asked": asked or ""},
             ),
         )  # fmt: skip
 
     return Decision(
-        "budget", shown, f"{project_id}:budget:{scope}:{limits}", f"budget:{scope}:{revision}",
-        carry_out, scope, f"set the budget of {of} in {project_id}",
+        verb, shown, f"{project_id}:budget:{scope}:{asked}",
+        f"budget:{scope}:{revision}:{occasion or 'none'}", carry_out, scope,
+        f"set the budget of {of} in {project_id}",
     )  # fmt: skip
 
 
@@ -506,6 +561,8 @@ _ACTION = {
     "start": "start",
     "waive": "waive",
     "extend": "extend",
+    "budget": "budget",
+    "raise": "budget",
 }
 
 
@@ -564,7 +621,21 @@ async def receipt_on_record(
                 else bool(noted) and noted[0] == project_id
             )
             same_target = recorded == typed and of_project
-        elif verb in ("pause", "resume", "cancel", "extend") or (
+        elif verb == "raise":
+            # Recorded under the scope its item was of; asked for by that item's handle,
+            # which may no longer be waiting. It is this request's if the item typed was
+            # an exhaustion of that scope's budget in this project (S6-S1-1.3).
+            was = await (
+                await connection.execute(
+                    "SELECT 1 FROM budget_occasions o JOIN budgets b USING (budget_id) "
+                    "WHERE o.project_id = %s AND o.occasion_id::text LIKE %s || '%%' "
+                    "AND %s = o.project_id || '/' || CASE b.scope WHEN 'project' THEN 'project' "
+                    "ELSE b.scope || ':' || b.scope_id END",
+                    (project_id, typed if len(typed) >= 6 else "\x00", recorded),
+                )
+            ).fetchone()
+            same_target = was is not None
+        elif verb in ("pause", "resume", "cancel", "extend", "budget") or (
             verb == "reject" and "/" in recorded
         ):
             # A feature or a story, recorded under its project and named in full: these
@@ -605,11 +676,15 @@ async def receipt_on_record(
         if verb == "start"
         else ("calls",)
         if verb == "extend"
+        # The limits as they were typed: the same three, said the same way.
+        else ("asked",)
+        if verb in ("budget", "raise")
         else ("text", "reason")
     )
     given = {
         # How many more calls an extension allowed, as typed (S4-S3B-1.2).
         "calls": text,
+        "asked": text,
         "problem": text,
         "text": text,
         "reason": reason,

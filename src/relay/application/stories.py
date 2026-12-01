@@ -2678,7 +2678,13 @@ ON_A_REVIEW = {"retry": frozenset({"as_seen"}), "waive": frozenset({"as_seen"})}
 ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance", "review"})}
 # A budget's limits, each a number or "none", and the revision of the budget as it was
 # shown: 0 for a scope that had none.
-ON_A_BUDGET = {"budget": frozenset({"calls", "cost_usd", "tokens", "revision"})}
+# With them, the exhaustion it answers, if it answers one (`none` otherwise): a raise
+# confirmed after that exhaustion has closed, by a cancel say, is of something that is no
+# longer there (S6-3.3). And the limits as the person typed them, by which a request sent
+# again is known for the same request.
+ON_A_BUDGET = {
+    "budget": frozenset({"calls", "cost_usd", "tokens", "revision", "occasion", "asked"})
+}
 
 
 async def set_budget(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
@@ -2716,9 +2722,22 @@ async def set_budget(pool: Pool, project_id: str, action: HumanAction) -> Receip
                 (project_id, scope, scope_id),
             )
         ).fetchone()
+        answering = None if said["occasion"] == "none" else said["occasion"]
+        open_now = (
+            None
+            if current is None or current["occasion_id"] is None
+            else str(current["occasion_id"])
+        )
         if (current["revision"] if current else 0) != shown:
             receipt = Receipt(
                 "stale", "nothing changed: this budget has changed since it was shown"
+            )
+        elif answering != open_now:
+            # Shown used up, and that has since ended (its feature was cancelled, say), or
+            # shown available and since used up: not what was confirmed.
+            receipt = Receipt(
+                "stale",
+                "nothing changed: whether this budget is used up has changed since it was shown",
             )
         else:
             try:

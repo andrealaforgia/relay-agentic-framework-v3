@@ -22,6 +22,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from psycopg.types.json import Jsonb
+
+from relay.application.assignments import revoke_unstarted_grants
 from relay.persistence.database import Connection
 from relay.persistence.ledger import append_event
 
@@ -48,8 +51,24 @@ class Use:
 
     # None: no price for it, from the provider or from Relay.
     cost_usd: Decimal | None
-    # None: no complete report of the four counters.
-    tokens: int | None
+    # Of Claude's four counters, what was reported, and whether all four were.
+    tokens: int
+    tokens_complete: bool = True
+    # What a provider counted under names of its own.
+    counters: Mapping[str, int] | None = None
+
+
+# The most a limit may be: what the columns hold.
+MOST_CALLS, MOST_TOKENS = 2**31 - 1, 2**63 - 1
+
+
+def _count(value: Any) -> int | None:
+    """A count a provider reported, if it is one: a whole number, not negative. What is
+    not is kept in the call's own record as evidence, and is no part of what a budget
+    enforces (S6-S1-1.2)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def use_of(
@@ -60,16 +79,35 @@ def use_of(
     never_started: bool = False,
 ) -> Use:
     """A call's use from what was recorded of it. One proved never to have started used
-    nothing, and that is known (S6-3.4)."""
+    nothing, and that is known (S6-3.4). Tokens are what was reported of Claude's four
+    counters, summed, with whether the report was whole: a partial report still counts
+    for what it says (S6-S1-1.1). A cost that is negative or not finite is no cost."""
     if never_started:
         return Use(Decimal(0), 0)
     cost = provider_cost_usd if provider_cost_usd is not None else estimated_cost_usd
+    priced: Decimal | None = None
+    if cost is not None:
+        try:
+            priced = Decimal(str(cost))
+        except ArithmeticError, ValueError:
+            priced = None
+        if priced is not None and (not priced.is_finite() or priced < 0):
+            priced = None
     lines = [each for each in usage or () if isinstance(each, Mapping)]
-    complete = bool(lines) and all(
-        isinstance(each.get(name), int) for each in lines for name in _COUNTED
+    reported = [_count(each.get(name)) for each in lines for name in _COUNTED]
+    counters: dict[str, int] = {}
+    for each in lines:
+        own = each.get("provider_counters")
+        for name, value in own.items() if isinstance(own, Mapping) else ():
+            counted = _count(value)
+            if counted is not None:
+                counters[str(name)] = counters.get(str(name), 0) + counted
+    return Use(
+        priced,
+        sum(each for each in reported if each is not None),
+        bool(lines) and all(each is not None for each in reported),
+        counters or None,
     )
-    tokens = sum(each[name] for each in lines for name in _COUNTED) if complete else None
-    return Use(None if cost is None else Decimal(cost), tokens)
 
 
 async def _in_force(
@@ -166,13 +204,18 @@ async def settle(connection: Connection, call_id: uuid.UUID, use: Use) -> None:
                 "UPDATE budgets SET cost_used_usd = cost_used_usd + %s, "
                 "tokens_used = tokens_used + %s, "
                 "calls_of_unknown_cost = calls_of_unknown_cost + %s, "
-                "calls_with_incomplete_tokens = calls_with_incomplete_tokens + %s "
+                "calls_with_incomplete_tokens = calls_with_incomplete_tokens + %s, "
+                "provider_counters = (SELECT coalesce(jsonb_object_agg(name, total), '{}') "
+                "FROM (SELECT name, sum(value::bigint) AS total FROM (SELECT * FROM "
+                "jsonb_each_text(provider_counters) UNION ALL SELECT * FROM "
+                "jsonb_each_text(%s)) both_of(name, value) GROUP BY name) summed) "
                 "WHERE budget_id = %s RETURNING *",
                 (
                     use.cost_usd or Decimal(0),
-                    use.tokens or 0,
+                    use.tokens,
                     int(use.cost_usd is None),
-                    int(use.tokens is None),
+                    int(not use.tokens_complete),
+                    Jsonb(dict(use.counters or {})),
                     each["budget_id"],
                 ),
             )
@@ -181,10 +224,14 @@ async def settle(connection: Connection, call_id: uuid.UUID, use: Use) -> None:
         await _settle_state(connection, now)
 
 
-async def _settle_state(connection: Connection, budget: Mapping[str, Any]) -> None:
+async def _settle_state(
+    connection: Connection, budget: Mapping[str, Any], *, by_a_person: bool = False
+) -> None:
     """Bring a budget's stop into line with its limits and its use: exhausted, with a new
-    occasion, when it reaches one while available; available again when it reaches none.
-    A further limit reached while exhausted opens nothing new (S6-2.2)."""
+    occasion, when it reaches one while available. A further limit reached while
+    exhausted opens nothing new (S6-2.2). It becomes available again only where a person
+    changed its limits and none is then reached: nothing a provider reports lifts a stop
+    (S6-S1-1.2)."""
     reached = _reached(budget)
     if reached and budget["occasion_id"] is None:
         cancelled = budget["scope"] != PROJECT and await _is_cancelled(connection, budget)
@@ -201,6 +248,11 @@ async def _settle_state(connection: Connection, budget: Mapping[str, Any]) -> No
             "UPDATE budgets SET occasion_id = %s WHERE budget_id = %s",
             (occasion, budget["budget_id"]),
         )
+        # As a pause does: a grant in the scope that has had no effect is taken back, so
+        # that nobody goes on under one from before the stop, and whoever is alive when
+        # it lifts may take the work (S6-S1-1.8). The call whose admission reached the
+        # limit has had its first effect, and keeps its grant.
+        await _take_back_unstarted(connection, budget)
         await append_event(
             connection,
             budget["project_id"],
@@ -208,8 +260,33 @@ async def _settle_state(connection: Connection, budget: Mapping[str, Any]) -> No
             subject_id=budget["scope_id"] or None,
             payload={**_facts(budget), "occasion_id": str(occasion), "reached": reached},
         )
-    elif not reached and budget["occasion_id"] is not None:
+    elif not reached and budget["occasion_id"] is not None and by_a_person:
         await _close(connection, budget, "raised")
+
+
+async def _take_back_unstarted(connection: Connection, budget: Mapping[str, Any]) -> None:
+    project_id, scope, scope_id = budget["project_id"], budget["scope"], budget["scope_id"]
+    if scope == FEATURE:
+        await revoke_unstarted_grants(connection, project_id, scope_id)
+        return
+    if scope == STORY:
+        of = await (
+            await connection.execute(
+                "SELECT feature_id FROM stories WHERE project_id = %s AND story_id = %s",
+                (project_id, scope_id),
+            )
+        ).fetchone()
+        if of is not None:
+            await revoke_unstarted_grants(connection, project_id, of["feature_id"], scope_id)
+        return
+    features = await (
+        await connection.execute(
+            "SELECT feature_id FROM features WHERE project_id = %s ORDER BY feature_id",
+            (project_id,),
+        )
+    ).fetchall()
+    for each in features:
+        await revoke_unstarted_grants(connection, project_id, each["feature_id"])
 
 
 async def _close(connection: Connection, budget: Mapping[str, Any], how: str) -> None:
@@ -267,6 +344,8 @@ def _facts(budget: Mapping[str, Any]) -> dict[str, Any]:
             "calls_of_unknown_cost": budget["calls_of_unknown_cost"],
             "tokens_known": budget["tokens_used"],
             "calls_with_incomplete_tokens": budget["calls_with_incomplete_tokens"],
+            # Under the provider's own names, and no part of the token figure.
+            "other_counters": dict(budget["provider_counters"] or {}),
         },
     }
 
@@ -286,8 +365,11 @@ async def set_limits(
         raise BudgetRefused(f"a budget is a project's, a feature's or a story's, not {scope!r}")
     if limits.calls < 0 or (limits.tokens is not None and limits.tokens < 0):
         raise BudgetRefused("a limit cannot be negative")
-    if limits.cost_usd is not None and limits.cost_usd < 0:
-        raise BudgetRefused("a limit cannot be negative")
+    if limits.cost_usd is not None and (not limits.cost_usd.is_finite() or limits.cost_usd < 0):
+        raise BudgetRefused("a limit on cost is a number, and cannot be negative")
+    if limits.calls > MOST_CALLS or (limits.tokens is not None and limits.tokens > MOST_TOKENS):
+        # More than a budget can hold (S6-S1-1.9).
+        raise BudgetRefused(f"a budget holds at most {MOST_CALLS} calls and {MOST_TOKENS} tokens")
     if scope != PROJECT and not await _exists(connection, project_id, scope, scope_id):
         raise BudgetRefused(f"there is no {scope} {scope_id} in {project_id}")
     budget = await (
@@ -318,7 +400,7 @@ async def set_limits(
         subject_id=budget["scope_id"] or None,
         payload={**_facts(budget), "by": by},
     )
-    await _settle_state(connection, budget)
+    await _settle_state(connection, budget, by_a_person=True)
     now = await (
         await connection.execute(
             "SELECT * FROM budgets WHERE budget_id = %s", (budget["budget_id"],)
@@ -343,7 +425,8 @@ async def of_project(connection: Connection, project_id: str) -> list[dict[str, 
     """Every budget of the project as it stands, the widest first."""
     rows = await (
         await connection.execute(
-            "SELECT * FROM budgets WHERE project_id = %s "
+            "SELECT b.*, (SELECT count(*) FROM budget_draws d WHERE d.budget_id = b.budget_id "
+            "AND NOT d.settled) AS unresolved FROM budgets b WHERE b.project_id = %s "
             "ORDER BY CASE scope WHEN 'project' THEN 0 WHEN 'feature' THEN 1 ELSE 2 END, scope_id",
             (project_id,),
         )
@@ -351,6 +434,10 @@ async def of_project(connection: Connection, project_id: str) -> list[dict[str, 
     return [
         {
             **_facts(each),
+            # Admitted, and not yet known to have ended: each has its call counted, and
+            # nothing of what it will have used. Apart from calls that ended with no
+            # price (S6-S1-1.6).
+            "calls_unresolved": each["unresolved"],
             "exhausted": each["occasion_id"] is not None,
             "occasion_id": None if each["occasion_id"] is None else str(each["occasion_id"]),
             "reached": _reached(each),

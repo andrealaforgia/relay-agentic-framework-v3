@@ -396,7 +396,15 @@ def budgets_text(found: list[dict[str, Any]]) -> str:
                if each["exhausted"] else "available")
             + f"   (revision {each['revision']})"
         )  # fmt: skip
-        lines.append(f"    calls   {used['calls']} of {limits['calls']}")
+        lines.append(
+            f"    calls   {used['calls']} of {limits['calls']}"
+            + (
+                f"; {each['calls_unresolved']} of them not yet known to have ended, with "
+                "nothing counted yet of what they used"
+                if each.get("calls_unresolved")
+                else ""
+            )
+        )
         if limits["cost_usd"] is not None or used["calls_of_unknown_cost"]:
             lines.append(
                 f"    cost    {used['cost_usd_known']} known"
@@ -407,7 +415,13 @@ def budgets_text(found: list[dict[str, Any]]) -> str:
         if limits["tokens"] is not None:
             lines.append(
                 f"    tokens  {used['tokens_known']} known of {limits['tokens']}; "
-                f"{used['calls_with_incomplete_tokens']} call(s) with incomplete reports are "
-                "not in that figure"
+                f"{used['calls_with_incomplete_tokens']} call(s) reported only part of theirs"
+            )
+        if used.get("other_counters"):
+            lines.append(
+                "    counted by a provider under names of its own, and not in the token figure: "
+                + ", ".join(
+                    f"{name} {total}" for name, total in sorted(used["other_counters"].items())
+                )
             )
     return "\n".join(lines)

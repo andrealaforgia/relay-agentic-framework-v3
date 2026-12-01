@@ -29,13 +29,20 @@ async def world(database: AsyncConnectionPool, tmp_path: Path, runner_image: str
     return world
 
 
-def budget(request: str, revision: int, calls: int) -> HumanAction:
+def budget(request: str, revision: int, calls: int, occasion: str = "none") -> HumanAction:
     return HumanAction(
         PRODUCT_OWNER,
         request,
         "project",
         "budget",
-        {"calls": str(calls), "cost_usd": "none", "tokens": "none", "revision": str(revision)},
+        {
+            "calls": str(calls),
+            "cost_usd": "none",
+            "tokens": "none",
+            "revision": str(revision),
+            "occasion": occasion,
+            "asked": str(calls),
+        },
     )
 
 
@@ -69,7 +76,9 @@ async def test_a_gate_that_became_due_while_a_budget_stopped_the_project_opens_w
     assert [each.kind for each in await world.stories.inbox(PROJECT)] == []
     pushes = (await world.events()).count("behaviour.integrated")
 
-    await set_budget(world.database, PROJECT, budget("b-2", 1, 5))
+    [occasion] = await world.column("SELECT occasion_id::text FROM budgets")
+    raised = await set_budget(world.database, PROJECT, budget("b-2", 1, 5, occasion))
+    assert raised.disposition == "effective"
 
     assert await world.story("S1") is StoryState.AWAITING_APPROVAL
     events = await world.events()
