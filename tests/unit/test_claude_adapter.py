@@ -325,8 +325,13 @@ async def test_cancelling_the_caller_kills_the_run(tmp_path: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await calling
 
+    # Killed: the whole group is gone. Under load its last member can take a moment to be
+    # reaped, so it is given a few seconds, not none; a group never killed stays.
     with pytest.raises(ProcessLookupError):
-        os.killpg(groups[0], signal.SIGCONT)
+        async with asyncio.timeout(5):
+            while True:
+                os.killpg(groups[0], signal.SIGCONT)
+                await asyncio.sleep(0.05)
 
 
 async def test_an_effort_the_cli_cannot_be_asked_for_is_refused_and_not_dropped(

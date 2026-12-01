@@ -151,3 +151,46 @@ Reservations:
 Step 3a's 29 findings and step 3b's 39 were all fixed; neither part was accepted. Each part's last round of fixes is unreviewed. Step 4, the real exchange, is next.
 
 `make check` on the commit that closes the part, run with compiled files cleared first: 1681 tests, 6 skipped (the ones that make paid calls).
+
+## Step 4 as built: the real exchange
+
+| Round | Astra's disposition | What it found |
+|---|---|---|
+| 17 | CHALLENGE, 8 | The paid test passing without its proof; a resolved finding losing its exchange; an inherited finding shown as raised in round zero; a closed request losing its earlier answer; the agent behind a reply not shown; an invented identity allowed where there are none; the doctor's runs cut off at a minute; the restart through a dispute unproved |
+| 18 | CHALLENGE, 8 | A standing finding without the counterpart's reason; two send-backs erasing the middle review; a carried request losing its answering round; a verdict kept as evidence looking effective; the briefing asking for a list the schema leaves out; the paid proof not comparing the material shown; a dispute of a question rejected; the restart passing without a replacement worker |
+| 19 | CHALLENGE, 8 | Two real-provider tests outside the subscription guard; sign-in not enforcing the spending limit; an effective verdict labelled as taking no effect; a reservation without its evidence; a request carried before the upgrade losing its answering round; the paid proof accepting misquoted rounds; the restart proof able to miss its stopping point; a subscription's estimate called a charge |
+
+Twenty-four findings, every one fixed. **The step was not accepted.** Round 19's eight were fixed without a further round and are not reviewed.
+
+What it established: a real Claude Analyst and a real Codex counterpart, each a worker process, through the command line alone, to a gate that shows what was said. Four real runs were made, each through the Claude CLI on a claude.ai subscription and the Codex CLI on a ChatGPT plan, with no per-call credential.
+
+| Run | Outcome | Claude's figure (API prices, against the plan) |
+|---|---|---|
+| 1 | The Analyst's response was refused three times for naming findings otherwise than by identity, and parked | about 2 cents |
+| 2 | Challenge, revision, acceptance: `agreed` | 1.6 cents |
+| 3 | An overlap resolved; rounding and negative amounts asked of the Product Owner and standing at the cap: `not_agreed` | 2.6 cents |
+| 4 | Two challenges, `not_agreed`, with the round-18 checks | 1.4 cents |
+
+Codex reported tokens and no price for any of its calls.
+
+What the runs changed in Relay:
+
+- **Identities by schema.** Each model is offered exactly the identities it may name, as an `enum`, and a field with nothing to name is left out of its schema and its briefing.
+- **What the gate shows of the review.** For each finding, outstanding or resolved, what was said of it round by round, across every review it was carried through, from where it was first raised; a reply kept only as evidence is marked as having taken no effect. Each reservation with its evidence and proposed resolution. Each closed request with its earlier answers, and the review and round it was answered and closed in. Each reply with the agent definition and hash that gave it.
+- **The proof.** The paid test compares the material, rounds and questions `relay show` gives with the record. A scripted test of every process shows a dispute surviving a restart to its gate, served by a replacement worker, and decided once.
+- **D-20.** No call may be billed beyond the subscriptions. Every real-provider test is marked, and stopped before launch unless both CLIs say they are on subscriptions, no per-call credential is set, and the Product Owner has confirmed nothing is bought beyond the plans (`RELAY_WITHIN_SUBSCRIPTIONS=1`). The provider's figure is shown as a report at API prices, not a bill.
+
+Deliberate breakage across the step: 24 breakages, 23 caught at first. One showed a test too gentle, a CLI status that failed while looking signed in, and it now catches it.
+
+Reservations:
+
+- **Round 19's fixes are not reviewed.**
+- **Four real runs, one problem, the cheapest models**, and `best_effort` only.
+- **The Analyst answered a product question by listing it in its proposal** rather than by asking it through Relay; the counterpart's request for the Product Owner reached the gate, not the inbox as a question.
+- **No further real run is made until the Product Owner confirms** that the subscriptions buy nothing beyond their plans.
+
+## Slice 4, closed
+
+Four steps (step 3 in two parts): 160 findings over fifteen rounds, all fixed; none accepted; each part's last round of fixes unreviewed. What it delivers: a second provider reviews the Analyst's roadmap before it reaches the Product Owner, under a policy (`required`, `best_effort`, `disabled`) and an allowance of calls, through workers on hosts whose bounds have been shown to hold, with every reply on record and the whole review shown at the gate. The Product Owner can retry, waive or extend a review that waits, and decides the roadmap whatever the review said.
+
+GATE
