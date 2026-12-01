@@ -29,6 +29,7 @@ from relay.application.invocations import (
     Invocations,
     Overtaken,
     Prepared,
+    require_current_try,
 )
 from relay.application.leadership import require_term
 from relay.application.reviews import NewFinding, Review, Reviews
@@ -166,6 +167,14 @@ async def work_of(connection: Connection, run: EffectRun) -> dict[str, Any]:
     ).fetchone()
     assert row is not None
     return row
+
+
+async def decided_by_this_try(connection: Connection, run: EffectRun) -> None:
+    """What goes with a decision an effect makes inside a service's own transaction: the
+    try making it must still be the current one, asked there, or the transaction decides
+    nothing (S5-S3-1.3); and what its author assumed is put on record with it."""
+    await require_current_try(connection, run)
+    await record_assumptions(connection, run)
 
 
 async def record_assumptions(connection: Connection, run: EffectRun) -> None:
@@ -459,7 +468,7 @@ class ReviewTask:
                 review_from(plain(run.invocation["reply"])),
                 run.grant_id,
                 uuid.UUID(run.invocation["evidence"]["checkout"]),
-                with_it=lambda connection: record_assumptions(connection, run),
+                with_it=lambda connection: decided_by_this_try(connection, run),
             )
         except SubmissionRefused as refused:
             raise ActionRefused(str(refused)) from None
@@ -811,7 +820,7 @@ class BuildTask:
                     # The commit that was kept and published, and no other the ref may name.
                     expecting=str(run.invocation["retained"]),
                     still_heard=still_heard,
-                    with_it=lambda connection: record_assumptions(connection, run),
+                    with_it=lambda connection: decided_by_this_try(connection, run),
                 )
             except CandidateMoved as moved:
                 # Somebody moved the attempt ref after it was published, or removed it.

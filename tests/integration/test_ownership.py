@@ -6,6 +6,8 @@ is kept, and never acted on by that worker."""
 
 from __future__ import annotations
 
+import asyncio
+import uuid
 from typing import Any
 
 import pytest
@@ -153,6 +155,9 @@ async def test_a_view_derived_from_the_ledger_is_the_same_read_again_and_writes_
 
     async with calling.world.database.connection() as connection:
         before = await counts(connection)
+    async with calling.world.database.connection() as connection, connection.transaction():
+        # In a transaction that may write nothing: a derivation that wrote would fail.
+        await connection.execute("SET TRANSACTION READ ONLY")
         first = await closure_in(connection, PROJECT, "F1")
     async with (
         open_pool(DATABASE_URL, schema=namespace) as restarted,
@@ -188,3 +193,176 @@ async def test_a_worker_records_what_is_in_force_for_noticing_it_lost(
     assert "probed after 15s idle, every 5s" in found.saw and "30000ms" in found.saw
     await worker.stop()
     assert await doctor._detection(calling.world.database) == []
+
+
+async def test_recovery_replaces_a_carrier_whose_own_connection_has_gone(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-1.1: the control plane lives on, and the session it carries effects under
+    has lost its connection. The pass retires it and applies what is known under
+    another: one call, each effect once."""
+    from relay.application.workers import WorkerSession
+
+    carrier = await WorkerSession.start(calling.world.database, "control-plane")
+    await carrier.stop()  # its connection has gone; the process has not
+    calling.invocations._session = carrier
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    await worker.stop()
+
+    await calling.invocations.recover(PROJECT)
+
+    assert calling.invocations._session is not carrier
+    assert await calling.states() == ["applied"]
+    assert calling.applying.ran == ["first:1", "second:1"]
+
+
+async def test_a_control_plane_whose_lock_on_the_installation_is_gone_takes_no_effect(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-1.2: its carrier is alive and no successor has opened a term, so the term
+    still reads as its own; but nobody holds the installation. It starts nothing. A
+    control plane that takes the installation then does."""
+    from relay.application import leadership
+    from relay.application.workers import WorkerSession
+
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    carrier = await WorkerSession.start(calling.world.database, "control-plane")
+    calling.sessions.append(carrier)
+    [now] = await calling.world.column("SELECT term FROM installation")
+    token = leadership._TERM.set(int(now))
+    try:
+        assert await calling.invocations.apply(invocation, carrier) == "lost"
+        assert calling.applying.ran == []
+    finally:
+        leadership._TERM.reset(token)
+
+    leading = await leadership.Leadership.take(calling.world.database)
+    try:
+        assert await calling.invocations.apply(invocation, carrier) == "applied"
+    finally:
+        await leading.release()
+        leadership._TERM.set(None)
+
+
+async def test_a_try_that_was_taken_over_is_refused_where_a_service_would_act_on_it(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-1.3: a review's submission, and a green run, decide inside the service's own
+    transaction. Asked there, the try that was taken over is refused, and the current
+    one is not."""
+    from relay.application.invocations import EffectRun, Overtaken, require_current_try
+
+    one, other = await calling.worker(), await calling.worker()
+    invocation = await calling.admitted(one)
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+    calling.applying.waiting["first:1"] = asyncio.Event()
+    calling.applying.waiting["first:2"] = asyncio.Event()
+    first_try = asyncio.create_task(calling.invocations.apply(invocation, one))
+    await calling.applying.reached.wait()
+    await one.stop()
+    calling.applying.reached.clear()
+    second_try = asyncio.create_task(calling.invocations.apply(invocation, other))
+    await calling.applying.reached.wait()
+    grant = uuid.uuid7()
+
+    async with calling.world.database.connection() as connection, connection.transaction():
+        with pytest.raises(Overtaken, match="taken over"):
+            await require_current_try(connection, EffectRun({}, f"{invocation}:first", 1, grant))
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await require_current_try(connection, EffectRun({}, f"{invocation}:first", 2, grant))
+
+    for name in ("first:1", "first:2"):
+        calling.applying.waiting[name].set()
+    await asyncio.gather(first_try, second_try)
+
+
+async def test_doctor_holds_what_is_in_force_to_the_target_and_says_what_it_does_not_know(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S5-S3-1.4: a first probe two hours away is not the target; a live worker with
+    nothing on record is unknown, not passed over. The pass's interval is said apart."""
+    from relay.cli import doctor
+
+    slow, unknown = await calling.worker(), await calling.worker()
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE workers SET detection = jsonb_set(detection, '{tcp_keepalives_idle}', "
+            "to_jsonb(%s::text)) WHERE worker_id = %s",
+            ("7200", slow.worker_id),
+        )
+        await connection.execute(
+            "UPDATE workers SET detection = NULL WHERE worker_id = %s", (unknown.worker_id,)
+        )
+
+    found = await doctor._detection(calling.world.database)
+
+    assert [each.ok for each in found] == [False, False]
+    said_of = " | ".join(each.saw for each in found)
+    assert "tcp_keepalives_idle is 7200" in said_of and "unknown" in said_of
+    assert "next pass takes its work back: every 15s by default" in said_of
+
+
+async def test_a_worker_start_that_fails_leaves_no_lock_and_no_connection_checked_out(
+    calling: Calling,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S5-S3-1.5: the lock is taken, and the answer saying so never arrives."""
+    import psycopg
+
+    from relay.application.workers import WorkerSession, is_alive
+
+    pool = calling.world.database
+    before = pool.get_stats()["pool_available"]
+    real = psycopg.AsyncConnection.execute
+
+    async def answer_lost(self: Any, query: Any, *more: Any, **named: Any) -> Any:
+        result = await real(self, query, *more, **named)
+        if "pg_advisory_lock(" in str(query):
+            raise ConnectionError("the answer was lost")
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(psycopg.AsyncConnection, "execute", answer_lost)
+        with pytest.raises(ConnectionError):
+            await WorkerSession.start(pool, "builder")
+
+    # Nobody holds a worker's lock: the failed start's went with its connection.
+    async with pool.connection() as connection:
+        started = await (await connection.execute("SELECT worker_id FROM workers")).fetchall()
+        assert [each for each in started if await is_alive(connection, each["worker_id"])] == []
+    again = await WorkerSession.start(pool, "builder")
+    calling.sessions.append(again)
+    assert pool.get_stats()["pool_available"] >= before - 1
+
+
+async def test_a_review_whose_try_is_taken_over_as_it_is_accepted_decides_nothing(
+    served: Served,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S5-S3-1.3, through the production review task: the try submitting the review is
+    taken over while the review's own transaction is accepting it. The acceptance is
+    rolled back: the stale try made no decision."""
+    from relay.application.reviews import Reviews
+
+    accept = Reviews._accept
+    taken_over: list[bool] = []
+
+    async def taken_over_meanwhile(self: Reviews, connection: Any, *more: Any) -> Any:
+        if not taken_over:
+            taken_over.append(True)
+            # As recovery's take of the next try would leave the effect.
+            async with served.world.database.connection() as other:
+                await other.execute("UPDATE invocation_effects SET try = try + 1")
+        return await accept(self, connection, *more)
+
+    monkeypatch.setattr(Reviews, "_accept", taken_over_meanwhile)
+    worker = await served.worker("qa", Reviewer(NOTHING_FOUND))
+
+    left = await worker.carry_out(await served.owed("qa"))
+
+    assert taken_over and left != "applied"
+    assert (await served.owed("qa"))["state"] != "done"

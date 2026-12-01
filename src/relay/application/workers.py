@@ -48,17 +48,34 @@ class WorkerSession:
         worker_id = uuid.uuid7()
         # A connection of this worker's own, kept out of the pool until it stops.
         held = await pool.getconn()
-        await held.set_autocommit(True)
         key = _lock_key(worker_id)
-        await held.execute(
-            "INSERT INTO workers (worker_id, role, host, pid, lock_key) VALUES (%s, %s, %s, %s, %s)",
-            (worker_id, role, host or socket.gethostname(), os.getpid(), key),
-        )
-        await held.execute("SELECT pg_advisory_lock(%s)", (key,))
-        await held.execute(
-            "UPDATE workers SET detection = %s WHERE worker_id = %s",
-            (Jsonb(await _detection(held)), worker_id),
-        )
+        try:
+            await held.set_autocommit(True)
+            # What is in force on this connection is read first and written with the
+            # worker's row, and the lock is taken last: once the lock is seen held,
+            # nothing more of the start is said on this connection.
+            await held.execute(
+                "INSERT INTO workers (worker_id, role, host, pid, lock_key, detection) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    worker_id,
+                    role,
+                    host or socket.gethostname(),
+                    os.getpid(),
+                    key,
+                    Jsonb(await _detection(held)),
+                ),
+            )
+            await held.execute("SELECT pg_advisory_lock(%s)", (key,))
+        except BaseException:
+            # A start that did not finish holds nothing: its lock goes with its
+            # connection, which is closed and given back, and not left checked out of a
+            # pool whose owner may try again (S5-S3-1.5).
+            with contextlib.suppress(Exception):
+                await held.close()
+            with contextlib.suppress(Exception):
+                await pool.putconn(held)
+            raise
         return cls(worker_id, role, pool, held)
 
     @property

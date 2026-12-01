@@ -19,7 +19,7 @@ from relay.application.boundaries import Boundaries, BoundaryNotShown
 from relay.application.invocations import Effect, EffectRun, Invocations
 from relay.application.worker import Call, Worker
 from relay.application.workers import WorkerSession
-from relay.domain.story import ActionRefused
+from relay.domain.story import ActionRefused, HumanAction
 from relay.providers.boundary_suite import Observation, SuiteResult
 from relay.providers.claude import (
     ClaudeAdapter,
@@ -30,6 +30,7 @@ from relay.providers.claude import (
 )
 from relay.providers.confinement import boundary_digest
 from tests.integration.decision_world import DecisionWorld
+from tests.integration.fixtures import PRODUCT_OWNER
 from tests.integration.story_world import STANDARD_RATE
 from tests.integration.test_invocations import KEPT, NOT_STARTED, PREPARED, UNCERTAIN, said
 from tests.integration.trunk_world import PROJECT
@@ -1605,3 +1606,91 @@ def test_a_counterparts_remedy_is_bound_to_its_review_and_refused_once_replaced(
         "the review x-1 of F1 has been replaced by x-2, whose profile may be another"
     )
     assert stale_review("x-1", None, "F1") == "the review x-1 of F1 is no longer under way"
+
+
+class HeldOpen:
+    """A provider that has launched and says nothing until it is let go."""
+
+    def __init__(self, result: ProviderResult) -> None:
+        self._result = result
+        self.launched = asyncio.Event()
+        self.let_go = asyncio.Event()
+        self.asked: list[Request] = []
+
+    async def invoke(
+        self, request: Request, *, on_result: Any = None, on_start: Any = None
+    ) -> ProviderResult:
+        self.asked.append(request)
+        if on_start is not None:
+            on_start(4242)
+        self.launched.set()
+        await self.let_go.wait()
+        if on_result is not None:
+            on_result(self._result)
+        return self._result
+
+
+async def lost_with_its_call_open(bench: Bench) -> tuple[HeldOpen, asyncio.Task[str], Any]:
+    """A worker's call is launched and open when only the connection its lock is on is
+    lost; the pass finds the call's end unknown, and a person allows one more."""
+    provider = HeldOpen(said())
+    worker = await bench.worker(provider)
+    owed = await bench.owed()
+    serving = asyncio.create_task(worker.carry_out(owed))
+    await provider.launched.wait()
+    assert bench.session is not None and bench.session._held is not None
+    await bench.session._held.close()  # the partition: nothing else of the worker stops
+    await bench.invocations.recover(PROJECT)
+    [parked] = await bench.invocations.parked(PROJECT)
+    await bench.invocations.decide(
+        HumanAction(PRODUCT_OWNER, "allow-one-more", str(parked.invocation_id), "retry", {})
+    )
+    bench.session = None  # the next worker is another process
+    return provider, serving, owed
+
+
+async def test_scenario_10_through_a_worker_the_lost_workers_late_result_changes_nothing(
+    bench: Bench,
+) -> None:
+    """Scenario 10, stale, by delivery: the successor's call is admitted and applied
+    while the lost worker's provider is still open. Its result then arrives, is kept as
+    overtaken, and what was applied is the successor's alone."""
+    lost_provider, serving, owed = await lost_with_its_call_open(bench)
+    successor_provider = Scripted(said())
+    successor = await bench.worker(successor_provider)
+
+    assert await successor.carry_out(owed) == "applied"
+    applied = list(bench.applied)
+    lost_provider.let_go.set()
+    await serving
+
+    assert await bench.states() == ["overtaken", "applied"]
+    assert bench.applied == applied and len(applied) == 1
+    assert len(lost_provider.asked) == 1 and len(successor_provider.asked) == 1
+
+
+async def test_scenario_10_through_a_worker_a_result_before_any_successor_call_is_adopted(
+    bench: Bench,
+) -> None:
+    """Scenario 10, adopted, by delivery: the work has been claimed again, and no call
+    made under that grant, when the lost worker's provider answers. The lost worker
+    records it and starts nothing; the holder applies it, launching nothing: one provider
+    launch, and one artefact, under the fresh grant."""
+    lost_provider, serving, owed = await lost_with_its_call_open(bench)
+    holder_provider = Scripted()
+    holder = await bench.worker(holder_provider)
+    assert bench.session is not None
+    fresh = await bench.world.claims.claim(
+        bench.session.principal, owed["assignment_id"], bench.session.worker_id
+    )
+
+    lost_provider.let_go.set()
+    assert await serving == "lost"  # it has the result, and no authority to act on it
+    assert bench.applied == []
+
+    assert await holder.carry_out(owed) == "applied"
+
+    assert await bench.states() == ["applied"]
+    assert await bench.world.column("SELECT applied_under FROM invocations") == [fresh]
+    assert len(bench.applied) == 1
+    assert len(lost_provider.asked) == 1 and holder_provider.asked == []

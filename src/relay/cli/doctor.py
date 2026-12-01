@@ -24,10 +24,11 @@ from relay.application.boundary_runs import Attempt, BoundaryRuns, RunRefused
 from relay.application.dead_letters import DeadLetters
 from relay.application.faults import Faults
 from relay.application.leadership import installation_of, lock_key
-from relay.application.workers import is_alive
+from relay.application.workers import DETECTION, is_alive
 from relay.cli.terminal import visible
 from relay.git.checkout import resolve_ref
 from relay.persistence.database import Pool, schema_state
+from relay.processes import EVERY
 from relay.providers.boundary_suite import runtime_now
 from relay.providers.claude import _ALWAYS_PASSED, ClaudeAdapter, resolved
 from relay.providers.confinement import boundary_digest, confinement_for
@@ -589,42 +590,57 @@ async def _detection(pool: Pool) -> list[Finding]:
     found it on the connection its lock is on (S5-2.8). A configured target and not a
     proven bound: it governs the direct TCP connection to the worker's peer. What then
     takes the worker's work back is the control plane's pass, on its own interval, said
-    apart."""
+    apart. Each value in force is held to the value asked for, and a live worker with
+    nothing on record, one started by a build before this was kept, is unknown and said
+    so (S5-S3-1.4)."""
     found = []
     async with pool.connection() as connection:
         workers = await (
             await connection.execute(
-                "SELECT worker_id, role, host, detection FROM workers "
-                "WHERE detection IS NOT NULL ORDER BY role, started_at"
+                "SELECT worker_id, role, host, detection FROM workers ORDER BY role, started_at"
             )
         ).fetchall()
         live = [each for each in workers if await is_alive(connection, each["worker_id"])]
+    after = (
+        f"After the server gives the connection up, the control plane's next pass takes its "
+        f"work back: every {EVERY:.0f}s by default"
+    )
     for each in live:
+        what = f"how soon a lost {each['role']} worker on {each['host']} is noticed"
         seen = each["detection"]
-        idle, interval, count, unacknowledged = (
-            str(seen.get(name, "0"))
-            for name in (
-                "tcp_keepalives_idle",
-                "tcp_keepalives_interval",
-                "tcp_keepalives_count",
-                "tcp_user_timeout",
+        if seen is None:
+            found.append(
+                Finding(
+                    what,
+                    False,
+                    "unknown: this worker was started before Relay recorded it",
+                    f"start the worker again: `relay worker start --role {each['role']}`",
+                )
             )
+            continue
+        missed = {
+            name: str(seen.get(name))
+            for name, asked in DETECTION.items()
+            if str(seen.get(name)) != asked
+        }
+        asked_for = (
+            f"probed after {DETECTION['tcp_keepalives_idle']}s idle, every "
+            f"{DETECTION['tcp_keepalives_interval']}s, given up after "
+            f"{DETECTION['tcp_keepalives_count']} unanswered or "
+            f"{DETECTION['tcp_user_timeout']}ms unacknowledged"
         )
-        in_force = "0" not in (idle, interval, count, unacknowledged)
         found.append(
             Finding(
-                f"how soon a lost {each['role']} worker on {each['host']} is noticed",
-                in_force,
-                f"its lock's connection is probed after {idle}s idle, every {interval}s, and "
-                f"given up after {count} unanswered or {unacknowledged}ms unacknowledged: a "
-                "target for a direct TCP connection, after which the control plane's next pass "
-                "takes its work back"
-                if in_force
-                else "the target is not in force on its lock's connection (idle "
-                f"{idle}, interval {interval}, count {count}, unacknowledged {unacknowledged}): "
-                "the server's own timeouts decide",
+                what,
+                not missed,
+                f"its lock's connection is {asked_for}: a target for a direct TCP connection, "
+                f"not a proven bound. {after}"
+                if not missed
+                else f"the target ({asked_for}) is not what is in force on its lock's "
+                f"connection: {', '.join(f'{name} is {value}' for name, value in missed.items())}"
+                f". The server's own timeouts decide. {after}",
                 "connect the worker to PostgreSQL over TCP, directly, on a platform that "
-                "honours these settings",
+                "honours these settings, and start it again",
             )
         )
     return found

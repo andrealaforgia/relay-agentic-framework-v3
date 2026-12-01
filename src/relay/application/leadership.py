@@ -61,6 +61,21 @@ async def require_term(connection: Connection) -> None:
         raise NotLeader(f"term {mine} is over: the installation is at term {row['term']}")
 
 
+async def is_led(connection: Connection) -> bool:
+    """Whether some session holds the installation's lock at this moment, read from
+    PostgreSQL's own table of locks. A term that has not yet been superseded says only
+    that no successor has started: this says whether anyone leads now (S5-S3-1.2)."""
+    row = await (
+        await connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE d.datname = current_database() AND l.locktype = 'advisory' AND l.granted "
+            "AND l.objsubid = 2 AND l.classid = %s::bigint::oid AND l.objid = 1) AS led",
+            (await _lock_key(connection),),
+        )
+    ).fetchone()
+    return bool(row and row["led"])
+
+
 async def term_is_over(connection: Connection) -> bool:
     """Whether this task acts under a term that has ended: read as `require_term` reads
     it, so that what follows in this transaction is done under the term or not at all."""

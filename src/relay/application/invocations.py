@@ -15,6 +15,7 @@ again finds what the first one left.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -44,7 +45,7 @@ from relay.application.closure import (
 from relay.application.exchanges import release_slot, reserve_slot
 from relay.application.faults import clear
 from relay.application.inbox import parked_basis, parked_evidence
-from relay.application.leadership import current_term, require_term, term, term_is_over
+from relay.application.leadership import current_term, is_led, require_term, term, term_is_over
 from relay.application.stories import _record as record_receipt
 from relay.application.stories import _recorded as recorded_receipt
 from relay.application.stories import counterpart_unavailable
@@ -141,6 +142,25 @@ class EffectRun:
     effect_id: str
     attempt: int
     grant_id: uuid.UUID
+
+
+async def require_current_try(connection: Connection, run: EffectRun) -> None:
+    """Refuse a try that has been taken over, in the transaction that would act on it.
+
+    An effect is settled only by its current try. One that decides something inside a
+    service's own transaction, as a review's submission does, is held to the same rule
+    there: asked on that transaction's connection, with the effect's row locked for
+    share, so a taker waits for it or it sees the taker (S5-S3-1.3)."""
+    invocation_id, _, name = run.effect_id.partition(":")
+    row = await (
+        await connection.execute(
+            "SELECT try, state FROM invocation_effects WHERE invocation_id = %s AND name = %s "
+            "FOR SHARE",
+            (uuid.UUID(invocation_id), name),
+        )
+    ).fetchone()
+    if row is None or row["try"] != run.attempt or row["state"] != "started":
+        raise Overtaken("this try of the effect was taken over while it ran: it decides nothing")
 
 
 @dataclass(frozen=True)
@@ -834,6 +854,11 @@ class Invocations:
                 # and whoever has the authority takes it from here: the pass, under the
                 # control plane's term (S5-2.9, S5-3.6).
                 return "lost"
+            if worker.role == CONTROL_PLANE and term() is not None and not await is_led(connection):
+                # The control plane's carrier is alive, and the lock on the installation
+                # that authorises it is gone, though no successor has opened a term yet:
+                # it starts nothing either (S5-S3-1.2).
+                return "lost"
             ended = await _ended_for_good(connection, assignment, invocation)
             if ended:
                 await _overtake(connection, assignment, invocation, ended)
@@ -1235,6 +1260,13 @@ class Invocations:
         if known and self._effects_for is not None:
             async with self._starting:
                 # One session for this object's recoveries, however many passes ask at once.
+                if self._session is not None and not await self._session.held():
+                    # The carrier's own connection has gone while this process lives on:
+                    # it is gone to everyone, and takes nothing. Retired, and another
+                    # started, so that what is known is still applied (S5-S3-1.1).
+                    with contextlib.suppress(Exception):
+                        await self._session.stop()
+                    self._session = None
                 if self._session is None:
                     self._session = await WorkerSession.start(self._pool, CONTROL_PLANE)
             for each in known:
