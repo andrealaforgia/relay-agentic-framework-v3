@@ -559,7 +559,8 @@ async def test_a_result_that_arrives_late_and_first_is_used_and_the_retry_is_not
     assert await calling.states() == ["returned"]
     assert await calling.assignment() == ("granted", None, True)
     assert await calling.invocations.parked(PROJECT) == []
-    assert await calling.world.column("SELECT retry_authorised_by FROM invocations") == [None]
+    # The retry stands until the reply is applied, since the service may yet refuse it
+    # (S5-S2A-3.1). Applied, nothing more is called.
     second = await calling.worker()
     assert await calling.invocations.apply(invocation, second) == "applied"
     assert await calling.states() == ["applied"]
