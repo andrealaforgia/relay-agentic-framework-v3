@@ -34,6 +34,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application import autonomy
 from relay.application.assignments import owe
 from relay.application.assignments import retire as retire_work
 from relay.domain.story import ActionRefused
@@ -822,6 +823,11 @@ async def record_reply(
             (uuid.uuid7(), exchange["exchange_id"], round_id, each["claim"], each["evidence"],
              each["resolution"], each["blocking"],
              "outstanding" if each["blocking"] else "reservation"),
+        )  # fmt: skip
+    if reply.get("findings"):
+        await autonomy.check_limits(
+            connection, exchange["project_id"], exchange["feature_id"],
+            reached_by=f"review {exchange['exchange_id']}",
         )  # fmt: skip
     # What it asks again keeps its answer as history, seen in this round, and is open
     # again (S4-S2-1.8). Anything else it was answered and does not ask again is closed.

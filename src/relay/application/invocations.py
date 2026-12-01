@@ -27,7 +27,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.application import budgets
+from relay.application import autonomy, budgets
 from relay.application.assignments import (
     BUILD,
     CORRECT,
@@ -461,6 +461,12 @@ class Invocations:
                 assignment["story_id"],
                 invocation_id,
             )
+            # And to the feature's policy in force, if it has one: what its cost and its
+            # failure count under (S6-2.6).
+            if assignment["feature_id"] is not None:
+                await autonomy.bind(
+                    connection, assignment["project_id"], assignment["feature_id"], invocation_id
+                )
             await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             return Admission("admitted", invocation_id, attempt)
 
@@ -615,6 +621,10 @@ class Invocations:
                 ),
             )
             await _keep_limits(connection, invocation_id, result)
+            if state in autonomy.GAVE_NOTHING:
+                # Counted once, where its end is recorded, against the revision that
+                # admitted it (S6-1.8).
+                await autonomy.failed(connection, invocation_id)
             if state != "uncertain":
                 # What it used is added to the budgets it was bound to when admitted, once,
                 # whatever has become of its work since; a budget this takes to its limit
@@ -1042,6 +1052,9 @@ class Invocations:
                 "UPDATE invocations SET state = 'rejected', reason = %s WHERE invocation_id = %s",
                 (reason, invocation_id),
             )
+            # Its first transition into a state that gave nothing: counted here, in
+            # recovery as anywhere (S6-2.6).
+            await autonomy.failed(connection, invocation_id)
             if invocation["retry_of"] is not None:
                 # Its reply was refused when it was applied: the one call a person allowed
                 # is spent, and they are asked again (S5-3.3).

@@ -94,7 +94,7 @@ class StoryWorld(TrunkWorld):
             basis=await self.basis(story),
         )
 
-    async def assess(self, statement: str, story: str = "S1") -> None:
+    async def assess(self, statement: str, story: str = "S1", verdict: str | None = None) -> None:
         revision, listed = await self.stories.revisions_of(self.project, story)
         seal = await self.stories.seal_of(self.project, story)
         await self.stories.assess(
@@ -106,6 +106,7 @@ class StoryWorld(TrunkWorld):
             list_revision=listed,
             basis=await self.basis(story),
             seal=seal or uuid.uuid7(),
+            verdict=verdict,
         )
 
     async def exists(self, story: str) -> bool:

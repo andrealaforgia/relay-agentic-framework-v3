@@ -1048,12 +1048,24 @@ class SealTask(Authoring):
             raise ActionRefused(str(refused)) from None
 
 
+_ASSESSMENT = {
+    "type": "object",
+    "properties": {
+        "statement": {"type": "string"},
+        # The conclusion, apart from the prose: what a policy may approve on (S6-1.6).
+        "verdict": {"type": "string", "enum": ["met", "not_met", "inconclusive"]},
+    },
+    "required": ["statement", "verdict"],
+    "additionalProperties": False,
+}
+
+
 class AssessTask(Authoring):
     """The Analyst says, for the Product Owner to read, whether the sealed behaviours
     demonstrate the story's outcome."""
 
     role = "analyst"
-    delivered: Mapping[str, Any] = _NOTE
+    delivered: Mapping[str, Any] = _ASSESSMENT
 
     async def _about(self, connection: Connection, assignment: Mapping[str, Any]) -> dict[str, Any]:
         return await _story(connection, assignment["project_id"], assignment["story_id"])
@@ -1074,12 +1086,20 @@ class AssessTask(Authoring):
             "",
             (
                 "What to deliver: your assessment as a statement, plain and specific: what is "
-                "demonstrated, and anything that is not."
+                "demonstrated, and anything that is not. And your verdict, which must agree "
+                "with the statement: `met` if the outcome is demonstrated in full, `not_met` "
+                "if it is not, `inconclusive` if you cannot tell. Where the Product Owner has "
+                "allowed it, a story whose verdict is `met` is accepted on your word, without "
+                "their reading it first: say `met` only if you would stand by that."
             ),
         ]
 
     def _problem_with_delivered(self, delivered: Any) -> str | None:
-        return None if str(delivered.get("statement", "")).strip() else "a statement says something"
+        if not str(delivered.get("statement", "")).strip():
+            return "a statement says something"
+        if delivered.get("verdict") not in ("met", "not_met", "inconclusive"):
+            return "a verdict is one of met, not_met and inconclusive"
+        return None
 
     def _deliver(self, invocation: Mapping[str, Any]) -> list[Effect]:
         return [Effect("assess", _nothing, self._assess)]
@@ -1095,6 +1115,7 @@ class AssessTask(Authoring):
             work["project_id"],
             work["story_id"],
             str(run.invocation["reply"]["delivered"]["statement"]),
+            verdict=str(run.invocation["reply"]["delivered"]["verdict"]),
             story_revision=expects["story_revision"],
             list_revision=expects["list_revision"],
             basis=expects["basis"],

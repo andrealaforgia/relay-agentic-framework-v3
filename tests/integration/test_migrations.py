@@ -95,6 +95,7 @@ SHIPPED = {
     "0047_leader_session.sql": "e1a2464b529c7c7e6115481483bcd93b1825148a251605e7a5d30b3a74d4d9d8",
     "0048_budgets.sql": "355ed6dbb9b4a75bf3f3caaafc00af6e95db4d6390669f1846418e978b9ff9b4",
     "0049_budget_counters.sql": "a12b7aaaa6e1c4570a1bf6020d772a26abe785e02870290db2c065205a7271b6",
+    "0050_autonomy.sql": "887c370ccea95ec1476970c7e6613eb3cc201c0d0c08f27d94c706416ef25c6c",
 }
 
 

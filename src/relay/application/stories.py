@@ -18,7 +18,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.application import budgets, exchanges
+from relay.application import autonomy, budgets, exchanges
 from relay.application.assignments import (
     CORRECT,
     PLAN,
@@ -293,6 +293,7 @@ class Stories:
         list_revision: int,
         basis: int,
         seal: uuid.UUID,
+        verdict: str | None = None,
     ) -> None:
         """The Analyst says whether one named sealed list demonstrates the outcome. The
         statement is shown to the Product Owner as written, so it must be about the seal
@@ -308,6 +309,7 @@ class Stories:
                 list_revision=list_revision,
                 basis=basis,
                 seal=seal,
+                verdict=verdict,
             )
 
     async def decide(self, action: HumanAction) -> Receipt:
@@ -814,15 +816,85 @@ async def _evaluate_story_gate(connection: Connection, project_id: str, story_id
         (project_id, story_id),
     )
     manifest = await _story_review(connection, story, listed, assessment)
+    basis = _story_basis(story, assessment, await story_basis(connection, project_id, story_id))
+    # Story, then project, then feature, then the policy: the order a decision takes
+    # them in, so that turning a policy off and approving under it are one after the
+    # other, whichever is first (S6-1.7).
+    # Taken only where there is a policy to decide under: a feature with none opens its
+    # gate as it always did.
+    policy = await autonomy.in_force(connection, project_id, story["feature_id"])
+    if policy is not None:
+        await _locked_project(connection, project_id)
+        await _locked_feature(connection, project_id, story["feature_id"])
+        policy = await autonomy.in_force(connection, project_id, story["feature_id"], lock=True)
+    if policy is not None:
+        approves, why_not = await autonomy.may_approve(connection, policy, assessment["verdict"])
+        # What the policy stood at when the gate opened, and why it did not decide it,
+        # if it did not: shown with the gate, whoever decides it.
+        manifest["autonomy"] = {
+            "revision": policy["revision"],
+            "decides": approves,
+            "why_not": why_not or None,
+            "counted": await autonomy.counted(connection, policy),
+        }
+        if approves:
+            await _approve_under(connection, story, policy, basis, manifest)
+            return
     await _open_gate(
         connection,
         project_id,
         story["feature_id"],
         kind="story",
         story_id=story_id,
-        basis=_story_basis(story, assessment, await story_basis(connection, project_id, story_id)),
+        basis=basis,
         manifest=manifest,
     )
+
+
+async def _approve_under(
+    connection: Connection,
+    story: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    basis: dict[str, Any],
+    manifest: dict[str, Any],
+) -> None:
+    """The story's gate, opened and decided in one transaction by the policy in force:
+    kept and shown like any other, with the revision that decided it and its digest. It
+    is never in the inbox, and nobody is told to look. The next story is released as it
+    is after a person's approval."""
+    project_id, feature_id, story_id = story["project_id"], story["feature_id"], story["story_id"]
+    gate_id = await _open_gate(
+        connection, project_id, feature_id, kind="story", story_id=story_id, basis=basis,
+        manifest=manifest, for_a_person=False,
+    )  # fmt: skip
+    gate = await (
+        await connection.execute("SELECT * FROM gates WHERE gate_id = %s", (gate_id,))
+    ).fetchone()
+    assert gate is not None
+    await _close_gate(connection, gate, "decided", "approved")
+    now = await autonomy.approved(connection, policy)
+    await connection.execute(
+        "UPDATE gates SET decided_under = %s, decided_by = %s, decided_at = clock_timestamp() "
+        "WHERE gate_id = %s",
+        (policy["policy_id"], autonomy.AUTONOMY, gate_id),
+    )
+    await _settle_story(connection, story, "approved")
+    said = {
+        "gate_id": str(gate_id),
+        "kind": "story",
+        "by": autonomy.AUTONOMY,
+        "manifest_digest": gate["manifest_digest"],
+        "policy_revision": policy["revision"],
+        "policy_id": str(policy["policy_id"]),
+        "stories_approved": now["stories_approved"],
+        "of": policy["stories_limit"],
+    }
+    await append_event(
+        connection, project_id, "autonomy.approved", subject_id=story_id, payload=said
+    )
+    await append_event(connection, project_id, "gate.approved", subject_id=story_id, payload=said)
+    await release_next(connection, project_id)
+    await evaluate_completion(connection, project_id, feature_id)
 
 
 async def _open_feature_in(
@@ -2001,9 +2073,11 @@ async def _open_gate(
     story_id: str | None,
     basis: dict[str, Any],
     manifest: dict[str, Any],
+    for_a_person: bool = True,
 ) -> uuid.UUID:
     """The gate, its place in the inbox and the notice that it is there, together. The
-    notice only says "look": the inbox is the table, and survives the notice being lost."""
+    notice only says "look": the inbox is the table, and survives the notice being lost.
+    A gate a policy decides as it opens is in no inbox, and nobody is told to look."""
     gate_id = uuid.uuid7()
     digest = _digest(manifest)
     await connection.execute(
@@ -2011,10 +2085,12 @@ async def _open_gate(
         "manifest_digest) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         (gate_id, project_id, feature_id, kind, story_id, Jsonb(basis), Jsonb(manifest), digest),
     )
-    await connection.execute(
-        "INSERT INTO inbox_items (item_id, project_id, kind, gate_id) VALUES (%s, %s, 'gate', %s)",
-        (uuid.uuid7(), project_id, gate_id),
-    )
+    if for_a_person:
+        await connection.execute(
+            "INSERT INTO inbox_items (item_id, project_id, kind, gate_id) "
+            "VALUES (%s, %s, 'gate', %s)",
+            (uuid.uuid7(), project_id, gate_id),
+        )
     opened = await append_event(
         connection,
         project_id,
@@ -2022,6 +2098,8 @@ async def _open_gate(
         subject_id=story_id or feature_id,
         payload={"gate_id": str(gate_id), "manifest_digest": digest, "basis": basis},
     )
+    if not for_a_person:
+        return gate_id
     await enqueue(
         connection,
         f"relay:{project_id}:inbox:product-owner",
@@ -2140,6 +2218,9 @@ async def _story_review(
         "assessment": {
             "assessment_id": str(assessment["assessment_id"]),
             "statement": assessment["statement"],
+            # The Analyst's word: met, not_met or inconclusive; none for an assessment
+            # made before there was one.
+            "verdict": assessment["verdict"],
         },
         # The decisions in force over this story when the gate opened: the Product
         # Owner's answers and what a model assumed, told apart. A snapshot; the gate
@@ -2269,7 +2350,8 @@ async def _behaviours_of(
 async def _assessment(connection: Connection, story: Mapping[str, Any]) -> dict[str, Any] | None:
     return await (
         await connection.execute(
-            "SELECT assessment_id, statement, basis FROM story_assessments WHERE seal_id = %s",
+            "SELECT assessment_id, statement, basis, verdict FROM story_assessments "
+            "WHERE seal_id = %s",
             (story["seal_id"],),
         )
     ).fetchone()
@@ -2462,11 +2544,16 @@ async def assess_in(
     list_revision: int,
     basis: int,
     seal: uuid.UUID,
+    verdict: str | None = None,
 ) -> None:
-    """`Stories.assess`, in the caller's transaction."""
+    """`Stories.assess`, in the caller's transaction. `verdict`: whether the outcome is
+    `met`, `not_met` or `inconclusive`, bound to the seal as the statement is. None is an
+    assessment in prose alone, under which no policy approves (S6-1.6)."""
     _require_role(principal, "analyst")
     if not statement.strip():
         raise ValueError("an assessment says something")
+    if verdict not in (None, *VERDICTS):
+        raise ValueError(f"a verdict is one of {', '.join(VERDICTS)}")
     await lock_gate(connection, project_id)
     story = await _locked_story(connection, project_id, story_id)
     _require_at_work(story)
@@ -2486,8 +2573,8 @@ async def assess_in(
         raise ActionRefused("this sealed list has already been assessed")
     await connection.execute(
         "INSERT INTO story_assessments (assessment_id, project_id, story_id, "
-        "story_revision, list_revision, statement, seal_id, basis) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        "story_revision, list_revision, statement, seal_id, basis, verdict) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             uuid.uuid7(),
             project_id,
@@ -2497,6 +2584,7 @@ async def assess_in(
             statement,
             seal,
             basis,
+            verdict,
         ),
     )
     await append_event(
@@ -2504,7 +2592,7 @@ async def assess_in(
         project_id,
         "story.assessed",
         subject_id=story_id,
-        payload={"list_revision": story["sealed_revision"]},
+        payload={"list_revision": story["sealed_revision"], "verdict": verdict},
     )
     await _step_made(connection, project_id, story_id, ["assess"])
     await evaluate_story_gate(connection, project_id, story_id)
@@ -2682,6 +2770,9 @@ ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance", "review"})}
 # confirmed after that exhaustion has closed, by a cancel say, is of something that is no
 # longer there (S6-3.3). And the limits as the person typed them, by which a request sent
 # again is known for the same request.
+# What an assessment may conclude (S6-1.6).
+VERDICTS = ("met", "not_met", "inconclusive")
+
 ON_A_BUDGET = {
     "budget": frozenset({"calls", "cost_usd", "tokens", "revision", "occasion", "asked", "as"})
 }
@@ -2763,6 +2854,83 @@ async def set_budget(pool: Pool, project_id: str, action: HumanAction) -> Receip
                     if now["exhausted"]
                     else ""
                 ),
+            )
+        await _record(connection, action, receipt)
+        return receipt
+
+
+# What the Product Owner sets a policy with: its limits as strings, `none` for one it has
+# not, and the revision in force as shown (nought for none), so that one prepared against
+# another is stale.
+ON_AUTONOMY = {
+    "autonomy_on": frozenset({"stories", "hours", "cost_usd", "retries", "findings", "revision"}),
+    "autonomy_off": frozenset({"revision"}),
+}
+
+
+async def set_autonomy(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
+    """Turn a feature's policy on, with its limits, or off. A request sent again is
+    answered as before and renews nothing: the revision, its deadline and what it has
+    approved are as they were (S6-3.5). A fresh request on a feature that has a policy is
+    a new revision."""
+    require_human(action.principal)
+    require_well_formed(action, ON_AUTONOMY)
+    feature_id, said = action.target, action.payload
+    try:
+        shown = int(said["revision"])
+        bounds = (
+            autonomy.Bounds(
+                int(said["stories"]),
+                None if said["hours"] == "none" else Decimal(said["hours"]),
+                None if said["cost_usd"] == "none" else Decimal(said["cost_usd"]),
+                None if said["retries"] == "none" else int(said["retries"]),
+                None if said["findings"] == "none" else int(said["findings"]),
+            )
+            if action.action == "autonomy_on"
+            else None
+        )
+    except ValueError, ArithmeticError:
+        raise ActionRefused("a policy's limits are numbers, or `none`") from None
+    action = replace(action, target=f"{project_id}/{feature_id}")
+    async with pool.connection() as connection, connection.transaction():
+        await lock_gate(connection, project_id)
+        await _locked_project(connection, project_id)
+        try:
+            feature = await _locked_feature(connection, project_id, feature_id)
+        except LookupError:
+            raise ActionRefused(f"there is no feature {feature_id} in {project_id}") from None
+        if (seen := answer_again(action, await _recorded(connection, action))) is not None:
+            return seen
+        now = await autonomy.in_force(connection, project_id, feature_id, lock=True)
+        if (now["revision"] if now else 0) != shown:
+            receipt = Receipt(
+                "stale", "nothing changed: this feature's policy has changed since it was shown"
+            )
+        elif bounds is None:
+            off = await autonomy.turn_off(
+                connection, project_id, feature_id, action.principal.identity
+            )
+            receipt = Receipt(
+                "effective" if off else "stale",
+                f"autonomy is off for {feature_id}: its story gates wait for you"
+                if off
+                else "nothing changed: no policy was in force",
+            )
+        elif feature["closed_by"] == CANCELLED:
+            raise ActionRefused(
+                f"{feature_id} is cancelled: there is nothing for a policy to approve"
+            )
+        else:
+            try:
+                policy = await autonomy.turn_on(
+                    connection, project_id, feature_id, bounds, action.principal.identity
+                )
+            except autonomy.AutonomyRefused as refused:
+                raise ActionRefused(str(refused)) from None
+            receipt = Receipt(
+                "effective",
+                f"autonomy is on for {feature_id}, revision {policy['revision']}: Relay will "
+                f"approve up to {bounds.stories} story(ies) without you",
             )
         await _record(connection, action, receipt)
         return receipt

@@ -21,6 +21,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from relay.application import autonomy
 from relay.application.assignments import (
     INTEGRATE,
     REMEDIATE,
@@ -661,6 +662,7 @@ class Reviews:
                     cycle_id,
                 ),
             )
+            await autonomy.finding_raised(connection, project_id, behaviour_id, finding_id)
         for finding_id, verdict in review.carried.items():
             if verdict is Carried.VERIFIED_FIXED:
                 await connection.execute(
