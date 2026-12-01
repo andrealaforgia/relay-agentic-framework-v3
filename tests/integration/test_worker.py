@@ -1274,7 +1274,7 @@ async def test_a_clear_that_fails_admits_nothing_and_strands_no_call(
     await worker.carry_out(await bench.owed())
     bench.boundaries.holding = True
 
-    async def failing(*_: Any) -> None:
+    async def failing(*_: Any, **__: Any) -> None:
         raise ConnectionError("the database went away")
 
     monkeypatch.setattr(invocations, "clear", failing)
@@ -1563,3 +1563,45 @@ async def test_two_workers_faulty_for_different_profiles_leave_no_profile_unserv
     finally:
         await first.stop()
         await second.stop()
+
+
+async def test_a_check_under_a_policy_no_longer_stated_clears_nothing(bench: Bench) -> None:
+    """S5-S2B-3.6: the worker's cached policy is A; the database states B. A pass for A
+    does not clear the fault, as admission would not launch under it."""
+    passes = Passing()
+    bench.boundaries = passes  # type: ignore[assignment]
+    bench.stated.update({"executable": "/opt/claude", "remote_policy": "A"})
+
+    async def stated_now(connection: Any) -> str:
+        return "B"
+
+    def digest_of(_: Any, runtime: Any) -> str:
+        return f"d|{runtime['remote_policy']}"
+
+    worker = await bench.worker(Scripted(said()), digest_of=digest_of)
+    await worker.carry_out(await bench.owed())
+    [fault] = await faults_of(bench)
+    worker._stated = stated_now  # what the database says now
+    passes.held = {"d|A"}
+
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+
+    assert [each["open"] for each in await faults_of(bench)] == [True]
+    assert fault["boundary"] == "d|A"
+
+
+def test_a_counterparts_remedy_is_bound_to_its_review_and_refused_once_replaced() -> None:
+    """S5-S2B-3.8."""
+    from relay.application.faults import NO_PASS, remedy
+    from relay.cli.main import stale_review
+
+    assert remedy(NO_PASS, True, "F1", "vat", "x-1").endswith(
+        "--project vat --review F1 --exchange x-1`"
+    )
+    assert stale_review(None, None, "F1") is None
+    assert stale_review("x-1", {"exchange_id": "x-1"}, "F1") is None
+    assert stale_review("x-1", {"exchange_id": "x-2"}, "F1") == (
+        "the review x-1 of F1 has been replaced by x-2, whose profile may be another"
+    )
+    assert stale_review("x-1", None, "F1") == "the review x-1 of F1 is no longer under way"

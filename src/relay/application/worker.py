@@ -241,7 +241,14 @@ class Worker:
     async def recheck(self) -> None:
         """Look again, with no model call, at what has stopped this worker launching."""
 
-        async def passes(connection: Connection, boundary: str) -> bool:
+        async def passes(connection: Connection, boundary: str, runtime: Mapping[str, str]) -> bool:
+            # The policy the runtime was worked out under must be the one stated now,
+            # asked in the transaction that would clear the fault, as admission asks it
+            # (S5-S2B-3.6).
+            if self._stated is not None and await self._stated(connection) != runtime.get(
+                "remote_policy"
+            ):
+                return False
             return await self._boundaries.authorising(connection, boundary) is not None
 
         await self._faults.recheck(self._session.worker_id, self._discover, self._digest_of, passes)
@@ -624,6 +631,7 @@ class Worker:
                             str(assignment["project_id"]),
                             call.prepared.model,
                             call.prepared.effort,
+                            (assignment.get("issued_on") or {}).get("exchange_id"),
                         )
                     )
                 if admission.outcome in ("refused", "stale"):

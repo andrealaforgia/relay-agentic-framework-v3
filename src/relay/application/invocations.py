@@ -414,12 +414,19 @@ class Invocations:
                 "WHERE assignment_id = %s",
                 (assignment_id,),
             )
-            await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             if clears_fault is not None:
                 # A new call admitted within this boundary: whatever stopped this worker
                 # launching within it is no longer so, said in this transaction, and only
-                # for a new call (S5-S2B-1.1).
-                await clear(connection, worker.worker_id, clears_fault, "admitted")
+                # for a new call (S5-S2B-1.1). Before this transaction's first event, so
+                # that the projects it writes on are locked in one order (S5-S2B-3.7).
+                await clear(
+                    connection,
+                    worker.worker_id,
+                    clears_fault,
+                    "admitted",
+                    also=assignment["project_id"],
+                )
+            await _note(connection, assignment, "invocation.intended", invocation_id, attempt)
             return Admission("admitted", invocation_id, attempt)
 
     async def record(

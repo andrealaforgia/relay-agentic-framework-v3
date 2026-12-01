@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import redis.exceptions as redis
 from psycopg.types.json import Jsonb
 
 from relay.application.leadership import require_term
@@ -59,12 +60,13 @@ class OutboxPublisher:
         self,
         pool: Pool,
         streams: Streams,
-        appended: Callable[[], Awaitable[None]] | None = None,
+        observed: Callable[[str | None], None] | None = None,
     ) -> None:
         self._pool = pool
         self._streams = streams
-        # Told each time a message reaches Redis: evidence that Redis can be reached.
-        self._appended = appended
+        # Told, as each append returns or raises and before anything else is awaited,
+        # whether Redis answered (None) or could not be reached, and why.
+        self._observed = observed
 
     async def publish_pending(self) -> int:
         published = 0
@@ -128,9 +130,24 @@ class OutboxPublisher:
                 # Another publisher has it.
                 busy.append(candidate["position"])
                 return 0
-            await self._streams.append(row["stream"], row["message_id"], row["envelope"])
-            if self._appended is not None:
-                await self._appended()
+            try:
+                await self._streams.append(row["stream"], row["message_id"], row["envelope"])
+            except (
+                redis.ConnectionError,
+                redis.TimeoutError,
+                ConnectionError,
+                TimeoutError,
+            ) as lost:
+                if self._observed is not None:
+                    self._observed(f"{lost!r}"[:300])
+                raise
+            except redis.ResponseError:
+                # Redis answered, and refused: it can be reached.
+                if self._observed is not None:
+                    self._observed(None)
+                raise
+            if self._observed is not None:
+                self._observed(None)
             await connection.execute(
                 "UPDATE outbox SET published_at = now() WHERE position = %s", (row["position"],)
             )

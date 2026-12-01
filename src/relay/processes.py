@@ -73,7 +73,7 @@ async def control_plane(
     woken: dict[str, asyncio.Event] = {}
     replaced = asyncio.Event()
     transport = TransportLedger(Outages(relay.pool), _say)
-    publisher = OutboxPublisher(relay.pool, relay.streams, appended=transport.appended)
+    publisher = OutboxPublisher(relay.pool, relay.streams, observed=transport.observed)
     tasks: dict[str, asyncio.Task[None]] = {}
     started_for: set[str] = set()
 
@@ -158,6 +158,11 @@ async def control_plane(
             try:
                 await mark(broker, relay.installation, leadership.term, int(every * 6))
                 reached = True
+            except redis.ResponseError as refused:
+                # Redis answered, and refused the marker: it can be reached, and the
+                # refusal is its own trouble, said as what it is (S5-S2B-3.4).
+                _say(f"relay: Redis refused the control plane's marker: {refused!r}")
+                reached = True
             except (redis.RedisError, OSError) as unreachable:
                 # Said once, and tried again each turn: Redis coming back finds this
                 # control plane serving, and its workers waiting for the marker.
@@ -207,8 +212,9 @@ async def publish(publisher: OutboxPublisher, transport: TransportLedger) -> Non
         await publisher.publish_pending()
     except redis.ResponseError as refused:
         _say(f"relay: Redis refused a publication, which is tried again: {refused!r}")
-    except (redis.ConnectionError, redis.TimeoutError, ConnectionError, TimeoutError) as lost:
-        await transport.observe(f"{lost!r}"[:300])
+    except redis.ConnectionError, redis.TimeoutError, ConnectionError, TimeoutError:
+        # Noted by the publisher where the append failed; recorded here.
+        await transport.record()
     except (redis.RedisError, OSError) as other:
         # Neither a refusal nor a lost connection: said, and tried again.
         _say(f"relay: a publication failed, and is tried again: {other!r}")

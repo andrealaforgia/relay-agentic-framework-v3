@@ -3,13 +3,17 @@ the projects it touched, whichever control plane sees it begin and end."""
 
 from __future__ import annotations
 
+import asyncio
+import uuid
 from typing import Any
 
 import pytest
+import redis.asyncio as redis_errors
 from psycopg_pool import AsyncConnectionPool
 
 from relay.application import outages as outages_module
 from relay.application.outages import Outages, TransportLedger
+from relay.transport.streams import Streams
 
 
 async def projects(database: AsyncConnectionPool, *names: str) -> None:
@@ -170,17 +174,17 @@ class FailingOnce(Outages):
         super().__init__(database)
         self.failing = failing
 
-    async def unreachable(self, why: str) -> None:
+    async def unreachable(self, why: str, at: float | None = None) -> None:
         if "unreachable" in self.failing:
             self.failing.discard("unreachable")
             raise ConnectionError("the database went away")
-        await super().unreachable(why)
+        await super().unreachable(why, at)
 
-    async def reached(self) -> None:
+    async def reached(self, at: float | None = None) -> None:
         if "reached" in self.failing:
             self.failing.discard("reached")
             raise ConnectionError("the database went away")
-        await super().reached()
+        await super().reached(at)
 
 
 async def outage_ids(database: AsyncConnectionPool) -> list[Any]:
@@ -253,37 +257,171 @@ async def test_a_publication_that_reached_redis_ends_an_outage(
     ledger = TransportLedger(Outages(database), lambda _: None)
 
     await ledger.observe("an append failed")
-    await ledger.appended()
+    ledger.observed(None)  # as a publisher notes an append that returned
     await ledger.observe("an append failed again")
     await ledger.observe(None)
 
     assert len(await outage_ids(database)) == 2
-    await ledger.appended()  # nothing new to say
+    ledger.observed(None)  # nothing new to say
+    await ledger.record()
     assert len(await told(database, "a")) == 4
 
 
-async def test_a_refusal_from_redis_is_said_and_is_no_outage(
-    database: AsyncConnectionPool, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """S5-S2B-2.5: Redis answered; it refused. A lost connection is an outage."""
-    import redis.asyncio as redis_errors
+class Answering(Streams):
+    """A Redis that answers each append as it is told to."""
 
+    def __init__(self, broker: Any, namespace: str, answers: list[BaseException | None]) -> None:
+        super().__init__(broker, prefix=namespace)
+        self.answers = answers
+
+    async def append(self, *arguments: Any) -> None:
+        answer = self.answers.pop(0)
+        if answer is not None:
+            raise answer
+        await super().append(*arguments)
+
+
+async def pending_message(database: AsyncConnectionPool) -> None:
+    from relay.persistence.outbox import enqueue
+    from relay.transport.envelope import Envelope, MessageKind
+
+    async with database.connection() as connection:
+        await enqueue(
+            connection,
+            "relay:a:cmd:builder",
+            Envelope(
+                message_kind=MessageKind.COMMAND,
+                event_type="build.requested",
+                project_id="a",
+                sender="relay/control-plane",
+                recipient="builder",
+                idempotency_key=str(uuid.uuid4()),
+                correlation_id=uuid.uuid7(),
+            ),
+        )
+
+
+async def test_a_refusal_from_redis_is_redis_answering_and_a_lost_connection_is_an_outage(
+    database: AsyncConnectionPool, broker: Any, namespace: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S5-S2B-2.5 and 3.4: noted by the publisher where the append returns or raises."""
+    from relay.persistence.outbox import OutboxPublisher
     from relay.processes import publish
 
     await projects(database, "a")
+    await pending_message(database)
     ledger = TransportLedger(Outages(database), lambda _: None)
+    answers: list[BaseException | None] = [
+        redis_errors.ConnectionError("Connection refused"),
+        redis_errors.ResponseError("WRONGTYPE Operation against a key"),
+        None,
+    ]
+    publisher = OutboxPublisher(
+        database, Answering(broker, namespace, answers), observed=ledger.observed
+    )
 
-    class Refused:
-        async def publish_pending(self) -> int:
-            raise redis_errors.ResponseError("WRONGTYPE Operation against a key")
-
-    class Lost:
-        async def publish_pending(self) -> int:
-            raise redis_errors.ConnectionError("Connection refused")
-
-    await publish(Refused(), ledger)  # type: ignore[arg-type]
-    assert await outage_ids(database) == []
+    await publish(publisher, ledger)
+    assert len(await outage_ids(database)) == 1  # lost: an outage begins
+    await publish(publisher, ledger)
     assert "Redis refused a publication" in capsys.readouterr().err
+    await ledger.record()
+    assert [kind for kind, _ in await told(database, "a")] == [
+        "transport.unreachable",
+        "transport.restored",  # it answered, refusing: it can be reached
+    ]
+    await publish(publisher, ledger)
+    assert await database_published(database) == 1
 
-    await publish(Lost(), ledger)  # type: ignore[arg-type]
-    assert len(await outage_ids(database)) == 1
+
+async def database_published(database: AsyncConnectionPool) -> int:
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM outbox WHERE published_at IS NOT NULL"
+            )
+        ).fetchone()
+    assert row is not None
+    return int(row["n"])
+
+
+async def test_one_consumer_records_what_two_observers_noted(
+    database: AsyncConnectionPool,
+) -> None:
+    """S5-S2B-3.1: the marker's onset is being written when a publisher notes Redis back
+    and records. One onset, one restoration, and both callers finish."""
+    await projects(database, "a")
+
+    class Slow(Outages):
+        async def unreachable(self, why: str, at: float | None = None) -> None:
+            await asyncio.sleep(0.3)
+            await super().unreachable(why, at)
+
+    ledger = TransportLedger(Slow(database), lambda _: None)
+
+    async def publisher_sees_it_back() -> None:
+        await asyncio.sleep(0.1)
+        ledger.observed(None)
+        await ledger.record()
+
+    await asyncio.gather(ledger.observe("down"), publisher_sees_it_back())
+
+    assert [kind for kind, _ in await told(database, "a")] == [
+        "transport.unreachable",
+        "transport.restored",
+    ]
+
+
+async def test_an_outage_begins_when_it_was_seen_and_touches_the_projects_there_were_then(
+    database: AsyncConnectionPool,
+) -> None:
+    """S5-S2B-3.5: its onset could not be written at first, and a project registered
+    meanwhile. That project was not there when it began, and is told nothing of it."""
+    await projects(database, "a")
+    await asyncio.sleep(0.05)
+    seen_at = float((await column(database, "SELECT extract(epoch FROM clock_timestamp())"))[0])
+    await asyncio.sleep(0.05)
+    ledger = TransportLedger(
+        FailingOnce(database, {"unreachable"}), lambda _: None, clock=lambda: seen_at
+    )
+    await ledger.observe("down")
+    await projects(database, "late")
+
+    await ledger.record()
+
+    assert await told(database, "late") == []
+    assert len(await told(database, "a")) == 1
+    [began] = await column(database, "SELECT extract(epoch FROM began_at) FROM transport_outages")
+    assert abs(float(began) - seen_at) < 1
+
+
+async def column(database: AsyncConnectionPool, query: str) -> list[Any]:
+    async with database.connection() as connection:
+        rows = await (await connection.execute(query)).fetchall()  # type: ignore[arg-type]
+    return [next(iter(row.values())) for row in rows]
+
+
+async def test_a_new_control_plane_tells_what_its_predecessor_left_owed(
+    database: AsyncConnectionPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The predecessor recorded an outage and its end, and stopped before telling the
+    projects. Its successor sees Redis reached, which is no change to record, and tells
+    what is owed all the same."""
+    await projects(database, "a")
+    tell = Outages.tell
+
+    async def stopped_before_telling(self: Outages) -> None:
+        return None
+
+    monkeypatch.setattr(Outages, "tell", stopped_before_telling)
+    predecessor = Outages(database)
+    await predecessor.unreachable("down")
+    await predecessor.reached()
+    monkeypatch.setattr(Outages, "tell", tell)
+    assert await told(database, "a") == []
+
+    await TransportLedger(Outages(database), lambda _: None).observe(None)
+
+    assert [kind for kind, _ in await told(database, "a")] == [
+        "transport.unreachable",
+        "transport.restored",
+    ]

@@ -11,6 +11,8 @@ and never repeated (S5-1.8, S5-2.7).
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from collections.abc import Callable
 
@@ -23,8 +25,10 @@ class Outages:
     def __init__(self, pool: Pool) -> None:
         self._pool = pool
 
-    async def unreachable(self, why: str) -> None:
-        """Redis could not be reached this turn: an outage begins, unless one is open."""
+    async def unreachable(self, why: str, at: float | None = None) -> None:
+        """Redis could not be reached, at `at` (seconds since the epoch; now if None): an
+        outage begins then, unless one is open, and its projects are those registered by
+        then (S5-S2B-3.5)."""
         async with self._pool.connection() as connection, connection.transaction():
             await require_term(connection)
             await connection.execute("LOCK TABLE transport_outages IN EXCLUSIVE MODE")
@@ -33,26 +37,31 @@ class Outages:
             ).fetchone()
             if open_one is None:
                 outage_id = uuid.uuid7()
-                await connection.execute(
-                    "INSERT INTO transport_outages (outage_id, began_term, why) "
-                    "VALUES (%s, %s, %s)",
-                    (outage_id, term() or 0, why),
-                )
+                began = await (
+                    await connection.execute(
+                        "INSERT INTO transport_outages (outage_id, began_at, began_term, why) "
+                        "VALUES (%s, coalesce(to_timestamp(%s), clock_timestamp()), %s, %s) "
+                        "RETURNING began_at",
+                        (outage_id, at, term() or 0, why),
+                    )
+                ).fetchone()
+                assert began is not None
                 await connection.execute(
                     "INSERT INTO outage_projects (outage_id, project_id) "
-                    "SELECT %s, project_id FROM projects",
-                    (outage_id,),
+                    "SELECT %s, project_id FROM projects WHERE opened_at <= %s",
+                    (outage_id, began["began_at"]),
                 )
         await self.tell()
 
-    async def reached(self) -> None:
-        """Redis was reached this turn: an outage open is over."""
+    async def reached(self, at: float | None = None) -> None:
+        """Redis was reached, at `at` (now if None): an outage open is over then."""
         async with self._pool.connection() as connection, connection.transaction():
             await require_term(connection)
             await connection.execute(
-                "UPDATE transport_outages SET ended_at = clock_timestamp(), ended_term = %s "
+                "UPDATE transport_outages SET ended_at = greatest(began_at, "
+                "coalesce(to_timestamp(%s), clock_timestamp())), ended_term = %s "
                 "WHERE ended_at IS NULL",
-                (term() or 0,),
+                (at, term() or 0),
             )
         await self.tell()
 
@@ -108,51 +117,70 @@ class Outages:
 
 class TransportLedger:
     """What the control plane observes of its Redis, put on the ledger in the order it
-    observed it. An observation that cannot be recorded now is kept, with those after
-    it, and recorded first on the next turn: an outage whose onset could not be written
-    and which ends before the next turn is still told, begun and ended (S5-S2B-2.4).
-    Recording never stops the control plane; a failure is said once."""
+    observed it.
 
-    def __init__(self, outages: Outages, say: Callable[[str], None]) -> None:
+    An observation is noted where it is made, at the moment a Redis command returns or
+    raises, before anything else is awaited: so two publishers' observations are in the
+    order Redis gave them (S5-S2B-3.2), and noting one takes no lock and no connection,
+    holds up no publication (S5-S2B-3.3). Each keeps the time it was made, which is when
+    an outage began or ended and which projects it touched (S5-S2B-3.5). One consumer at a
+    time records what is noted, oldest first (S5-S2B-3.1); one that cannot be recorded
+    now stays, with those after it, for the next turn (S5-S2B-2.4). Recording never stops
+    the control plane; a failure is said once.
+    """
+
+    def __init__(
+        self, outages: Outages, say: Callable[[str], None], clock: Callable[[], float] = time.time
+    ) -> None:
         self._outages = outages
         self._say = say
-        # Observations not yet recorded, oldest first: why Redis could not be reached,
-        # or None for reached. Only changes are kept.
-        self._pending: list[str | None] = []
+        self._clock = clock
+        # Not yet recorded, oldest first: why Redis could not be reached, or None for
+        # reached, with when. Only changes are kept.
+        self._pending: list[tuple[str | None, float]] = []
         self._down = False
         self._said = ""
+        self._recording = asyncio.Lock()
+
+    def observed(self, unreachable: str | None) -> None:
+        """Redis answered (None), or could not be reached, and why: noted now."""
+        last_down = (self._pending[-1][0] is not None) if self._pending else self._down
+        if (unreachable is not None) != last_down:
+            self._pending.append((unreachable, self._clock()))
 
     async def observe(self, unreachable: str | None) -> None:
-        """Redis was reached (None), or could not be reached, and why."""
-        last_down = (self._pending[-1] is not None) if self._pending else self._down
-        if (unreachable is not None) != last_down or not self._pending:
-            self._pending.append(unreachable)
-        await self._record()
+        self.observed(unreachable)
+        await self.record()
 
-    async def appended(self) -> None:
-        """A publication reached Redis: it can be reached, whatever was last seen of it
-        (S5-S2B-2.6). Recorded only when it says something new."""
-        if self._down or any(each is not None for each in self._pending):
-            await self.observe(None)
-
-    async def _record(self) -> None:
-        while self._pending:
-            observed = self._pending[0]
+    async def record(self) -> None:
+        """Record what is noted, oldest first, and tell each project what it is owed."""
+        async with self._recording:
+            while self._pending:
+                observed, at = self._pending[0]
+                try:
+                    if observed is None:
+                        await self._outages.reached(at)
+                    else:
+                        await self._outages.unreachable(observed, at)
+                except NotLeader:
+                    self._pending.clear()
+                    return
+                except Exception as failure:  # noqa: BLE001 - said, and tried again next turn
+                    self._failed(failure)
+                    return
+                self._pending.pop(0)
+                self._down = observed is not None
             try:
-                if observed is None:
-                    await self._outages.reached()
-                else:
-                    await self._outages.unreachable(observed)
+                # Whatever a publication cut short left owed, written now.
+                await self._outages.tell()
             except NotLeader:
-                self._pending.clear()
                 return
             except Exception as failure:  # noqa: BLE001 - said, and tried again next turn
-                if self._said != repr(failure):
-                    self._say(
-                        f"relay: an outage of Redis could not be put on the ledger yet: {failure!r}"
-                    )
-                self._said = repr(failure)
+                self._failed(failure)
                 return
-            self._pending.pop(0)
-            self._down = observed is not None
             self._said = ""
+
+    def _failed(self, failure: Exception) -> None:
+        if self._said != repr(failure):
+            self._say(f"relay: an outage of Redis could not be put on the ledger yet: {failure!r}")
+        self._said = repr(failure)

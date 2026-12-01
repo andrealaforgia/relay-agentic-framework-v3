@@ -32,7 +32,9 @@ MISSING = "missing"
 NO_PASS = "no_pass"
 
 
-def remedy(kind: str, counterpart: bool, feature: str | None, project: str) -> str:
+def remedy(
+    kind: str, counterpart: bool, feature: str | None, project: str, exchange: str | None = None
+) -> str:
     """What puts it right, for the provider, the project and the review it is about: the
     command names its project, so run from any checkout it tries this one (S5-S2B-1.6,
     S5-S2B-2.7)."""
@@ -40,6 +42,8 @@ def remedy(kind: str, counterpart: bool, feature: str | None, project: str) -> s
         return f"install or repair the {'Codex' if counterpart else 'Claude'} CLI on this host"
     if counterpart:
         review = f" --review {feature}" if feature else ""
+        # Bound to the review it was seen for: refused once another has replaced it.
+        review += f" --exchange {exchange}" if feature and exchange else ""
         return (
             "run its boundary suite: `relay doctor --boundary --counterpart --calls 1 "
             f"--project {project}{review}`"
@@ -61,6 +65,8 @@ class Fault:
     # The call it was seen for: what a later check works the runtime out for.
     model: str | None = None
     effort: str | None = None
+    # The review a counterpart's call was for.
+    exchange_id: str | None = None
 
 
 class Faults:
@@ -78,7 +84,7 @@ class Faults:
         worker_id: uuid.UUID,
         discover: Callable[[str | None, str | None], Awaitable[Mapping[str, str]]],
         digest_of: Callable[[Confinement, Mapping[str, str]], str],
-        passes: Callable[[Connection, str], Awaitable[bool]],
+        passes: Callable[[Connection, str, Mapping[str, str]], Awaitable[bool]],
     ) -> None:
         """Look again at this worker's faults that have not been looked at for a minute.
         The runtime is worked out as it is now, by the worker's own discovery for the
@@ -104,7 +110,7 @@ class Faults:
             async with self._pool.connection() as connection, connection.transaction():
                 if runtime.get("cli", "unavailable") == "unavailable":
                     kind, why = MISSING, "its CLI does not answer"
-                elif await passes(connection, now):
+                elif await passes(connection, now, runtime):
                     await clear(connection, worker_id, each["boundary"], "checked again")
                     continue
                 else:
@@ -123,6 +129,7 @@ class Faults:
                         each["project_id"],
                         each["model"],
                         each["effort"],
+                        each["exchange_id"],
                     ),
                 )
 
@@ -142,7 +149,9 @@ class Faults:
 
 
 async def _found(connection: Connection, fault: Fault) -> None:
-    said = remedy(fault.kind, fault.counterpart, fault.feature_id, fault.project_id)
+    said = remedy(
+        fault.kind, fault.counterpart, fault.feature_id, fault.project_id, fault.exchange_id
+    )
     before = await (
         await connection.execute(
             "SELECT cleared_at IS NULL AS open, kind FROM worker_faults "
@@ -152,11 +161,11 @@ async def _found(connection: Connection, fault: Fault) -> None:
     ).fetchone()
     await connection.execute(
         "INSERT INTO worker_faults (worker_id, boundary, executable, remote_policy, "
-        "confinement, kind, why, remedy, counterpart, feature_id, project_id, model, effort) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "confinement, kind, why, remedy, counterpart, feature_id, project_id, model, effort, "
+        "exchange_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (worker_id, boundary, project_id) DO UPDATE SET kind = EXCLUDED.kind, "
         "why = EXCLUDED.why, remedy = EXCLUDED.remedy, feature_id = EXCLUDED.feature_id, "
-        "model = EXCLUDED.model, effort = EXCLUDED.effort, "
+        "model = EXCLUDED.model, effort = EXCLUDED.effort, exchange_id = EXCLUDED.exchange_id, "
         "observed_at = CASE WHEN worker_faults.cleared_at IS NULL "
         "AND worker_faults.kind = EXCLUDED.kind THEN worker_faults.observed_at "
         "ELSE clock_timestamp() END, checked_at = clock_timestamp(), cleared_at = NULL",
@@ -174,6 +183,7 @@ async def _found(connection: Connection, fault: Fault) -> None:
             fault.project_id,
             fault.model,
             fault.effort,
+            fault.exchange_id,
         ),
     )
     if before is None or not before["open"] or before["kind"] != fault.kind:
@@ -192,10 +202,30 @@ async def _found(connection: Connection, fault: Fault) -> None:
         )
 
 
-async def clear(connection: Connection, worker_id: uuid.UUID, boundary: str, how: str) -> None:
+async def clear(
+    connection: Connection,
+    worker_id: uuid.UUID,
+    boundary: str,
+    how: str,
+    also: str | None = None,
+) -> None:
     """The fault within this boundary is no longer so, in every project it was seen in,
     each said on its own project's ledger (S5-S2B-2.8): in the caller's transaction, which
     for an admission is the one that admits the call (S5-S2B-1.1)."""
+    # Every project this writes on, with `also` (the project the caller writes on next),
+    # is locked in one order before anything is written, so that two workers clearing
+    # one boundary across projects cannot each hold what the other needs (S5-S2B-3.7).
+    projects = await (
+        await connection.execute(
+            "SELECT DISTINCT project_id FROM worker_faults WHERE worker_id = %s "
+            "AND boundary = %s AND cleared_at IS NULL",
+            (worker_id, boundary),
+        )
+    ).fetchall()
+    await connection.execute(
+        "SELECT 1 FROM projects WHERE project_id = ANY(%s) ORDER BY project_id FOR UPDATE",
+        (sorted({row["project_id"] for row in projects} | ({also} if also else set())),),
+    )
     rows = await (
         await connection.execute(
             "UPDATE worker_faults SET cleared_at = clock_timestamp(), "

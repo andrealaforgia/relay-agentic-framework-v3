@@ -497,6 +497,22 @@ async def _policy(asked: argparse.Namespace, command: Sequence[str]) -> int:
     return 0
 
 
+def stale_review(expected: str | None, live: Any, feature: str) -> str | None:
+    """Why a command bound to one review must not run on the review now under way for the
+    feature, or None: a suggested repair names the review it was suggested for, and buys
+    no run for another that has replaced it (S5-S2B-3.8)."""
+    if expected is None:
+        return None
+    if live is None:
+        return f"the review {expected} of {feature} is no longer under way"
+    if str(live["exchange_id"]) != expected:
+        return (
+            f"the review {expected} of {feature} has been replaced by {live['exchange_id']}, "
+            "whose profile may be another"
+        )
+    return None
+
+
 async def _doctor(asked: argparse.Namespace, command: Sequence[str]) -> int:
     try:
         bootstrap()
@@ -688,6 +704,11 @@ async def _counterpart_boundary(
             return 1
         async with pool.connection() as connection:
             live = await live_review(connection, project, asked.review)
+        if (
+            stale := stale_review(getattr(asked, "exchange", None), live, asked.review)
+        ) is not None:
+            print(f"relay: {stale}. Nothing was run", file=sys.stderr)
+            return 1
     asking = f"the counterpart's bounds on {host}, retrying {asked.retry or 'none'}" + (
         f", for the review {live['exchange_id']} of {project}/{asked.review}"
         if live is not None
@@ -1411,6 +1432,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--review",
         metavar="FEATURE",
         help="with --counterpart: try the profile of this feature's review under way",
+    )
+    doctoring.add_argument(
+        "--exchange",
+        help="with --review: the review it must be, refused if another has replaced it",
     )
     doctoring.add_argument(
         "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
