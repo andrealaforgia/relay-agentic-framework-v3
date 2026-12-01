@@ -71,6 +71,16 @@ def _count(value: Any) -> int | None:
     return value
 
 
+def _cost(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        cost = Decimal(str(value))
+    except ArithmeticError, ValueError:
+        return None
+    return cost if cost.is_finite() and cost >= 0 else None
+
+
 def use_of(
     usage: Sequence[Mapping[str, Any]] | None,
     provider_cost_usd: Decimal | None,
@@ -84,15 +94,11 @@ def use_of(
     for what it says (S6-S1-1.1). A cost that is negative or not finite is no cost."""
     if never_started:
         return Use(Decimal(0), 0)
-    cost = provider_cost_usd if provider_cost_usd is not None else estimated_cost_usd
-    priced: Decimal | None = None
-    if cost is not None:
-        try:
-            priced = Decimal(str(cost))
-        except ArithmeticError, ValueError:
-            priced = None
-        if priced is not None and (not priced.is_finite() or priced < 0):
-            priced = None
+    # The provider's figure if it is one that can be, else Relay's estimate if that is:
+    # a figure that cannot be does not hide one that can (S6-S1-2.5).
+    priced = _cost(provider_cost_usd)
+    if priced is None:
+        priced = _cost(estimated_cost_usd)
     lines = [each for each in usage or () if isinstance(each, Mapping)]
     reported = [_count(each.get(name)) for each in lines for name in _COUNTED]
     counters: dict[str, int] = {}

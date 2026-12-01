@@ -42,6 +42,7 @@ def budget(request: str, revision: int, calls: int, occasion: str = "none") -> H
             "revision": str(revision),
             "occasion": occasion,
             "asked": str(calls),
+            "as": "budget" if occasion == "none" else "raise",
         },
     )
 

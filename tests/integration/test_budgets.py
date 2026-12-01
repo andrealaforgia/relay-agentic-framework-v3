@@ -216,6 +216,7 @@ def asking(request: str, target: str, revision: int, calls: int, **more: Any) ->
             "revision": str(revision),
             "occasion": str(more.get("occasion", "none")),
             "asked": f"{calls}",
+            "as": "raise" if "occasion" in more else "budget",
         },
     )
 
@@ -502,6 +503,14 @@ async def test_a_used_up_budget_is_raised_from_its_item_and_not_once_that_has_go
     assert confirmed.disposition == "stale"
     [now] = await standing(calling)
     assert now["limits"] == {"calls": 1, "cost_usd": None, "tokens": 10**9}
+    # What a prepared raise keeps is the exhaustion's whole identity. Resolved by it after
+    # the item has gone, it is still of that exhaustion, says it has ended, and is stale
+    # (S6-S1-2.1, S6-S1-2.2).
+    assert prepared.target_id == item.item_id
+    later = await deciding.resolve(relay, PROJECT, "raise", prepared.target_id, "5|keep|keep")
+    assert "has ended since" in later.shown
+    assert (await later.carry_out("r-2")).disposition == "stale"
+    assert (await standing(calling))[0]["limits"]["calls"] == 1
     # Sent again as it was typed, it is that request, answered as before; with another
     # limit it is a request for something else (S6-S1-1.3).
     again = await deciding.receipt_on_record(
@@ -682,3 +691,64 @@ async def test_a_calls_use_is_added_once_and_only_when_its_end_is_known(
         await lock_gate(connection, PROJECT, exclusive=True)
         await budgets.settle(connection, invocation, budgets.Use(Decimal(9), 9))
     assert await standing(calling) == [known]
+
+
+async def test_a_raise_sent_again_is_answered_only_for_the_exhaustion_it_was_of(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S1-2.3: two exhaustions of one budget. The first raise's request, sent with
+    the second's item, is a request for something else; and a `set` is not a `raise`."""
+    from relay.cli import deciding
+
+    relay, pool = commanding(calling), calling.world.database
+    await budget(calling, "project", calls=0)
+    first = await occasion(calling)
+    raised = await (
+        await deciding.resolve(relay, PROJECT, "raise", first, "1|keep|keep")
+    ).carry_out("r-1")
+    assert raised.disposition == "effective"
+    await calling.admitted(await calling.worker())  # the one call: used up again
+    second = await occasion(calling)
+    assert second != first
+
+    assert (
+        await deciding.receipt_on_record(pool, "r-1", PROJECT, "raise", first, "1|keep|keep", None)
+        == raised
+    )
+    for verb, target in (("raise", second), ("budget", "project")):
+        with pytest.raises(deciding.CannotDecide, match="something else"):
+            await deciding.receipt_on_record(
+                pool, "r-1", PROJECT, verb, target, "1|keep|keep", None
+            )
+    assert (await standing(calling))[0]["exhausted"]
+
+
+def test_a_figure_that_cannot_be_does_not_hide_an_estimate_that_can() -> None:
+    """S6-S1-2.5."""
+    assert budgets.use_of(None, Decimal(-1), Decimal("0.0012")).cost_usd == Decimal("0.0012")
+    assert budgets.use_of(None, Decimal(2), Decimal("0.0012")).cost_usd == Decimal(2)
+    assert budgets.use_of(None, Decimal(-1), Decimal("NaN")).cost_usd is None
+
+
+def test_what_the_whole_call_reports_beyond_its_breakdown_is_counted_once() -> None:
+    """S6-S1-2.6: from the terminal envelope to what a budget adds."""
+    from dataclasses import asdict
+
+    from relay.providers.stream import Terminal
+
+    def tokens(envelope: dict[str, Any]) -> int:
+        return budgets.use_of(
+            [asdict(each) for each in Terminal(envelope).usage], None, None
+        ).tokens
+
+    whole = {"input_tokens": 150, "output_tokens": 10}
+    assert tokens({"usage": whole, "modelUsage": {"m": {"outputTokens": 10}}}) == 160
+    assert (
+        tokens({"usage": whole, "modelUsage": {"m": {"inputTokens": 150, "outputTokens": 10}}})
+        == 160
+    )
+    # A breakdown that accounts for more than the whole says (other models' work) stands.
+    assert (
+        tokens({"usage": whole, "modelUsage": {"m": {"inputTokens": 400, "outputTokens": 30}}})
+        == 430
+    )

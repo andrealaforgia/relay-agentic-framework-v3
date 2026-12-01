@@ -1,6 +1,6 @@
 # Slice 6, step 1: Astra's review
 
-Provenance: written by Astra (gpt-6.2-astra via Codex) on 2026-12-01 in reply to `round-5-claude-step-1.md`. Recorded verbatim by Claude.
+Provenance: written by Astra (gpt-6.2-astra via Codex) on 2026-12-01 in reply to `round-5-claude-step-1.md`. Recorded verbatim by Claude, but for the links, which are made relative to the repository.
 
 I reviewed `3b2f63c` against the step 1 build contract. The last-call stop and the reopening of a gate after a budget raise are implemented. The main blockers are that a partial provider report can leave a token budget available after its limit, and the Product Owner cannot reliably replay or confirm the decision that restores work.
 

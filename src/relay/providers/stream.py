@@ -104,20 +104,7 @@ class Terminal:
     def usage(self) -> tuple[ModelUsage, ...]:
         by_model = self.envelope.get("modelUsage")
         if isinstance(by_model, dict) and by_model:
-            return tuple(
-                ModelUsage(
-                    model=model,
-                    input_tokens=_count(used.get("inputTokens")),
-                    output_tokens=_count(used.get("outputTokens")),
-                    cache_read_tokens=_count(used.get("cacheReadInputTokens")),
-                    cache_write_tokens=_count(used.get("cacheCreationInputTokens")),
-                    cache_write_5m_tokens=_count(used.get("cacheCreationEphemeral5mInputTokens")),
-                    cache_write_1h_tokens=_count(used.get("cacheCreationEphemeral1hInputTokens")),
-                    provider_cost_usd=_money(used.get("costUSD")),
-                )
-                for model, used in by_model.items()
-                if isinstance(used, dict)
-            )
+            return (*self._by_model(by_model), *self._beyond_the_breakdown(by_model))
         used = self.envelope.get("usage")
         if not isinstance(used, dict):
             return ()
@@ -135,6 +122,59 @@ class Terminal:
                 cache_write_1h_tokens=_count(by_lifetime.get("ephemeral_1h_input_tokens")),
                 provider_cost_usd=None,
             ),
+        )
+
+    def _beyond_the_breakdown(self, by_model: dict[str, Any]) -> tuple[ModelUsage, ...]:
+        """What the whole call is said to have used beyond what its breakdown by model
+        accounts for, as a part of no known model: so that a breakdown that leaves a
+        category out does not hide what the call's own total says of it, and nothing
+        is counted twice (S6-S1-2.6)."""
+        whole = self.envelope.get("usage")
+        if not isinstance(whole, dict):
+            return ()
+        beyond: dict[str, int | None] = {}
+        for ours, whole_name, model_name in (
+            ("input_tokens", "input_tokens", "inputTokens"),
+            ("output_tokens", "output_tokens", "outputTokens"),
+            ("cache_read_tokens", "cache_read_input_tokens", "cacheReadInputTokens"),
+            ("cache_write_tokens", "cache_creation_input_tokens", "cacheCreationInputTokens"),
+        ):
+            said = _count(whole.get(whole_name))
+            accounted = sum(
+                _count(used.get(model_name)) or 0
+                for used in by_model.values()
+                if isinstance(used, dict)
+            )
+            beyond[ours] = said - accounted if said is not None and said > accounted else None
+        if all(each is None for each in beyond.values()):
+            return ()
+        return (
+            ModelUsage(
+                model=None,
+                input_tokens=beyond["input_tokens"],
+                output_tokens=beyond["output_tokens"],
+                cache_read_tokens=beyond["cache_read_tokens"],
+                cache_write_tokens=beyond["cache_write_tokens"],
+                cache_write_5m_tokens=None,
+                cache_write_1h_tokens=None,
+                provider_cost_usd=None,
+            ),
+        )
+
+    def _by_model(self, by_model: dict[str, Any]) -> tuple[ModelUsage, ...]:
+        return tuple(
+            ModelUsage(
+                model=model,
+                input_tokens=_count(used.get("inputTokens")),
+                output_tokens=_count(used.get("outputTokens")),
+                cache_read_tokens=_count(used.get("cacheReadInputTokens")),
+                cache_write_tokens=_count(used.get("cacheCreationInputTokens")),
+                cache_write_5m_tokens=_count(used.get("cacheCreationEphemeral5mInputTokens")),
+                cache_write_1h_tokens=_count(used.get("cacheCreationEphemeral1hInputTokens")),
+                provider_cost_usd=_money(used.get("costUSD")),
+            )
+            for model, used in by_model.items()
+            if isinstance(used, dict)
         )
 
 

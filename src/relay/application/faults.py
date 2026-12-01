@@ -223,7 +223,11 @@ async def clear(
         )
     ).fetchall()
     await connection.execute(
-        "SELECT 1 FROM projects WHERE project_id = ANY(%s) ORDER BY project_id FOR UPDATE",
+        # The lock an event's own write takes, and no stronger: one that a reference to
+        # the project (an invocation just inserted, say) does not wait behind, so that
+        # two admissions that have each written in their own project cannot each wait
+        # for the other's (S6-S1-2.4).
+        "SELECT 1 FROM projects WHERE project_id = ANY(%s) ORDER BY project_id FOR NO KEY UPDATE",
         (sorted({row["project_id"] for row in projects} | ({also} if also else set())),),
     )
     rows = await (

@@ -17,7 +17,6 @@ from typing import Any
 
 from relay.application import budgets
 from relay.application.inbox import (
-    BUDGET_USED_UP,
     COUNTERPART_NEEDED,
     FINAL_CHECK,
     GATE,
@@ -59,6 +58,7 @@ VERBS = (
     "cancel",
     "start",
     "waive",
+    "raise",
     "extend",
 )
 
@@ -155,13 +155,28 @@ async def resolve(
         return await _on_a_budget(relay, project_id, target, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if verb == "raise":
-        # A budget that is used up, raised from its item: bound to that exhaustion.
-        if item is None or item.kind != BUDGET_USED_UP:
+        # A budget that is used up, raised from its item: bound to that exhaustion, by its
+        # whole identity, from here to the transaction that decides (S6-S1-2.1). One that
+        # has closed since is still named by it, and is answered stale (S6-S1-2.2).
+        async with relay.pool.connection() as connection:
+            occasions = await (
+                await connection.execute(
+                    "SELECT o.occasion_id::text AS occasion, CASE b.scope WHEN 'project' THEN "
+                    "'project' ELSE b.scope || ':' || b.scope_id END AS scope "
+                    "FROM budget_occasions o JOIN budgets b USING (budget_id) "
+                    "WHERE o.project_id = %s AND (o.occasion_id::text = %s OR "
+                    "(length(%s) >= 6 AND o.occasion_id::text LIKE %s || '%%'))",
+                    (project_id, target, target, target),
+                )
+            ).fetchall()
+        if len(occasions) != 1:
             raise CannotDecide(
                 f"nothing waiting in {project_id} is a used-up budget named {target!r}: see "
                 "`relay inbox`, or set a budget by its scope with `relay budget set`"
             )
-        return await _on_a_budget(relay, project_id, item.evidence["scope"], text, "raise")
+        return await _on_a_budget(
+            relay, project_id, occasions[0]["scope"], text, "raise", occasions[0]["occasion"]
+        )
     if item is None:
         if verb == "reject":
             return await _on_a_story_at_work(relay, project_id, target, reason)
@@ -236,7 +251,12 @@ async def resolve(
 
 
 async def _on_a_budget(
-    relay: Relay, project_id: str, scope: str, asked: str | None, verb: str = "budget"
+    relay: Relay,
+    project_id: str,
+    scope: str,
+    asked: str | None,
+    verb: str = "budget",
+    answering: str | None = None,
 ) -> Decision:
     """Set a scope's budget, or change its limits. `scope` is `project`, `feature:F1` or
     `story:S1`. `asked` is calls, cost and tokens as typed, each a number, `none` to have
@@ -282,7 +302,10 @@ async def _on_a_budget(
             f"a budget holds at most {budgets.MOST_CALLS} calls and {budgets.MOST_TOKENS} tokens"
         )
     revision = current["revision"] if current else 0
-    occasion = current["occasion_id"] if current and current["exhausted"] else None
+    open_now = current["occasion_id"] if current and current["exhausted"] else None
+    # A raise answers the exhaustion it was asked of, whatever has happened since.
+    occasion = answering if verb == "raise" else open_now
+    ended = verb == "raise" and answering != open_now
     used = current["used"] if current else None
     # The same question the budget itself asks, of the limits as they would be (S6-S1-1.5).
     would_reach = [
@@ -309,6 +332,11 @@ async def _on_a_budget(
         "it counts against your plan's limits and is not a bill. A call with no price "
         "Relay knows is bounded by the limit on calls alone. What was used stays used.\n"
         + (
+            "\nThe stop this was asked of has ended since: confirming it changes nothing.\n"
+            if ended
+            else ""
+        )
+        + (
             f"\nUsed already reaches these limits ({', '.join(would_reach)}): the budget will "
             f"be used up at once, and the work of {of} "
             + ("stays stopped.\n" if occasion else "stopped.\n")
@@ -325,13 +353,14 @@ async def _on_a_budget(
                 {"calls": str(calls), "cost_usd": "none" if cost is None else str(cost),
                  "tokens": "none" if tokens is None else str(tokens),
                  "revision": str(revision), "occasion": occasion or "none",
-                 "asked": asked or ""},
+                 "asked": asked or "", "as": verb},
             ),
         )  # fmt: skip
 
     return Decision(
         verb, shown, f"{project_id}:budget:{scope}:{asked}",
-        f"budget:{scope}:{revision}:{occasion or 'none'}", carry_out, scope,
+        f"budget:{scope}:{revision}:{occasion or 'none'}", carry_out,
+        answering if verb == "raise" and answering else scope,
         f"set the budget of {of} in {project_id}",
     )  # fmt: skip
 
@@ -622,20 +651,29 @@ async def receipt_on_record(
             )
             same_target = recorded == typed and of_project
         elif verb == "raise":
-            # Recorded under the scope its item was of; asked for by that item's handle,
-            # which may no longer be waiting. It is this request's if the item typed was
-            # an exhaustion of that scope's budget in this project (S6-S1-1.3).
+            # Recorded under the scope its item was of, with the exhaustion it answered.
+            # It is this request's only if what is typed names that very exhaustion, open
+            # or closed, in this project (S6-S1-2.3).
             was = await (
                 await connection.execute(
-                    "SELECT 1 FROM budget_occasions o JOIN budgets b USING (budget_id) "
-                    "WHERE o.project_id = %s AND o.occasion_id::text LIKE %s || '%%' "
-                    "AND %s = o.project_id || '/' || CASE b.scope WHEN 'project' THEN 'project' "
-                    "ELSE b.scope || ':' || b.scope_id END",
-                    (project_id, typed if len(typed) >= 6 else "\x00", recorded),
+                    "SELECT count(*) AS found, bool_and(o.occasion_id::text = %s) AS this "
+                    "FROM budget_occasions o WHERE o.project_id = %s AND "
+                    "(o.occasion_id::text = %s OR (length(%s) >= 6 AND "
+                    "o.occasion_id::text LIKE %s || '%%'))",
+                    (str(said.get("occasion")), project_id, typed, typed, typed),
                 )
             ).fetchone()
-            same_target = was is not None
-        elif verb in ("pause", "resume", "cancel", "extend", "budget") or (
+            same_target = (
+                was is not None
+                and was["found"] == 1
+                and bool(was["this"])
+                and recorded.startswith(f"{project_id}/")
+                and said.get("as") == "raise"
+            )
+        elif verb == "budget":
+            # A scope, with its type, under its project; and set as a `set`, not raised.
+            same_target = recorded == f"{project_id}/{typed}" and said.get("as") == "budget"
+        elif verb in ("pause", "resume", "cancel", "extend") or (
             verb == "reject" and "/" in recorded
         ):
             # A feature or a story, recorded under its project and named in full: these

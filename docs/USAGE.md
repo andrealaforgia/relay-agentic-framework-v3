@@ -273,6 +273,7 @@ relay budget show
 - **A budget is not a hard ceiling.** It is checked when a call is admitted, so calls running when it is reached can take it over, each by at most its own cap.
 - **To go on, raise it** from its inbox item: `relay budget raise <item> --calls 11`. What was used stays used: with 9 of 10 calls used, raising to 11 leaves 2. Or `relay cancel F1`, or leave it stopped.
 - **A limit you do not name stays as it is,** in `raise` and in `set` alike. `--cost none` or `--tokens none` takes that limit away.
+- **A raise can be prepared for you to confirm:** `relay prepare raise <item> "11|keep|keep" --why "..."`, the three being calls, cost and tokens.
 - **A raise is of the stop you were shown.** If that stop has ended meanwhile, because the feature was cancelled say, the raise is stale and changes nothing.
 - **When a budget stops, work claimed and not yet started is handed back,** as on a pause. Any worker may take it up once the budget is raised.
 - **Each stop is separate.** Raising a story's budget does not lift the project's, a pause, or an open question.

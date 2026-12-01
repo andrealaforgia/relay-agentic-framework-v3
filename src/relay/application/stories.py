@@ -2683,7 +2683,7 @@ ON_A_REVIEWS_ALLOWANCE = {"extend": frozenset({"calls", "allowance", "review"})}
 # longer there (S6-3.3). And the limits as the person typed them, by which a request sent
 # again is known for the same request.
 ON_A_BUDGET = {
-    "budget": frozenset({"calls", "cost_usd", "tokens", "revision", "occasion", "asked"})
+    "budget": frozenset({"calls", "cost_usd", "tokens", "revision", "occasion", "asked", "as"})
 }
 
 
