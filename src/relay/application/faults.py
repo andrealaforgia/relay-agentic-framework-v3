@@ -32,14 +32,19 @@ MISSING = "missing"
 NO_PASS = "no_pass"
 
 
-def remedy(kind: str, counterpart: bool, feature: str | None) -> str:
-    """What puts it right, for the provider and the review it is about (S5-S2B-1.6)."""
+def remedy(kind: str, counterpart: bool, feature: str | None, project: str) -> str:
+    """What puts it right, for the provider, the project and the review it is about: the
+    command names its project, so run from any checkout it tries this one (S5-S2B-1.6,
+    S5-S2B-2.7)."""
     if kind == MISSING:
         return f"install or repair the {'Codex' if counterpart else 'Claude'} CLI on this host"
     if counterpart:
         review = f" --review {feature}" if feature else ""
-        return f"run its boundary suite: `relay doctor --boundary --counterpart --calls 1{review}`"
-    return "run the boundary suite on this host: `relay doctor --boundary`"
+        return (
+            "run its boundary suite: `relay doctor --boundary --counterpart --calls 1 "
+            f"--project {project}{review}`"
+        )
+    return f"run the boundary suite on this host: `relay doctor --boundary --project {project}`"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,6 +58,9 @@ class Fault:
     counterpart: bool
     feature_id: str | None
     project_id: str
+    # The call it was seen for: what a later check works the runtime out for.
+    model: str | None = None
+    effort: str | None = None
 
 
 class Faults:
@@ -68,15 +76,16 @@ class Faults:
     async def recheck(
         self,
         worker_id: uuid.UUID,
-        discover: Callable[[str, str | None], Awaitable[Mapping[str, str]]],
+        discover: Callable[[str | None, str | None], Awaitable[Mapping[str, str]]],
         digest_of: Callable[[Confinement, Mapping[str, str]], str],
         passes: Callable[[Connection, str], Awaitable[bool]],
     ) -> None:
         """Look again at this worker's faults that have not been looked at for a minute.
-        The runtime is worked out as it is now, as an admission would work it out, and
-        its pass asked for: a CLI that answers and has no pass is the other fault, said
-        with its remedy, and only a runtime with a pass clears it (S5-S2B-1.4). No model
-        is called."""
+        The runtime is worked out as it is now, by the worker's own discovery for the
+        call's model and effort under the policy stated now, as an admission would work
+        it out (S5-S2B-2.1, S5-S2B-2.2), and its pass asked for: a CLI that answers and
+        has no pass is the other fault, said with its remedy, and only a runtime with a
+        pass clears it (S5-S2B-1.4). No model is called."""
         async with self._pool.connection() as connection:
             due = await (
                 await connection.execute(
@@ -87,7 +96,7 @@ class Faults:
                 )
             ).fetchall()
         for each in due:
-            runtime = await discover(each["executable"], each["remote_policy"])
+            runtime = await discover(each["model"], each["effort"])
             confinement = Confinement(
                 tuple(each["confinement"]["tools"]), each["confinement"]["settings"]
             )
@@ -112,6 +121,8 @@ class Faults:
                         each["counterpart"],
                         each["feature_id"],
                         each["project_id"],
+                        each["model"],
+                        each["effort"],
                     ),
                 )
 
@@ -131,20 +142,21 @@ class Faults:
 
 
 async def _found(connection: Connection, fault: Fault) -> None:
-    said = remedy(fault.kind, fault.counterpart, fault.feature_id)
+    said = remedy(fault.kind, fault.counterpart, fault.feature_id, fault.project_id)
     before = await (
         await connection.execute(
             "SELECT cleared_at IS NULL AS open, kind FROM worker_faults "
-            "WHERE worker_id = %s AND boundary = %s FOR UPDATE",
-            (fault.worker_id, fault.boundary),
+            "WHERE worker_id = %s AND boundary = %s AND project_id = %s FOR UPDATE",
+            (fault.worker_id, fault.boundary, fault.project_id),
         )
     ).fetchone()
     await connection.execute(
         "INSERT INTO worker_faults (worker_id, boundary, executable, remote_policy, "
-        "confinement, kind, why, remedy, counterpart, feature_id, project_id) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-        "ON CONFLICT (worker_id, boundary) DO UPDATE SET kind = EXCLUDED.kind, "
-        "why = EXCLUDED.why, remedy = EXCLUDED.remedy, project_id = EXCLUDED.project_id, "
+        "confinement, kind, why, remedy, counterpart, feature_id, project_id, model, effort) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "ON CONFLICT (worker_id, boundary, project_id) DO UPDATE SET kind = EXCLUDED.kind, "
+        "why = EXCLUDED.why, remedy = EXCLUDED.remedy, feature_id = EXCLUDED.feature_id, "
+        "model = EXCLUDED.model, effort = EXCLUDED.effort, "
         "observed_at = CASE WHEN worker_faults.cleared_at IS NULL "
         "AND worker_faults.kind = EXCLUDED.kind THEN worker_faults.observed_at "
         "ELSE clock_timestamp() END, checked_at = clock_timestamp(), cleared_at = NULL",
@@ -160,6 +172,8 @@ async def _found(connection: Connection, fault: Fault) -> None:
             fault.counterpart,
             fault.feature_id,
             fault.project_id,
+            fault.model,
+            fault.effort,
         ),
     )
     if before is None or not before["open"] or before["kind"] != fault.kind:
@@ -179,17 +193,18 @@ async def _found(connection: Connection, fault: Fault) -> None:
 
 
 async def clear(connection: Connection, worker_id: uuid.UUID, boundary: str, how: str) -> None:
-    """The fault within this boundary is no longer so: said in the caller's transaction,
-    which for an admission is the one that admits the call (S5-S2B-1.1)."""
-    cleared = await (
+    """The fault within this boundary is no longer so, in every project it was seen in,
+    each said on its own project's ledger (S5-S2B-2.8): in the caller's transaction, which
+    for an admission is the one that admits the call (S5-S2B-1.1)."""
+    rows = await (
         await connection.execute(
             "UPDATE worker_faults SET cleared_at = clock_timestamp(), "
             "checked_at = clock_timestamp() WHERE worker_id = %s AND boundary = %s "
             "AND cleared_at IS NULL RETURNING project_id, kind, executable",
             (worker_id, boundary),
         )
-    ).fetchone()
-    if cleared is not None:
+    ).fetchall()
+    for cleared in rows:
         await append_event(
             connection,
             cleared["project_id"],

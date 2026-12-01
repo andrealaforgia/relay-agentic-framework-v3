@@ -784,6 +784,25 @@ async def test_a_required_review_reconfirmed_onto_a_spent_cap_waits_for_a_decisi
     ) == [1]
 
 
+async def test_a_best_effort_review_reconfirmed_onto_its_spent_cap_says_the_cap_was_why(
+    review: Review,
+) -> None:
+    """The reservation of S5-S2B review 2: no reply came, the basis moved, and the one
+    round there was is spent. The cap is why the gate opens not reviewed, and is said so,
+    once."""
+    await review.with_counterpart("best_effort", rounds=1)
+    await review.propose(STANDARD_RATE)
+    question = await review.world.ask(None)
+    await review.world.answer(question, "exports are zero-rated")
+
+    assert await review.reconfirm() == 1
+
+    assert (await review.gate())["manifest"]["review"]["outcome"] == "not_reviewed"
+    assert await review.world.column(
+        "SELECT count(*) FROM events WHERE event_type = 'exchange.cap_reached'"
+    ) == [1]
+
+
 async def test_an_outage_while_the_basis_has_moved_opens_nothing_either(review: Review) -> None:
     await review.with_counterpart("best_effort")
     await review.propose(STANDARD_RATE)

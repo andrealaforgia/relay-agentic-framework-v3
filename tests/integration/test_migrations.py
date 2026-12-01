@@ -90,6 +90,7 @@ SHIPPED = {
     "0041_outstanding_retries.sql": "aaf2a6f8708653432dff03d6453e0cac1599a992eea7e7c2bf593eedfb9133b0",
     "0042_outages_caps_and_hosts.sql": "cfa2ee14853898e53809bc5bb3d82dd18bdeb6f2619ec2680bb08e24c18f9916",
     "0043_faults_by_runtime.sql": "58d3ee19c44d034ee7625221342a827f08d22270ecf4eee5bba917a12711d07e",
+    "0044_faults_per_project_and_profile.sql": "06ee014e044965aa762fa0d539e645004fcb04e0c17906e309aba39132168df3",
 }
 
 

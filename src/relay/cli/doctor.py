@@ -362,9 +362,11 @@ def _ago(age: Any) -> str:
 def report(found: list[Finding]) -> str:
     lines = []
     for each in found:
-        lines.append(f"{'ok ' if each.ok else 'NOT'}  {each.what}: {each.saw}")
+        # Made safe for a terminal here, where it is put in front of a person: the
+        # finding itself, and so its JSON, keeps what was found (S5-S2B-2.9).
+        lines.append(f"{'ok ' if each.ok else 'NOT'}  {visible(each.what)}: {visible(each.saw)}")
         if not each.ok and each.do:
-            lines.append(f"       {each.do}")
+            lines.append(f"       {visible(each.do)}")
     wrong = sum(1 for each in found if not each.ok)
     lines.append("")
     lines.append("nothing stands in the way" if not wrong else f"{wrong} to put right")
@@ -554,21 +556,17 @@ async def _faults(pool: Pool) -> list[Finding]:
     with when it was seen and last checked, whether that worker is still alive, and what
     puts it right; or cleared in the last day (S5-3.5). A worker that has gone holds no
     work, and its last observation is shown as history (S5-S2B-1.5). Names that came from
-    elsewhere are shown safe for a terminal (S5-S2B-1.11)."""
+    elsewhere are made safe where they are shown, at the terminal (S5-S2B-1.11, 2.9)."""
     found = []
     for each in await Faults(pool).seen():
-        what = visible(
-            f"the {each['role']} worker on {each['host']}, launching {each['executable']}"
-        )
+        what = f"the {each['role']} worker on {each['host']}, launching {each['executable']}"
         if each["cleared_at"] is not None:
             found.append(
                 Finding(
                     what,
                     True,
-                    visible(
-                        f"could not launch ({each['kind']}) until "
-                        f"{each['cleared_at']:%Y-%m-%d %H:%M:%S %Z}, cleared since"
-                    ),
+                    f"could not launch ({each['kind']}) until "
+                    f"{each['cleared_at']:%Y-%m-%d %H:%M:%S %Z}, cleared since",
                 )
             )
             continue
@@ -578,8 +576,8 @@ async def _faults(pool: Pool) -> list[Finding]:
             f"{each['checked_at']:%Y-%m-%d %H:%M:%S %Z}"
         )
         found.append(
-            Finding(what, False, visible(f"cannot launch {seen}"), each["remedy"])
+            Finding(what, False, f"cannot launch {seen}", each["remedy"])
             if each["alive"]
-            else Finding(what, True, visible(f"could not launch {seen}; that worker has stopped"))
+            else Finding(what, True, f"could not launch {seen}; that worker has stopped")
         )
     return found

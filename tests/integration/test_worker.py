@@ -1168,8 +1168,8 @@ class Hosts:
         self.boundary = "A"
         self._bench = bench
 
-    async def discover(self, executable: str, policy: str | None) -> dict[str, str]:
-        return {**self._bench.stated, "executable": executable, "cli": self.cli}
+    async def discover(self, model: str | None, effort: str | None) -> dict[str, str]:
+        return {**self._bench.stated, "cli": self.cli}
 
     def digest_of(self, confinement: Any, runtime: Any) -> str:
         return self.boundary if runtime.get("cli") != "unavailable" else f"{self.boundary}-none"
@@ -1197,7 +1197,9 @@ async def test_a_runtime_with_no_pass_is_a_fault_of_the_host_kept_once_and_clear
         {"boundary": "A", "executable": "/opt/claude", "kind": "no_pass", "open": True}
     ]
     [said_once] = await events_of(bench, "worker.cannot_launch")
-    assert said_once["remedy"] == "run the boundary suite on this host: `relay doctor --boundary`"
+    assert said_once["remedy"] == (
+        f"run the boundary suite on this host: `relay doctor --boundary --project {PROJECT}`"
+    )
     bench.boundaries.holding = True
     await worker.recheck()  # looked at less than a minute ago: not looked at again
     assert (await faults_of(bench))[0]["open"]
@@ -1327,7 +1329,9 @@ async def test_doctor_shows_a_live_workers_fault_and_a_gone_workers_as_history(
 
     [alive] = await doctor._faults(bench.world.database)
     assert not alive.ok and alive.do.startswith("run the boundary suite")
-    assert "\n" not in alive.what
+    # Kept as found, for JSON; made safe where it is shown (S5-S2B-2.9).
+    assert "/opt/odd\nname" in alive.what
+    assert "/opt/odd\\x0aname" in doctor.report([alive]).splitlines()[0]
 
     assert bench.session is not None
     await bench.session.stop()
@@ -1340,11 +1344,12 @@ def test_a_counterparts_remedy_names_its_own_suite_and_review() -> None:
     """S5-S2B-1.6."""
     from relay.application.faults import MISSING, NO_PASS, remedy
 
-    assert remedy(NO_PASS, True, "F1") == (
-        "run its boundary suite: `relay doctor --boundary --counterpart --calls 1 --review F1`"
+    assert remedy(NO_PASS, True, "F1", "vat") == (
+        "run its boundary suite: "
+        "`relay doctor --boundary --counterpart --calls 1 --project vat --review F1`"
     )
-    assert remedy(MISSING, True, None) == "install or repair the Codex CLI on this host"
-    assert remedy(MISSING, False, None) == "install or repair the Claude CLI on this host"
+    assert remedy(MISSING, True, None, "vat") == "install or repair the Codex CLI on this host"
+    assert remedy(MISSING, False, None, "vat") == "install or repair the Claude CLI on this host"
 
 
 async def test_the_board_shows_a_live_workers_fault_and_whether_any_worker_can_serve(
@@ -1360,7 +1365,8 @@ async def test_the_board_shows_a_live_workers_fault_and_whether_any_worker_can_s
     await worker.carry_out(owed)
 
     facts = await board(bench.world.database, owed["project_id"])
-    assert facts["roles_no_live_worker_can_serve"] == ["builder"]
+    [profile] = facts["profiles_no_live_worker_can_serve"]
+    assert profile["role"] == "builder"
     [faulty] = [each for each in facts["workers"] if each["cannot_launch"]]
     assert faulty["cannot_launch"][0]["kind"] == "no_pass"
     assert "cannot launch /opt/claude (no_pass)" in board_text(facts)
@@ -1368,7 +1374,7 @@ async def test_the_board_shows_a_live_workers_fault_and_whether_any_worker_can_s
     peer = await WorkerSession.start(bench.world.database, "builder")
     try:
         facts = await board(bench.world.database, owed["project_id"])
-        assert facts["roles_no_live_worker_can_serve"] == []
+        assert facts["profiles_no_live_worker_can_serve"] == []
     finally:
         await peer.stop()
 
@@ -1435,3 +1441,125 @@ async def test_a_lost_admission_still_committing_is_found_once_its_commit_is_see
 
     assert await bench.states() == ["not_started"]
     assert provider.asked == []
+
+
+class Passing:
+    """Stands in for the record of passes: these boundaries hold, and no others."""
+
+    def __init__(self) -> None:
+        self.held: set[str] = set()
+
+    async def authorising(self, connection: Any, digest: str) -> uuid.UUID | None:
+        return uuid.uuid7() if digest in self.held else None
+
+
+async def test_a_check_works_the_runtime_out_as_admission_does_under_the_policy_stated_now(
+    bench: Bench,
+) -> None:
+    """S5-S2B-2.1 and 2.2: a worker whose runtime depends on the call (a counterpart's
+    does, on its review's model) is checked through that same discovery, for the call's
+    model, and under the policy stated now. A pass for the policy it had is not enough."""
+    passes = Passing()
+    bench.boundaries = passes  # type: ignore[assignment]
+    bench.stated.update({"executable": "/opt/codex", "remote_policy": "A"})
+
+    def runtime_for(call: Any) -> dict[str, str]:
+        return {**bench.stated, "model": call.prepared.model}
+
+    def digest_of(_: Any, runtime: Any) -> str:
+        return f"{runtime['model']}|{runtime['remote_policy']}"
+
+    worker = await bench.worker(Scripted(said()), runtime_for=runtime_for, digest_of=digest_of)
+    await worker.carry_out(await bench.owed())
+    [fault] = await faults_of(bench)
+    model = fault["boundary"].split("|")[0]
+    assert fault["boundary"] == f"{model}|A"
+
+    bench.stated["remote_policy"] = "B"  # the operator states another policy
+    passes.held = {f"{model}|A"}
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+    assert (await faults_of(bench))[0]["open"]  # A's pass is not B's
+
+    passes.held = {f"{model}|B"}
+    await looked_at_a_minute_ago(bench)
+    await worker.recheck()
+    assert not (await faults_of(bench))[0]["open"]
+
+
+async def test_a_fault_seen_in_two_projects_is_opened_and_cleared_on_each_ledger(
+    bench: Bench,
+) -> None:
+    """S5-S2B-2.8: a worker serves its role in every project."""
+    from relay.application.faults import NO_PASS, Fault, Faults, clear
+
+    assert bench.session is None
+    worker, _ = await hosted(bench, Scripted())
+    assert bench.session is not None and worker is not None
+    async with bench.world.database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO projects (project_id, repository) VALUES ('other', 'unused-other')"
+        )
+    faults = Faults(bench.world.database)
+    for project, feature in ((PROJECT, "F1"), ("other", "F9")):
+        await faults.found(
+            Fault(
+                bench.session.worker_id,
+                "A",
+                {"executable": "/opt/codex"},
+                {"tools": [], "settings": {}},
+                NO_PASS,
+                "no pass",
+                True,
+                feature,
+                project,
+            )
+        )
+
+    async with bench.world.database.connection() as connection, connection.transaction():
+        await clear(connection, bench.session.worker_id, "A", "admitted")
+
+    for project in (PROJECT, "other"):
+        kinds = await bench.world.column(
+            f"SELECT event_type FROM events WHERE project_id = '{project}' "
+            "AND event_type LIKE 'worker.%' ORDER BY sequence"
+        )
+        assert kinds == ["worker.cannot_launch", "worker.can_launch"]
+    remedies = await bench.world.column("SELECT remedy FROM worker_faults ORDER BY project_id")
+    assert [("--project other --review F9" in str(r)) for r in remedies] == [True, False]
+
+
+async def test_two_workers_faulty_for_different_profiles_leave_no_profile_unserved(
+    bench: Bench,
+) -> None:
+    """S5-S2B-2.3: each profile has a live worker without a fault for it."""
+    from relay.application.faults import NO_PASS, Fault, Faults
+    from relay.cli.watching import board
+
+    first = await WorkerSession.start(bench.world.database, "builder")
+    second = await WorkerSession.start(bench.world.database, "builder")
+    try:
+        faults = Faults(bench.world.database)
+        for session, model in ((first, "model-a"), (second, "model-b")):
+            await faults.found(
+                Fault(
+                    session.worker_id,
+                    model,
+                    {"executable": "/opt/claude"},
+                    {"tools": [], "settings": {}},
+                    NO_PASS,
+                    "no pass",
+                    False,
+                    None,
+                    PROJECT,
+                    model,
+                    None,
+                )
+            )
+
+        facts = await board(bench.world.database, PROJECT)
+
+        assert facts["profiles_no_live_worker_can_serve"] == []
+    finally:
+        await first.stop()
+        await second.stop()

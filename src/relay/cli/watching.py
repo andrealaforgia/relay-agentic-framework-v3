@@ -77,8 +77,8 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
         # What stops each worker launching, as it last found it (S5-2.6, S5-S2B-1.7).
         faults = await (
             await connection.execute(
-                "SELECT worker_id, kind, executable, why, remedy FROM worker_faults "
-                "WHERE cleared_at IS NULL ORDER BY observed_at"
+                "SELECT worker_id, kind, executable, why, remedy, model, effort "
+                "FROM worker_faults WHERE cleared_at IS NULL ORDER BY observed_at"
             )
         ).fetchall()
         living = {
@@ -103,6 +103,8 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
                     {
                         "kind": fault["kind"],
                         "executable": fault["executable"],
+                        "model": fault["model"],
+                        "effort": fault["effort"],
                         "why": fault["why"],
                         "remedy": fault["remedy"],
                     }
@@ -112,9 +114,10 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
             }
             for each in workers
         ],
-        # A role whose every live worker has said it cannot launch: work for it waits
-        # for the hosts to be put right, not for a worker to be started.
-        "roles_no_live_worker_can_serve": _unserved(workers, living, faults),
+        # A model and effort of a role that every live worker of it has said it cannot
+        # launch: work of that profile waits for a host to be put right, not for a worker
+        # to be started. A fault of one profile says nothing of another (S5-S2B-2.3).
+        "profiles_no_live_worker_can_serve": _unserved(workers, living, faults),
         "features": standing["features"],
         "owed": [
             {
@@ -156,18 +159,28 @@ async def board(pool: Pool, project_id: str) -> dict[str, Any]:
 
 def _unserved(
     workers: list[dict[str, Any]], living: set[str], faults: list[dict[str, Any]]
-) -> list[str]:
-    """The roles whose every live worker has said it cannot launch."""
-    faulty = {each["worker_id"] for each in faults}
+) -> list[dict[str, Any]]:
+    """The profiles of a role that every live worker of the role has said it cannot
+    launch, each as model and effort."""
+    role_of = {each["worker_id"]: str(each["role"]) for each in workers}
+    alive = {each["worker_id"] for each in workers if str(each["worker_id"]) in living}
+    profiles = sorted(
+        {
+            (role_of[f["worker_id"]], f["model"] or "", f["effort"] or "")
+            for f in faults
+            if f["worker_id"] in role_of
+        }
+    )
     unserved = []
-    for role in sorted({str(each["role"]) for each in workers}):
-        live = [
-            each
-            for each in workers
-            if str(each["role"]) == role and str(each["worker_id"]) in living
-        ]
-        if live and all(each["worker_id"] in faulty for each in live):
-            unserved.append(role)
+    for role, model, effort in profiles:
+        live = {each for each in alive if role_of[each] == role}
+        faulty = {
+            f["worker_id"]
+            for f in faults
+            if f["worker_id"] in live and (f["model"] or "", f["effort"] or "") == (model, effort)
+        }
+        if live and live <= faulty:
+            unserved.append({"role": role, "model": model or None, "effort": effort or None})
     return unserved
 
 
@@ -197,9 +210,13 @@ def board_text(facts: dict[str, Any]) -> str:
                     )
                     + f"   ({fault['remedy']})"
                 )
-    for role in facts["roles_no_live_worker_can_serve"]:
+    for each in facts["profiles_no_live_worker_can_serve"]:
+        profile = " ".join(part for part in (each["model"], each["effort"]) if part)
         lines.append(
-            f"  no live {role} worker can launch: its work waits for a host to be put right"
+            visible(
+                f"  no live {each['role']} worker can launch {profile or 'its calls'}: "
+                "that work waits for a host to be put right"
+            )
         )
     lines.append("")
     if not facts["features"]:

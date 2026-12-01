@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import psycopg
@@ -37,7 +38,7 @@ from relay.application.workers import LostIdentity, WorkerSession
 from relay.domain.review import SubmissionRefused
 from relay.domain.story import ActionRefused
 from relay.persistence.database import Connection
-from relay.providers.boundary_suite import policy_stated, runtime_now
+from relay.providers.boundary_suite import policy_stated
 from relay.providers.claude import (
     Confinement,
     Outcome,
@@ -130,15 +131,15 @@ class Worker:
         stopping: Callable[[], bool] | None = None,
         runtime_for: Callable[[Call], Mapping[str, str]] | None = None,
         digest_of: Callable[[Confinement, Mapping[str, str]], str] = boundary_digest,
-        discover: Callable[[str, str | None], Awaitable[Mapping[str, str]]] | None = None,
+        discover: Callable[[str | None, str | None], Awaitable[Mapping[str, str]]] | None = None,
     ) -> None:
         # For a provider whose bounds are a pass of the model asked for (Codex's): the
         # runtime of this call, and what a pass of it is a pass of.
         self._runtime_for = runtime_for
         self._digest_of = digest_of
-        # How a later check works out a runtime as it is then: as runtime discovery does
-        # for an admission, the CLI asked its version afresh.
-        self._discover = discover or _discovered
+        # How a later check works out a runtime as it is then: as this worker does for an
+        # admission, by its own discovery and the policy stated now.
+        self._discover = discover or self._discovered
         # Asked, without waiting on anything, at the moment the provider would be
         # called: every other check has waited on something, and a process told to stop
         # during the last of those waits makes no call.
@@ -228,6 +229,14 @@ class Worker:
             await self.settle()
             left.append(await self._handle(streams, stream, project_id, entry))
         return left
+
+    async def _discovered(self, model: str | None, effort: str | None) -> Mapping[str, str]:
+        """The runtime a call of this model and effort would be admitted on now: worked out
+        as admission works it out, for a counterpart its frozen profile among it."""
+        if self._runtime_for is not None:
+            probe: Any = SimpleNamespace(prepared=SimpleNamespace(model=model, effort=effort))
+            return await asyncio.to_thread(self._runtime_for, probe)
+        return await asyncio.to_thread(self._runtime)
 
     async def recheck(self) -> None:
         """Look again, with no model call, at what has stopped this worker launching."""
@@ -613,6 +622,8 @@ class Worker:
                             assignment["kind"] == "counterpart",
                             assignment["feature_id"],
                             str(assignment["project_id"]),
+                            call.prepared.model,
+                            call.prepared.effort,
                         )
                     )
                 if admission.outcome in ("refused", "stale"):
@@ -830,7 +841,3 @@ async def _cannot_serve(
     hook = getattr(task, "cannot_serve", None)
     if hook is not None:
         await hook(assignment, why, lacking)
-
-
-async def _discovered(executable: str, remote_policy: str | None) -> Mapping[str, str]:
-    return await asyncio.to_thread(runtime_now, remote_policy, executable)

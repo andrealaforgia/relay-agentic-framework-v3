@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,9 +55,16 @@ _HELD_BACK = (
 class OutboxPublisher:
     """Publishes then marks sent. A crash in between republishes the same message id."""
 
-    def __init__(self, pool: Pool, streams: Streams) -> None:
+    def __init__(
+        self,
+        pool: Pool,
+        streams: Streams,
+        appended: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._pool = pool
         self._streams = streams
+        # Told each time a message reaches Redis: evidence that Redis can be reached.
+        self._appended = appended
 
     async def publish_pending(self) -> int:
         published = 0
@@ -121,6 +129,8 @@ class OutboxPublisher:
                 busy.append(candidate["position"])
                 return 0
             await self._streams.append(row["stream"], row["message_id"], row["envelope"])
+            if self._appended is not None:
+                await self._appended()
             await connection.execute(
                 "UPDATE outbox SET published_at = now() WHERE position = %s", (row["position"],)
             )
