@@ -2739,6 +2739,12 @@ async def set_budget(pool: Pool, project_id: str, action: HumanAction) -> Receip
                 "stale",
                 "nothing changed: whether this budget is used up has changed since it was shown",
             )
+        elif said["as"] == "raise" and not await budgets.raises(
+            connection, project_id, scope, scope_id, limits
+        ):
+            raise ActionRefused(
+                "a raise allows more of at least one of calls, cost and tokens, and less of none"
+            )
         else:
             try:
                 now = await budgets.set_limits(

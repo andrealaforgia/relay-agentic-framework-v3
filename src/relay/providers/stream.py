@@ -133,6 +133,7 @@ class Terminal:
         if not isinstance(whole, dict):
             return ()
         beyond: dict[str, int | None] = {}
+        more = False
         for ours, whole_name, model_name in (
             ("input_tokens", "input_tokens", "inputTokens"),
             ("output_tokens", "output_tokens", "outputTokens"),
@@ -140,13 +141,20 @@ class Terminal:
             ("cache_write_tokens", "cache_creation_input_tokens", "cacheCreationInputTokens"),
         ):
             said = _count(whole.get(whole_name))
-            accounted = sum(
-                _count(used.get(model_name)) or 0
-                for used in by_model.values()
-                if isinstance(used, dict)
-            )
-            beyond[ours] = said - accounted if said is not None and said > accounted else None
-        if all(each is None for each in beyond.values()):
+            # Only counts that can be: one that cannot is no part of what is accounted
+            # for, and does not swell what is left over (S6-S1-3.3).
+            by_each = [
+                _count(used.get(model_name)) for used in by_model.values() if isinstance(used, dict)
+            ]
+            accounted = sum(each for each in by_each if each is not None and each >= 0)
+            if said is None or said < 0:
+                beyond[ours] = None
+            else:
+                # Known for the whole call, so known here: nothing more, if the breakdown
+                # accounts for it all (S6-S1-3.2).
+                beyond[ours] = max(said - accounted, 0)
+            more = more or bool(beyond[ours])
+        if not more:
             return ()
         return (
             ModelUsage(

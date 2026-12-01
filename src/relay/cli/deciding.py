@@ -17,6 +17,7 @@ from typing import Any
 
 from relay.application import budgets
 from relay.application.inbox import (
+    BUDGET_USED_UP,
     COUNTERPART_NEEDED,
     FINAL_CHECK,
     GATE,
@@ -156,27 +157,28 @@ async def resolve(
     item = await Inbox(relay.pool).item(project_id, target)
     if verb == "raise":
         # A budget that is used up, raised from its item: bound to that exhaustion, by its
-        # whole identity, from here to the transaction that decides (S6-S1-2.1). One that
-        # has closed since is still named by it, and is answered stale (S6-S1-2.2).
+        # whole identity, from here to the transaction that decides (S6-S1-2.1). Named as
+        # the inbox names what is open (S6-S1-3.1); or, once it has closed, by the whole
+        # of its identity, as a prepared raise keeps it, and answered stale (S6-S1-2.2).
+        if item is not None and item.kind == BUDGET_USED_UP:
+            return await _on_a_budget(
+                relay, project_id, item.evidence["scope"], text, "raise", item.item_id
+            )
         async with relay.pool.connection() as connection:
-            occasions = await (
+            closed = await (
                 await connection.execute(
-                    "SELECT o.occasion_id::text AS occasion, CASE b.scope WHEN 'project' THEN "
-                    "'project' ELSE b.scope || ':' || b.scope_id END AS scope "
-                    "FROM budget_occasions o JOIN budgets b USING (budget_id) "
-                    "WHERE o.project_id = %s AND (o.occasion_id::text = %s OR "
-                    "(length(%s) >= 6 AND o.occasion_id::text LIKE %s || '%%'))",
-                    (project_id, target, target, target),
+                    "SELECT CASE b.scope WHEN 'project' THEN 'project' ELSE b.scope || ':' || "
+                    "b.scope_id END AS scope FROM budget_occasions o JOIN budgets b "
+                    "USING (budget_id) WHERE o.project_id = %s AND o.occasion_id::text = %s",
+                    (project_id, target),
                 )
-            ).fetchall()
-        if len(occasions) != 1:
+            ).fetchone()
+        if closed is None:
             raise CannotDecide(
                 f"nothing waiting in {project_id} is a used-up budget named {target!r}: see "
                 "`relay inbox`, or set a budget by its scope with `relay budget set`"
             )
-        return await _on_a_budget(
-            relay, project_id, occasions[0]["scope"], text, "raise", occasions[0]["occasion"]
-        )
+        return await _on_a_budget(relay, project_id, closed["scope"], text, "raise", target)
     if item is None:
         if verb == "reject":
             return await _on_a_story_at_work(relay, project_id, target, reason)
@@ -250,6 +252,11 @@ async def resolve(
     )  # fmt: skip
 
 
+def _most(limit: Any) -> Decimal:
+    """A limit as an amount to compare: none is the most there is."""
+    return Decimal("Infinity") if limit is None else Decimal(str(limit))
+
+
 async def _on_a_budget(
     relay: Relay,
     project_id: str,
@@ -306,6 +313,16 @@ async def _on_a_budget(
     # A raise answers the exhaustion it was asked of, whatever has happened since.
     occasion = answering if verb == "raise" else open_now
     ended = verb == "raise" and answering != open_now
+    if verb == "raise" and not ended and current is not None:
+        # A raise allows more of something and less of nothing (S6-S1-3.5). No limit is
+        # the most there is.
+        was = (_most(kept["calls"]), _most(kept["cost_usd"]), _most(kept["tokens"]))
+        would_be = (_most(calls), _most(cost), _most(tokens))
+        if any(new < old for new, old in zip(would_be, was, strict=True)) or would_be == was:
+            raise CannotDecide(
+                "a raise allows more of at least one of calls, cost and tokens, and less of "
+                "none: to lower a limit, `relay budget set`"
+            )
     used = current["used"] if current else None
     # The same question the budget itself asks, of the limits as they would be (S6-S1-1.5).
     would_reach = [
@@ -340,8 +357,8 @@ async def _on_a_budget(
             f"\nUsed already reaches these limits ({', '.join(would_reach)}): the budget will "
             f"be used up at once, and the work of {of} "
             + ("stays stopped.\n" if occasion else "stopped.\n")
-            if would_reach
-            else (f"\nThis lifts the stop on the work of {of}.\n" if occasion else "")
+            if would_reach and not ended
+            else (f"\nThis lifts the stop on the work of {of}.\n" if occasion and not ended else "")
         )
     )
 
@@ -359,7 +376,10 @@ async def _on_a_budget(
 
     return Decision(
         verb, shown, f"{project_id}:budget:{scope}:{asked}",
-        f"budget:{scope}:{revision}:{occasion or 'none'}", carry_out,
+        # With whether the exhaustion it answers is still open: a raise prepared of one
+        # that has closed since is stale before anything is asked (S6-S1-3.4).
+        f"budget:{scope}:{revision}:{occasion or 'none'}:{'ended' if ended else 'as-shown'}",
+        carry_out,
         answering if verb == "raise" and answering else scope,
         f"set the budget of {of} in {project_id}",
     )  # fmt: skip
@@ -654,19 +674,11 @@ async def receipt_on_record(
             # Recorded under the scope its item was of, with the exhaustion it answered.
             # It is this request's only if what is typed names that very exhaustion, open
             # or closed, in this project (S6-S1-2.3).
-            was = await (
-                await connection.execute(
-                    "SELECT count(*) AS found, bool_and(o.occasion_id::text = %s) AS this "
-                    "FROM budget_occasions o WHERE o.project_id = %s AND "
-                    "(o.occasion_id::text = %s OR (length(%s) >= 6 AND "
-                    "o.occasion_id::text LIKE %s || '%%'))",
-                    (str(said.get("occasion")), project_id, typed, typed, typed),
-                )
-            ).fetchone()
+            # Compared with the request as it was made, letter for letter, and with
+            # nothing else that has been exhausted since (S6-S1-3.1).
+            answered = str(said.get("occasion"))
             same_target = (
-                was is not None
-                and was["found"] == 1
-                and bool(was["this"])
+                (answered == typed or (len(typed) >= 6 and answered.startswith(typed)))
                 and recorded.startswith(f"{project_id}/")
                 and said.get("as") == "raise"
             )

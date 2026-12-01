@@ -81,6 +81,14 @@ def _cost(value: Any) -> Decimal | None:
     return cost if cost.is_finite() and cost >= 0 else None
 
 
+def _known(lines: Sequence[Mapping[str, Any]], name: str) -> bool:
+    of_models = [each for each in lines if each.get("model") is not None]
+    of_the_call = [each for each in lines if each.get("model") is None]
+    return any(_count(each.get(name)) is not None for each in of_the_call) or (
+        bool(of_models) and all(_count(each.get(name)) is not None for each in of_models)
+    )
+
+
 def use_of(
     usage: Sequence[Mapping[str, Any]] | None,
     provider_cost_usd: Decimal | None,
@@ -111,7 +119,9 @@ def use_of(
     return Use(
         priced,
         sum(each for each in reported if each is not None),
-        bool(lines) and all(each is not None for each in reported),
+        # Whole if each of the four is known for the call: said by the line that speaks
+        # for the call and no one model, or by every line of a model (S6-S1-3.2).
+        all(_known(lines, name) for name in _COUNTED),
         counters or None,
     )
 
@@ -268,6 +278,29 @@ async def _settle_state(
         )
     elif not reached and budget["occasion_id"] is not None and by_a_person:
         await _close(connection, budget, "raised")
+
+
+async def raises(
+    connection: Connection, project_id: str, scope: str, scope_id: str, limits: Limits
+) -> bool:
+    """Whether these limits allow more of something than the budget's own, and less of
+    nothing: what a raise is (S6-S1-3.5). No limit is the most there is."""
+    now = await (
+        await connection.execute(
+            "SELECT calls_limit, cost_limit_usd, tokens_limit FROM budgets "
+            "WHERE project_id = %s AND scope = %s AND scope_id = %s",
+            (project_id, scope, scope_id),
+        )
+    ).fetchone()
+    if now is None:
+        return False
+
+    def most(limit: Any) -> Decimal:
+        return Decimal("Infinity") if limit is None else Decimal(str(limit))
+
+    was = (most(now["calls_limit"]), most(now["cost_limit_usd"]), most(now["tokens_limit"]))
+    would_be = (most(limits.calls), most(limits.cost_usd), most(limits.tokens))
+    return would_be != was and all(new >= old for new, old in zip(would_be, was, strict=True))
 
 
 async def _take_back_unstarted(connection: Connection, budget: Mapping[str, Any]) -> None:

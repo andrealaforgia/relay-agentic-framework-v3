@@ -493,6 +493,14 @@ async def test_a_used_up_budget_is_raised_from_its_item_and_not_once_that_has_go
     with pytest.raises(deciding.CannotDecide, match="used-up budget"):
         await deciding.resolve(relay, PROJECT, "raise", "nothing", "5|keep|keep")
 
+    # A raise allows more of something and less of nothing (S6-S1-3.5).
+    for lowering in ("0|keep|keep", "keep|keep|keep", "5|keep|10", "1|1|keep"):
+        with pytest.raises(deciding.CannotDecide, match="a raise allows more"):
+            await deciding.resolve(relay, PROJECT, "raise", handle, lowering)
+    with pytest.raises(ActionRefused, match="a raise allows more"):
+        await calling.world.features.budget(
+            PROJECT, asking("r-0", "story:S1", 1, 0, tokens=10**9, occasion=item.item_id)
+        )
     prepared = await deciding.resolve(relay, PROJECT, "raise", handle, "5|keep|keep")
     assert "This lifts the stop on the work of story S1" in prepared.shown
     await calling.world.features.close(
@@ -508,7 +516,8 @@ async def test_a_used_up_budget_is_raised_from_its_item_and_not_once_that_has_go
     # (S6-S1-2.1, S6-S1-2.2).
     assert prepared.target_id == item.item_id
     later = await deciding.resolve(relay, PROJECT, "raise", prepared.target_id, "5|keep|keep")
-    assert "has ended since" in later.shown
+    assert "has ended since" in later.shown and "lifts the stop" not in later.shown
+    assert later.basis != prepared.basis  # stale before a passphrase is asked (S6-S1-3.4)
     assert (await later.carry_out("r-2")).disposition == "stale"
     assert (await standing(calling))[0]["limits"]["calls"] == 1
     # Sent again as it was typed, it is that request, answered as before; with another
@@ -752,3 +761,41 @@ def test_what_the_whole_call_reports_beyond_its_breakdown_is_counted_once() -> N
         tokens({"usage": whole, "modelUsage": {"m": {"inputTokens": 400, "outputTokens": 30}}})
         == 430
     )
+
+
+def test_a_call_known_in_full_stays_so_when_only_which_model_is_unknown() -> None:
+    """S6-S1-3.2, S6-S1-3.3: from the envelope to a budget's use and to `relay costs`."""
+    from dataclasses import asdict
+
+    from relay.application.usage import _totals
+    from relay.providers.stream import Terminal
+
+    whole = {
+        "input_tokens": 150,
+        "output_tokens": 10,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+
+    def lines(model: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            asdict(each) for each in Terminal({"usage": whole, "modelUsage": {"m": model}}).usage
+        ]
+
+    accounted = {
+        "inputTokens": 100,
+        "outputTokens": 10,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+    }
+    use = budgets.use_of(lines(accounted), None, None)
+    assert (use.tokens, use.tokens_complete) == (160, True)
+    # A counter that cannot be is no part of what is accounted for, and swells nothing.
+    bad = budgets.use_of(lines(accounted | {"inputTokens": -50}), None, None)
+    assert (bad.tokens, bad.tokens_complete) == (160, True)
+    shown = _totals(
+        [{"usage": lines(accounted), "estimated_cost_usd": None, "price_table": None,
+          "provider_cost_usd": None}]
+    )  # fmt: skip
+    assert (shown["input_tokens"], shown["output_tokens"]) == (150, 10)
+    assert (shown["cache_read_tokens"], shown["cache_write_tokens"]) == (0, 0)
