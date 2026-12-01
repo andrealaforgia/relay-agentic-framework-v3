@@ -191,6 +191,7 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
     found += await counterpart_findings(pool, alive)
     found.append(await _dead_letters(pool))
     found += await _faults(pool)
+    found += await _detection(pool)
 
     # What the installation has been told.
     missing = [name for name in NEEDED if not settings.get(name)]
@@ -579,5 +580,51 @@ async def _faults(pool: Pool) -> list[Finding]:
             Finding(what, False, f"cannot launch {seen}", each["remedy"])
             if each["alive"]
             else Finding(what, True, f"could not launch {seen}; that worker has stopped")
+        )
+    return found
+
+
+async def _detection(pool: Pool) -> list[Finding]:
+    """How soon a worker cut off from the database would be noticed, as each live worker
+    found it on the connection its lock is on (S5-2.8). A configured target and not a
+    proven bound: it governs the direct TCP connection to the worker's peer. What then
+    takes the worker's work back is the control plane's pass, on its own interval, said
+    apart."""
+    found = []
+    async with pool.connection() as connection:
+        workers = await (
+            await connection.execute(
+                "SELECT worker_id, role, host, detection FROM workers "
+                "WHERE detection IS NOT NULL ORDER BY role, started_at"
+            )
+        ).fetchall()
+        live = [each for each in workers if await is_alive(connection, each["worker_id"])]
+    for each in live:
+        seen = each["detection"]
+        idle, interval, count, unacknowledged = (
+            str(seen.get(name, "0"))
+            for name in (
+                "tcp_keepalives_idle",
+                "tcp_keepalives_interval",
+                "tcp_keepalives_count",
+                "tcp_user_timeout",
+            )
+        )
+        in_force = "0" not in (idle, interval, count, unacknowledged)
+        found.append(
+            Finding(
+                f"how soon a lost {each['role']} worker on {each['host']} is noticed",
+                in_force,
+                f"its lock's connection is probed after {idle}s idle, every {interval}s, and "
+                f"given up after {count} unanswered or {unacknowledged}ms unacknowledged: a "
+                "target for a direct TCP connection, after which the control plane's next pass "
+                "takes its work back"
+                if in_force
+                else "the target is not in force on its lock's connection (idle "
+                f"{idle}, interval {interval}, count {count}, unacknowledged {unacknowledged}): "
+                "the server's own timeouts decide",
+                "connect the worker to PostgreSQL over TCP, directly, on a platform that "
+                "honours these settings",
+            )
         )
     return found

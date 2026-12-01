@@ -14,6 +14,8 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 
+from psycopg.types.json import Jsonb
+
 from relay.domain.story import Principal, PrincipalKind
 from relay.persistence.database import Connection, Pool
 
@@ -53,6 +55,10 @@ class WorkerSession:
             (worker_id, role, host or socket.gethostname(), os.getpid(), key),
         )
         await held.execute("SELECT pg_advisory_lock(%s)", (key,))
+        await held.execute(
+            "UPDATE workers SET detection = %s WHERE worker_id = %s",
+            (Jsonb(await _detection(held)), worker_id),
+        )
         return cls(worker_id, role, pool, held)
 
     @property
@@ -100,6 +106,30 @@ async def is_alive(connection: Connection, worker_id: uuid.UUID) -> bool:
     ).fetchone()
     assert held is not None
     return bool(held["held"])
+
+
+# How soon the server is asked to notice that a worker's connection is dead: a probe
+# after this long idle, this often, this many unanswered, and no more than this long with
+# data unacknowledged. A target, configured for the session the lock is on.
+DETECTION = {
+    "tcp_keepalives_idle": "15",
+    "tcp_keepalives_interval": "5",
+    "tcp_keepalives_count": "3",
+    "tcp_user_timeout": "30000",
+}
+
+
+async def _detection(held: Connection) -> dict[str, str]:
+    """Ask for the target on this session, and say what is then in force on it, as the
+    server reports it for this very connection: zero where a setting does not apply."""
+    in_force = {}
+    for name, value in DETECTION.items():
+        with contextlib.suppress(Exception):
+            # A server that will not have a setting leaves it as it was.
+            await held.execute(f"SET {name} = {value}")
+        row = await (await held.execute(f"SHOW {name}")).fetchone()
+        in_force[name] = str(next(iter(row.values()))) if row else "unknown"
+    return in_force
 
 
 def _lock_key(worker_id: uuid.UUID) -> int:

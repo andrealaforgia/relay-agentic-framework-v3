@@ -828,6 +828,12 @@ class Invocations:
                     being_carried_out = False
                 if being_carried_out:
                     return "busy"
+            if not await is_alive(connection, worker.worker_id):
+                # A process whose lock is gone is gone to everyone else: it starts no
+                # effect, whatever it has in its hands. The result is known and kept,
+                # and whoever has the authority takes it from here: the pass, under the
+                # control plane's term (S5-2.9, S5-3.6).
+                return "lost"
             ended = await _ended_for_good(connection, assignment, invocation)
             if ended:
                 await _overtake(connection, assignment, invocation, ended)

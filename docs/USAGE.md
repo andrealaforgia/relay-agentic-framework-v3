@@ -313,6 +313,11 @@ Between them they say what is not running, what work is owed and to whom, and wh
 | A **failed final check** in the inbox | The feature's tests did not all pass on the trunk at the end | `relay show <handle>` has what was observed; `relay retry <handle>` runs the check again |
 | The board says a worker's lock is not held | That worker process has gone. Work it held is picked up again by the control plane | Start a worker of that role |
 | A roadmap **needs a counterpart** in the inbox | A required review could not get one: no counterpart worker running, its calls used up, or its call set aside | `relay show <handle>` says why; `relay retry <handle>`, `relay waive <handle>`, or `relay extend F1 <calls>` then retry |
+| `waiting until <time> before it is tried again` in `relay status` | The provider refused the last call for its rate limit or its load, or the call could not be launched. Relay waits, longer each time, or until the provider says its window resets | Nothing: it is tried again by itself. After eight in a row it is parked for you |
+| A parked call that says `8 calls in a row gave nothing` | The provider kept refusing, or kept failing to launch. Nothing was got and, as far as is known, nothing spent | `relay retry <handle>` allows exactly one more call. If that one gives nothing either, you are asked again |
+| `cannot launch` under a worker in `relay watch`, or in `relay doctor` | That worker's CLI is missing or silent, or its exact runtime has no boundary pass | `relay doctor` prints the command that puts it right, for the right provider, project and review. The worker checks again by itself every minute |
+| `dead letters` in `relay doctor` | A message on a role's queue could not be read, named work it had no business naming, or failed three times. It is kept, with why. The work it announced is still owed, and is announced again | If they keep coming, put right what the latest one names |
+| `transport.unreachable` in `relay ledger` | The control plane lost its Redis. `transport.restored` follows when it is back. Nothing owed is lost in between | Start Redis again if it is down: `docker compose up -d` |
 | You want a feature to wait | | `relay pause F1 --reason "..."`, later `relay resume F1` |
 | You want a feature gone | It cannot be undone | `relay cancel F1 --reason "..."` |
 
