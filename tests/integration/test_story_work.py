@@ -29,6 +29,7 @@ from tests.integration.story_world import GREETS, STANDARD_RATE
 from tests.integration.test_review_task import NOTHING_FOUND
 from tests.integration.test_roadmap_task import ASKING, S1, proposing
 from tests.integration.test_workers_deliver import (
+    ASSESSED,
     B1,
     DEMONSTRATED,
     STANDARD_RATE_CONTRACT,
@@ -54,7 +55,7 @@ def staffed(**changed: Any) -> dict[str, Role]:
     script: dict[str, dict[str, list[Any]]] = {
         "analyst": {
             "You_propose_the_roadmap": [proposing(S1)],
-            "You_are_asked_to_assess": [VOUCHED],
+            "You_are_asked_to_assess": [ASSESSED],
             "You_are_asked_whether": [STANDS, STANDS, STANDS],
         },
         "verifier": {
@@ -232,7 +233,7 @@ async def test_a_story_sent_back_at_its_gate_is_taken_up_again_by_the_verifier(
         at,
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
     )
     await at.work()
 
@@ -257,7 +258,7 @@ async def test_a_decision_that_clears_a_seal_is_reconfirmed_and_the_story_reache
         at,
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
     )
     await at.work()
     first = await at.world.gate()
@@ -607,7 +608,7 @@ async def test_nothing_is_asked_about_a_story_until_every_owner_has_reconfirmed_
         at,
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
     )
     await at.work()
     await at.world.answer(await at.world.ask(), "zero-rated")
@@ -674,7 +675,7 @@ async def test_a_contract_on_trunk_that_no_longer_stands_is_replaced_by_workers_
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, b2, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
         verifier__You_are_asked_whether=[delivering(verdict="to_be_replaced")],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
         builder__You_are_the_Builder=[
             builds({"vat.py": VAT_APPLIES_STANDARD_RATE}),
             builds({"vat.py": applies_a_quarter}),
@@ -985,7 +986,7 @@ async def test_an_assessment_that_asked_is_not_asked_for_again_until_the_story_i
         at,
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
-        analyst__You_are_asked_to_assess=[ASKING, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASKING, ASSESSED],
     )
     await at.work()
     [question] = await at.world.decisions.open_questions(PROJECT)
@@ -1051,7 +1052,7 @@ async def test_a_replacement_a_decision_voided_is_proposed_again_by_the_verifier
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, b2, still, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
         verifier__You_are_asked_whether=[delivering(verdict="to_be_replaced"), STANDS],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
         builder__You_are_the_Builder=[
             builds({"vat.py": VAT_APPLIES_STANDARD_RATE}),
             builds({"vat.py": applies_a_quarter}),
@@ -1464,7 +1465,7 @@ async def test_a_reconfirmation_is_offered_only_the_verdicts_its_behaviour_can_t
         verifier__You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED, DEMONSTRATED],
         verifier__You_are_asked_to_vouch=[VOUCHED, VOUCHED],
         verifier__You_are_asked_whether=[STANDS, STANDS],
-        analyst__You_are_asked_to_assess=[VOUCHED, VOUCHED],
+        analyst__You_are_asked_to_assess=[ASSESSED, ASSESSED],
     )
     builder = at.workers.pop("builder")
     await at.work()

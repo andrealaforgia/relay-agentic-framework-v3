@@ -275,8 +275,10 @@ async def _on_autonomy(
         ).fetchone()
         if known is None:
             raise CannotDecide(f"there is no feature {feature_id} in {project_id}")
-        now = await autonomy.in_force(connection, project_id, feature_id)
+        # Read once: what is shown and what the decision is held to are of the same row
+        # (S6-S2-2.1).
         last = await autonomy.latest(connection, project_id, feature_id)
+        now = last if last is not None and last["state"] == "on" else None
         counted = await autonomy.counted(connection, now) if now else None
     revision = now["revision"] if now else 0
     # The latest revision there has been, and how it stands: what the decision is held to

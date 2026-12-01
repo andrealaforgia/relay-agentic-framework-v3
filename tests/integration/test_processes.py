@@ -32,7 +32,7 @@ from tests.integration.completion_world import CompletionWorld
 from tests.integration.conftest import DATABASE_URL, REDIS_URL
 from tests.integration.fixtures import PRODUCT_OWNER, VAT_APPLIES_STANDARD_RATE
 from tests.integration.test_roadmap_task import S1, proposing
-from tests.integration.test_workers_deliver import AGENTS, B1, DEMONSTRATED, VOUCHED
+from tests.integration.test_workers_deliver import AGENTS, ASSESSED, B1, DEMONSTRATED, VOUCHED
 from tests.integration.trunk_world import PROJECT
 
 ACTING = Path(__file__).resolve().parent.parent / "fixtures" / "claude" / "acting_claude.py"
@@ -44,7 +44,7 @@ NOTHING_FOUND = {
 }
 SCRIPT = {
     "You propose the roadmap": [proposing(S1)],
-    "You are asked to assess": [VOUCHED],
+    "You are asked to assess": [ASSESSED],
     "You decide how a user story is shown": [B1, DEMONSTRATED],
     "You are asked to vouch": [VOUCHED],
     "You are the Builder": [

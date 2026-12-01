@@ -816,6 +816,8 @@ async def record_reply(
                 "WHERE finding_id = %s",
                 (round_id, uuid.UUID(each["finding"])),
             )
+    if reply.get("findings"):
+        await autonomy.lock_project(connection, exchange["project_id"])
     for each in reply.get("findings", []):
         finding_id = uuid.uuid7()
         await connection.execute(
@@ -827,8 +829,9 @@ async def record_reply(
         )  # fmt: skip
         # Each as it is raised: the one that reaches a policy's limit is named (S6-S2-1.8).
         await autonomy.check_limits(
-            connection, exchange["project_id"], exchange["feature_id"], reached_by=str(finding_id)
-        )
+            connection, exchange["project_id"], exchange["feature_id"], "findings",
+            reached_by=str(finding_id),
+        )  # fmt: skip
     # What it asks again keeps its answer as history, seen in this round, and is open
     # again (S4-S2-1.8). Anything else it was answered and does not ask again is closed.
     for repeated in reply.get("repeats", []):

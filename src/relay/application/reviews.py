@@ -642,6 +642,10 @@ class Reviews:
         known = await _findings(connection, project_id, behaviour_id)
         require_authority_over(task["role"], review.carried, known)
         finding_ids = []
+        if review.findings:
+            # Before any finding is given its time: so that a policy set meanwhile is
+            # either before the finding or after it, as the ledger will say (S6-S2-2.2).
+            await autonomy.lock_project(connection, project_id)
         for finding in review.findings:
             finding_id = f"F-{uuid.uuid4()}"
             finding_ids.append(finding_id)

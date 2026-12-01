@@ -621,9 +621,10 @@ class Invocations:
                 ),
             )
             await _keep_limits(connection, invocation_id, result)
-            if _gave_nothing(state, reason):
+            if _gave_nothing(state, reason) and not succeeded:
                 # Counted once, where its end is recorded, against the revision that
-                # admitted it (S6-1.8).
+                # admitted it (S6-1.8). Not one another call was admitted in place of: the
+                # work is that call's, and what counts is how that one ends (S6-S2-2.3).
                 await autonomy.failed(connection, invocation_id)
             if state != "uncertain":
                 # What it used is added to the budgets it was bound to when admitted, once,

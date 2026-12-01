@@ -325,7 +325,8 @@ async def test_hours_passed_end_the_policy_whatever_the_verdict_and_the_gate_say
     [item] = await world.stories.inbox(PROJECT)
     told = item.manifest["autonomy"]
     assert "hour(s) have passed" in told["why_not"]
-    assert told["ended_by"] == {"limit": "hours", "count": "1", "reached_by": None}
+    ended_by = told["ended_by"]
+    assert (ended_by["limit"], ended_by["count"], ended_by["reached_by"]) == ("hours", "1", None)
     assert (await policies(world))[0]["state"] == "ended"
 
 
@@ -336,7 +337,7 @@ async def test_a_gate_that_opens_after_a_limit_ended_the_policy_says_which_and_w
     await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
     await on(world, "a-1", stories=3, findings=0)
     async with world.database.connection() as connection, connection.transaction():
-        await autonomy.check_limits(connection, PROJECT, "F1", reached_by="F-one")
+        await autonomy.check_limits(connection, PROJECT, "F1", "findings", reached_by="F-one")
 
     await delivered(world, "met")
 
@@ -344,11 +345,13 @@ async def test_a_gate_that_opens_after_a_limit_ended_the_policy_says_which_and_w
     told = item.manifest["autonomy"]
     assert (told["revision"], told["decides"]) == (1, False)
     assert told["why_not"] == "the policy ended: limit reached: findings"
-    assert told["ended_by"] == {"limit": "findings", "count": 0, "reached_by": "F-one"}
     [reached] = await world.column(
         "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
     )
-    assert {each: reached[each] for each in ("limit", "count", "reached_by")} == told["ended_by"]
+    said = ("limit", "count", "reached_by", "counted_when_it_ended")
+    assert told["ended_by"] == {each: reached[each] for each in said}
+    assert (reached["limit"], reached["count"], reached["reached_by"]) == ("findings", 0, "F-one")
+    assert reached["counted_when_it_ended"]["findings"] == 0
 
 
 def test_an_assessment_asked_for_before_there_was_a_verdict_is_still_taken() -> None:

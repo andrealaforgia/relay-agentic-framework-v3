@@ -836,8 +836,9 @@ async def _evaluate_story_gate(connection: Connection, project_id: str, story_id
                 "revision": last["revision"],
                 "decides": False,
                 "why_not": f"the policy ended: {last['ended_because']}",
+                # With what it had consumed as it ended: a call admitted under it that
+                # failed since is marked against it, and is not in this (S6-S2-2.6).
                 "ended_by": await autonomy.how_it_ended(connection, last),
-                "counted": await autonomy.counted(connection, last),
             }
     if policy is not None:
         approves, why_not = await autonomy.may_approve(connection, policy, assessment["verdict"])

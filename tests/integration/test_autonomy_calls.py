@@ -178,3 +178,69 @@ async def test_the_last_failure_a_policy_allows_ends_it_where_it_is_recorded_and
         )
         == 1
     )
+
+
+async def test_what_is_known_at_the_limit_ends_the_policy_whatever_is_not_known(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S2-2.5: no cost is negative, so a known subtotal at the limit is the limit
+    reached. Below it, a call of unknown cost hands the gate over and ends nothing."""
+    await on(calling, "a-1", cost_usd="0.01")
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+    await calling.invocations.record(invocation, said("server_error.jsonl"))
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE invocations SET provider_cost_usd = 0.02, estimated_cost_usd = NULL"
+        )
+    await calling.waited()
+    await calling.admitted(worker)  # in flight: of unknown cost
+
+    _, counted, would = await standing(calling)
+
+    assert counted["calls_of_unknown_cost"] == 1
+    assert would[0] is False and "at or over its limit" in would[1]
+
+
+async def test_a_failure_after_the_policy_ended_does_not_change_what_ended_it(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S2-2.6, S6-S2-2.7: the count kept with the event is as it was then; and a
+    policy whose hours had passed is ended by its hours, not by the failure that found it."""
+    await on(calling, "a-1", retries=1, hours="1")
+    worker = await calling.worker()
+    first = await calling.admitted(worker)
+    await calling.invocations.record(first, said("server_error.jsonl"))
+    [reached] = await calling.world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    assert (reached["limit"], reached["counted_when_it_ended"]["retries"]) == ("retries", 1)
+    async with calling.world.database.connection() as connection:
+        # Another call of that revision fails afterwards.
+        await connection.execute("UPDATE invocations SET autonomy_failure = false")
+        await autonomy.failed(connection, first)
+    assert (
+        len(
+            await calling.world.column(
+                "SELECT 1 FROM events WHERE event_type = 'autonomy.limit_reached'"
+            )
+        )
+        == 1
+    )
+
+    await on(calling, "a-2", revision="1:ended", retries=5, hours="1")
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE autonomy_policies SET deadline = clock_timestamp() WHERE state = 'on'"
+        )
+    await calling.waited()
+    late = await calling.admitted(worker)
+    await calling.invocations.record(late, said("server_error.jsonl"))
+
+    ended = await calling.world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached' ORDER BY sequence"
+    )
+    assert [(each["limit"], each["reached_by"]) for each in ended] == [
+        ("retries", str(first)),
+        ("hours", None),
+    ]

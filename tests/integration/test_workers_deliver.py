@@ -66,6 +66,8 @@ B1 = delivering(
 )
 DEMONSTRATED = delivering(demonstrated=True)
 VOUCHED = delivering(statement="B1 shows 120 for 100, which is AC1")
+# The Analyst's assessment: a statement and its verdict (S6-1.6).
+ASSESSED = delivering(statement="B1 shows 120 for 100, which is AC1", verdict="met")
 
 
 class Role:
@@ -220,7 +222,7 @@ async def test_a_feature_is_delivered_by_workers_and_a_persons_decisions_alone(
     an integration, or runs a pass of its own."""
     at, world = delivering_world, delivering_world.world
     await at.staff(
-        analyst=Role(You_propose_the_roadmap=[proposing(S1)], You_are_asked_to_assess=[VOUCHED]),
+        analyst=Role(You_propose_the_roadmap=[proposing(S1)], You_are_asked_to_assess=[ASSESSED]),
         verifier=Role(
             You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED],
             You_are_asked_to_vouch=[VOUCHED],
@@ -301,7 +303,9 @@ async def test_a_features_summary_says_what_its_calls_used_by_role_as_known_when
     Never shown as zero: what is not known is said to be unknown."""
     at, world = delivering_world, delivering_world.world
     await at.staff(
-        analyst=Metered(You_propose_the_roadmap=[proposing(S1)], You_are_asked_to_assess=[VOUCHED]),
+        analyst=Metered(
+            You_propose_the_roadmap=[proposing(S1)], You_are_asked_to_assess=[ASSESSED]
+        ),
         verifier=Metered(
             You_decide_how_a_user_story_is_shown=[B1, DEMONSTRATED],
             You_are_asked_to_vouch=[VOUCHED],

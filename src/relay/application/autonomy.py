@@ -37,16 +37,20 @@ class Bounds:
     findings: int | None = None
 
 
+async def lock_project(connection: Connection, project_id: str) -> None:
+    """The project's row before a policy's, by whoever takes both: an event written after
+    the policy is locked takes the project's row, and a decision on the policy holds it
+    already (S6-S2-1.5)."""
+    await connection.execute(
+        "SELECT 1 FROM projects WHERE project_id = %s FOR NO KEY UPDATE", (project_id,)
+    )
+
+
 async def in_force(
     connection: Connection, project_id: str, feature_id: str, *, lock: bool = False
 ) -> dict[str, Any] | None:
     if lock:
-        # The project's row before the policy's, by whoever takes both: an event written
-        # after the policy is locked takes the project's row, and a decision on the
-        # policy holds it already (S6-S2-1.5).
-        await connection.execute(
-            "SELECT 1 FROM projects WHERE project_id = %s FOR NO KEY UPDATE", (project_id,)
-        )
+        await lock_project(connection, project_id)
     return await (
         await connection.execute(
             "SELECT * FROM autonomy_policies WHERE project_id = %s AND feature_id = %s "
@@ -249,21 +253,41 @@ async def counted(connection: Connection, policy: Mapping[str, Any]) -> dict[str
 
 
 async def check_limits(
-    connection: Connection, project_id: str, feature_id: str, *, reached_by: str | None = None
+    connection: Connection,
+    project_id: str,
+    feature_id: str,
+    limit: str,
+    *,
+    reached_by: str | None = None,
 ) -> None:
-    """End the policy in force if its retries or its findings have reached their limit:
-    called in the transaction that records what may have reached it, and naming it
-    (S6-1.8). The feature is not stopped: its work goes on to the gate, and waits there
-    for the person."""
+    """Something has just happened that counts towards `limit` (`retries` or `findings`):
+    end the policy in force if that reaches it, naming what did, in the transaction that
+    records it (S6-1.8). The feature is not stopped: its work goes on to the gate, and
+    waits there for the person."""
     policy = await in_force(connection, project_id, feature_id, lock=True)
-    if policy is None:
-        return
+    if policy is not None:
+        await _settle(connection, policy, limit, reached_by)
+
+
+async def _settle(
+    connection: Connection, policy: Mapping[str, Any], limit: str, reached_by: str | None
+) -> bool:
+    """End a policy that has reached a limit, naming the limit that did: one already
+    reached before this event, its hours say, is what ended it, and this event is not
+    said to have (S6-S2-2.7). True if it is ended."""
+    late = await (
+        await connection.execute("SELECT clock_timestamp() >= %s AS late", (policy["deadline"],))
+    ).fetchone()
+    assert late is not None
+    if policy["deadline"] is not None and late["late"]:
+        await _reached(connection, policy, "hours", str(policy["hours_limit"]), None)
+        return True
     now = await counted(connection, policy)
-    for limit in ("retries", "findings"):
-        most = policy[f"{limit}_limit"]
-        if most is not None and now[limit] >= most:
-            await _reached(connection, policy, limit, now[limit], reached_by)
-            return
+    most = policy[f"{limit}_limit"]
+    if most is not None and now[limit] >= most:
+        await _reached(connection, policy, limit, now[limit], reached_by)
+        return True
+    return False
 
 
 async def finding_raised(
@@ -279,7 +303,7 @@ async def finding_raised(
         )
     ).fetchone()
     if of is not None:
-        await check_limits(connection, project_id, of["feature_id"], reached_by=finding)
+        await check_limits(connection, project_id, of["feature_id"], "findings", reached_by=finding)
 
 
 async def failed(connection: Connection, call: uuid.UUID) -> None:
@@ -305,23 +329,29 @@ async def failed(connection: Connection, call: uuid.UUID) -> None:
             (marked["autonomy_policy"],),
         )
     ).fetchone()
-    if of is None or of["retries_limit"] is None:
-        return
-    now = await counted(connection, of)
-    if now["retries"] >= of["retries_limit"]:
-        await _reached(connection, of, "retries", now["retries"], str(call))
+    if of is not None:
+        await _settle(connection, of, "retries", str(call))
 
 
 async def _reached(
     connection: Connection, policy: Mapping[str, Any], limit: str, count: Any, by: str | None
 ) -> None:
+    # What it had consumed, as it ended: kept with the event, since a call admitted under
+    # it may yet fail and be marked against it (S6-S2-2.6).
+    consumed = await counted(connection, policy)
     ended = await _end(connection, policy, "ended", f"limit reached: {limit}")
     await append_event(
         connection,
         policy["project_id"],
         "autonomy.limit_reached",
         subject_id=policy["feature_id"],
-        payload={"limit": limit, "count": count, "reached_by": by, **facts(ended)},
+        payload={
+            "limit": limit,
+            "count": count,
+            "reached_by": by,
+            "counted_when_it_ended": consumed,
+            **facts(ended),
+        },
     )
 
 
@@ -359,17 +389,19 @@ async def may_approve(
             await _reached(connection, policy, limit, now[limit], None)
             return False, f"{now[limit]} {limit} under this policy: its limit of {most} is reached"
     if policy["cost_limit_usd"] is not None:
+        if Decimal(now["cost_usd_known"]) >= policy["cost_limit_usd"]:
+            # What is known is at the limit already, whatever is not known: no cost is
+            # negative (S6-S2-2.5).
+            await _reached(connection, policy, "cost", now["cost_usd_known"], None)
+            return False, (
+                f"{now['cost_usd_known']} US dollars at API prices used under this policy, "
+                f"at or over its limit of {policy['cost_limit_usd']}"
+            )
         if now["calls_of_unknown_cost"]:
             # Not ended: a later report may make the cost known for the next gate.
             return False, (
                 "cost under this policy cannot be known: "
                 f"{now['calls_of_unknown_cost']} call(s) have no price, or have not ended"
-            )
-        if Decimal(now["cost_usd_known"]) >= policy["cost_limit_usd"]:
-            await _reached(connection, policy, "cost", now["cost_usd_known"], None)
-            return False, (
-                f"{now['cost_usd_known']} US dollars at API prices used under this policy, "
-                f"at or over its limit of {policy['cost_limit_usd']}"
             )
     return True, ""
 
@@ -408,4 +440,9 @@ async def how_it_ended(connection: Connection, policy: Mapping[str, Any]) -> dic
     if row is None:
         return None
     said = row["payload"]
-    return {"limit": said["limit"], "count": said["count"], "reached_by": said["reached_by"]}
+    return {
+        "limit": said["limit"],
+        "count": said["count"],
+        "reached_by": said["reached_by"],
+        "counted_when_it_ended": said.get("counted_when_it_ended"),
+    }
