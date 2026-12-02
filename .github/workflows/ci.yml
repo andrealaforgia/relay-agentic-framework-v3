@@ -13,8 +13,12 @@ on:
 permissions:
   contents: read
 
+# On main every push is checked, each by its own run: with one group for the branch,
+# GitHub keeps only the newest run that is waiting and cancels the others, and a commit
+# pushed while another was being checked was never checked itself. Elsewhere a new push
+# replaces the run before it.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # The tests are run in parts, side by side, each with its own PostgreSQL and Redis. As
