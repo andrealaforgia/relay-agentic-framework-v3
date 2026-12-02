@@ -284,9 +284,9 @@ async def record(
         await connection.execute(
             "INSERT INTO ingestion_runs (run_id, project_id, state, root, commit_hash, branch, "
             "tree, on_trunk, include_dirty, configuration, configuration_hash, "
-            "classifier_version, inventory_digest, effort, generated_at) VALUES (%s, %s, "
-            "'inventoried', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-            "date_trunc('second', clock_timestamp()))",
+            "classifier_version, inventory_digest, effort, generated_at, projection_format) VALUES "
+            "(%s, %s, 'inventoried', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "date_trunc('second', clock_timestamp()), 2)",
             (
                 run, source.project, str(source.root), head.commit, head.branch, head.tree,
                 source.on_trunk, asked.include_dirty, Jsonb(configuration), _hash(configuration),

@@ -58,7 +58,15 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
     kinds = Counter(each["kind"] or "unknown" for each in rows)
     languages = Counter(each["language"] for each in rows if each["language"])
     identity = str(run["run_id"])
-    generated = run["generated_at"].astimezone(UTC).isoformat()
+    # Runs recorded before projections had a format rendered an instant as the session
+    # gave it. What was published for them is made again as it was; a run of format 2
+    # or later says every instant in UTC (I-2-B1.7, I-2-B2.2).
+    in_utc = (run.get("projection_format") or 1) >= 2
+
+    def instant(at: Any) -> str:
+        return str((at.astimezone(UTC) if in_utc else at).isoformat())
+
+    generated = instant(run["generated_at"])
     configuration = run["configuration"]
     head = (
         f"# Written by Relay Ingest. Run {identity}.\n"
@@ -218,7 +226,7 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
             "## Forgotten",
             "",
             (
-                f"The bytes this run kept were removed on {run['forgotten_at'].astimezone(UTC).isoformat()}. "
+                f"The bytes this run kept were removed on {instant(run['forgotten_at'])}. "
                 f"The content of {len(gone)} path(s) can no longer be reproduced:"
             ),
             "",

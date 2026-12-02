@@ -172,7 +172,7 @@ async def _claims(
             return ended(2, "refused", "`relay ingest claims propose FILE` takes one file")
         try:
             # No more of it is read than a proposal may be, and one byte (I-2-B1.10).
-            with open(words[1], "rb") as handed:  # noqa: ASYNC230, PTH123 - one bounded read
+            with open(words[1], "rb") as handed:  # noqa: ASYNC230 - one bounded read
                 data = handed.read(claims.LARGEST_PROPOSAL + 1)
         except OSError as cannot:
             return ended(2, "refused", f"{words[1]} could not be read: {cannot.strerror}")
@@ -182,7 +182,7 @@ async def _claims(
         found = await runs.read(pool, receipt["run"])
         note = None
         if found is not None:
-            note = await _write_claims(pool, found)
+            note = (await _write_claims(pool, found))["note"]
         if not asked.json:
             again = (
                 " (handed in before: this is the receipt it had then)"
@@ -224,7 +224,7 @@ async def _claims(
         if of is None:
             return ended(2, "refused", f"{project} has no claim {words[1]}")
         everything = claims.shown(await claims.read(pool, str(of["run_id"])))
-        one = next(each for each in everything if each["claim"] == words[1])
+        one = next(each for each in everything if each["claim"] == str(uuid.UUID(words[1])))
         related = [
             each for each in everything
             if each["claim"] in {relation["claim"] for relation in one["relations"]}
@@ -244,17 +244,26 @@ async def _claims(
     if doing == "claims" and what == "publish":
         whole = await runs.read(pool, run)
         assert whole is not None
-        note = await _write_claims(pool, whole)
+        # What is said is of the revision the publisher had under its lock, and of
+        # whether its file is in place: not of anything read before (I-2-B2.5).
+        outcome = await _write_claims(pool, whole)
+        revision, note = outcome["claims_revision"], outcome["note"]
         message = note or (
-            f"claims revision {found['claims_revision']} of run {run} is at "
-            f".relay/ingest/runs/{run}/claims.md"
-            if found["claims_revision"]
+            f"claims revision {revision} of run {run} is at .relay/ingest/runs/{run}/claims.md"
+            if revision
             else f"run {run} has no claims: nothing was written"
         )
         if not asked.json:
             print(message)
-        return ended(0, "published", None, run=run, claims_revision=found["claims_revision"],
-                     warnings=[note] if note else [])  # fmt: skip
+        return ended(
+            0,
+            "published" if outcome["in_place"] else "not_written",
+            None,
+            run=run,
+            claims_revision=revision,
+            in_place=outcome["in_place"],
+            warnings=[note] if note else [],
+        )
     if doing == "proposals":
         receipts = [each["receipt"] for each in found["proposals"]]
         if not asked.json:
@@ -295,19 +304,20 @@ async def _claims(
     )
 
 
-async def _write_claims(pool: Pool, run: dict[str, Any]) -> str | None:
+async def _write_claims(pool: Pool, run: dict[str, Any]) -> dict[str, Any]:
     """Write a run's claims into its checkout, if the directory at the run's path is still
-    that project's checkout. What to tell the person if it was not written, or left."""
+    that project's checkout. The publisher's own account of what it did."""
     root = Path(run["root"])
     try:
         here = runs.Asked(root, project=run["project_id"], at_this_commit=True)
         source = await runs.source_of(pool, here)
     except runs.Refused as refused:
-        return (
+        note = (
             f"claims.md was not written: {refused}. The claims are recorded; `relay ingest "
             "claims publish` writes them once the checkout is there"
         )
-    return await claims.publish(pool, str(run["run_id"]), source.root, source.identity)
+        return {"claims_revision": run["claims_revision"], "in_place": False, "note": note}
+    return await claims.published(pool, str(run["run_id"]), source.root, source.identity)
 
 
 async def run(
@@ -323,7 +333,9 @@ async def run(
                 )
             )
         elif message:
-            print(f"relay: {message}" if code else message, file=sys.stderr if code else sys.stdout)
+            # One line, whatever of an author's text the message quotes (I-2-B2.6).
+            shown = claims._plain(message)
+            print(f"relay: {shown}" if code else shown, file=sys.stderr if code else sys.stdout)
         return code
 
     words = list(asked.words)

@@ -100,7 +100,7 @@ SHIPPED = {
     "0052_policies_of_cancelled_features.sql": "b043e0973051700ec64d4cbbbc3bd7f37b7cbf75b50109f00c5bd9aaad481f32",
     "0053_capture_sessions.sql": "4abb91c1a43f44d8823d2b7e3f6cd07a721457fe64dc27dbd260c1f38567e315",
     "0054_ingestion.sql": "a251279583a1bfa20aea92e91888cd85fde5016a7732ddd716ba3d269f1ce1ee",
-    "0055_ingest_claims.sql": "5a1114955c2be5e44c4e3ce2ed3e398a5b5d31b6b594148dfcab8445a3ab5000",
+    "0055_ingest_claims.sql": "e5a6c490aaeaaab4c224a93330109f48b925fdc052c3bcec9e7b4152b792fafa",
 }
 
 

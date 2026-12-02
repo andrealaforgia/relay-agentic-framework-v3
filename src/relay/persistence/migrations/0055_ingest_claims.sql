@@ -6,6 +6,11 @@
 -- recorded when the revision is made and before any file is written.
 ALTER TABLE ingestion_runs ADD COLUMN claims_revision integer NOT NULL DEFAULT 0;
 
+-- How a run's projections are rendered. 1: as runs were before this, an instant as the
+-- session gave it. 2: every instant in UTC. A run keeps the format it was recorded
+-- with, so that what was published for it can be made again byte for byte.
+ALTER TABLE ingestion_runs ADD COLUMN projection_format integer NOT NULL DEFAULT 1;
+
 CREATE TABLE ingest_proposals (
     proposal_id  uuid PRIMARY KEY,
     run_id       uuid NOT NULL REFERENCES ingestion_runs,

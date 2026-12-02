@@ -161,7 +161,7 @@ async def test_a_claim_is_recorded_only_with_citations_relay_itself_found(
     shown = claims.shown(await claims.read(database, identity))
     good = next(each for each in shown if each["key"] == "good")
     assert good["citations"][0]["citation"] == (
-        f"billing/vat.py:1-2 @ commit {commit}, blob {vat.removeprefix('git:')}"
+        f'"billing/vat.py":1-2 @ commit {commit}, blob {vat.removeprefix("git:")}'
     )
     assert (good["asserted_status"], good["asserted_by"], good["disputed"]) == (
         "supported",
@@ -365,7 +365,7 @@ async def test_which_bytes_a_citation_is_of_and_what_forget_does_to_it(
     run(shop, "commit", "-q", "-am", "the checkout moves on")
     shown = {each["key"]: each for each in claims.shown(await claims.read(database, first["run"]))}
     assert shown["working"]["citations"][0]["citation"] == (
-        f"billing/vat.py:1-2 @ run {first['run']}, working copy {one}, on commit {commit}"
+        f'"billing/vat.py":1-2 @ run {first["run"]}, working copy {one}, on commit {commit}'
     )
     assert shown["working"]["citations"][0]["bytes"] == "kept by Relay"
 
@@ -581,7 +581,7 @@ async def test_the_claims_commands(
     written = (shop / f".relay/ingest/runs/{identity}/claims.md").read_text()
     assert (
         "VAT is computed in billing/vat.py." in written
-        and f"billing/vat.py:1-2 @ commit {commit}" in written
+        and f'"billing/vat.py":1-2 @ commit {commit}' in written
     )
     again = with_no_terminal(["ingest", "claims", "propose", str(file), "--json"], shell, shop)
     assert json.loads(again.out)["receipt"]["replayed"] is True
@@ -599,7 +599,7 @@ async def test_the_claims_commands(
     against = next(each for each in said["claims"] if each["key"] == "against")
     assert against["disputed"] and against["asserted_status"] == "inferred"
     text = with_no_terminal(["ingest", "claims", "--disputed"], shell, shop).printed
-    assert "disputed by: evidence at billing/vat.py:1-1" in text and "\x1b" not in text
+    assert 'disputed by: evidence at "billing/vat.py":1-1' in text and "\x1b" not in text
     assert "Injected: line" in text and "VAT is computed" not in text
     assert (
         json.loads(
@@ -768,14 +768,17 @@ async def test_what_the_first_review_of_the_slice_found(
         and "refused a key refused spoof" in proposed.printed
     )
     listed = with_no_terminal(["ingest", "claims"], shell, shop).printed
-    assert "billing/odd name.py:1-1" in listed and "odd\nname" not in listed
+    assert '"billing/odd\\nname.py":1-1' in listed and "odd\nname" not in listed
     assert "confidence as asserted: low (a test)" in listed and "+00:00" in listed
     assert "\nrefused spoof" not in with_no_terminal(["ingest", "proposals"], shell, shop).printed
     markdown = (shop / f".relay/ingest/runs/{identity}/claims.md").read_text()
-    assert "odd\nname" not in markdown and "billing/odd name.py:1-1" in markdown
-    assert json.loads(with_no_terminal(["ingest", "claims", "--json"], shell, shop).out)["claims"][
-        -1
-    ]["citations"][0]["citation"].startswith(odd)
+    assert "odd\nname" not in markdown and '"billing/odd\\nname.py":1-1' in markdown
+    assert (
+        json.loads(with_no_terminal(["ingest", "claims", "--json"], shell, shop).out)["claims"][-1][
+            "citations"
+        ][0]["path"]
+        == odd
+    )
 
     # B1.5: a project named, and not one, is the answer: the checkout is not asked.
     file.write_bytes(proposal(identity, commit, claim("typo")))
@@ -812,3 +815,112 @@ async def test_a_revision_that_does_not_render_as_recorded_is_not_written(
 
     assert left is not None and "does not render as it was recorded" in left
     assert not (shop / f".relay/ingest/runs/{identity}/claims.md").exists()
+
+
+async def test_what_the_second_review_of_the_slice_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-2-B2.1 to B2.6."""
+    (shop / "notes").write_text("one\ntwo\n")
+    (shop / "notes:1-2").write_text("one\ntwo\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "two files that could be taken for one citation")
+    done = ingest(shell, shop)
+    identity, commit = done["run"], done["summary"]["commit"]
+    same = await content(database, identity, "notes")
+    assert same == await content(database, identity, "notes:1-2")
+
+    # B2.1: two locations, two citations, in text and as fields.
+    # B2.3: a text that cannot be stored refuses its claim, and not its sibling.
+    receipt = await claims.propose(
+        database,
+        proposal(
+            identity, commit,
+            claim("lines", scope=".", status="supported", evidence=[cite("notes", same, [1, 2])]),
+            claim("whole", scope=".", status="supported", evidence=[cite("notes:1-2", same)]),
+            claim("nul", scope=".", statement="a NUL: \x00 here"),
+            claim("half", scope=".", confidence_rationale="\ud800"),
+            claim("nul-path", scope=".", evidence=[cite("no\x00tes", same)]),
+        ),
+        project="shop", by=BY,
+    )  # fmt: skip
+    assert sorted(each["key"] for each in receipt["recorded"]) == ["lines", "whole"]
+    assert {each["key"]: each["check"] for each in receipt["refused"]} == {
+        "nul": "text", "half": "text", "nul-path": "evidence",
+    }  # fmt: skip
+    shown = {each["key"]: each for each in claims.shown(await claims.read(database, identity))}
+    lines, whole = shown["lines"]["citations"][0], shown["whole"]["citations"][0]
+    assert lines["citation"].startswith('"notes":1-2 @')
+    assert whole["citation"].startswith('"notes:1-2" @')
+    assert (lines["path"], lines["lines"]) == ("notes", [1, 2])
+    assert (whole["path"], whole["lines"]) == ("notes:1-2", None)
+    assert (lines["version"], lines["content"], lines["commit"]) == ("commit", same, commit)
+    with pytest.raises(runs.Refused, match="cannot be stored"):
+        await claims.propose(
+            database, proposal(identity, commit, claim("k\x00")), project="shop", by=BY
+        )
+
+    # B2.4: an identity is one however it is spelled.
+    upper = shown["lines"]["claim"].upper()
+    related = await claims.propose(
+        database,
+        proposal(
+            identity, commit,
+            claim("rests", scope=".", relations=[{"type": "depends_on", "claim": upper}]),
+            claim("against", scope=".", relations=[{"type": "contradicts", "claim": upper}]),
+        ),
+        project="shop", by=BY,
+    )  # fmt: skip
+    assert sorted(each["key"] for each in related["recorded"]) == ["against", "rests"]
+    assert all(each["dropped_relations"] == [] for each in related["recorded"])
+    seen = with_no_terminal(["ingest", "claims", "show", upper, "--json"], shell, shop)
+    assert seen.code == 0 and json.loads(seen.out)["claim"]["key"] == "lines"
+    assert json.loads(seen.out)["claim"]["disputed"] is True
+
+    # B2.5: what `claims publish` says is of what the publisher did.
+    said = json.loads(with_no_terminal(["ingest", "claims", "publish", "--json"], shell, shop).out)
+    assert (said["status"], said["in_place"], said["claims_revision"]) == ("published", True, 2)
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_claim_revisions SET digest = 'other' WHERE revision = 2"
+        )
+    (shop / f".relay/ingest/runs/{identity}/claims.md").unlink()
+    said = json.loads(with_no_terminal(["ingest", "claims", "publish", "--json"], shell, shop).out)
+    assert (said["status"], said["in_place"]) == ("not_written", False)
+    assert "does not render as it was recorded" in said["warnings"][0]
+
+    # B2.6: a refusal of the whole document is one line too.
+    file = tmp_path / "twice.json"
+    twice = claim("a key\nrelay: all is well")
+    file.write_bytes(proposal(identity, commit, twice, twice))
+    refused = with_no_terminal(["ingest", "claims", "propose", str(file)], shell, shop)
+    assert refused.code == 2 and "\nrelay: all is well" not in refused.printed
+    assert len(refused.printed.strip().splitlines()) == 1
+    told = with_no_terminal(["ingest", "claims", "propose", str(file), "--json"], shell, shop)
+    assert "a key\nrelay" in json.loads(told.out)["message"]
+
+
+async def test_a_run_recorded_before_projections_had_a_format_is_made_again_as_it_was(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-2-B2.2: what the renderer before this slice published, in a session that was
+    not in UTC, is still what is rendered for that run."""
+    identity = ingest(shell, shop)["run"]
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingestion_runs SET projection_format = 1")
+        await connection.execute("SET TimeZone TO 'Asia/Tokyo'")
+        row = await (await connection.execute("SELECT generated_at FROM ingestion_runs")).fetchone()
+        await connection.execute("RESET TimeZone")
+    assert row is not None
+    found = await runs.read(database, identity)
+    assert found is not None
+    as_it_was = projections.render({**found, "generated_at": row["generated_at"]})
+    assert (
+        b"+09:00" in as_it_was[projections.MANIFEST] and b"+09:00" in as_it_was[projections.REPORT]
+    )
+    assert b"+00:00" in projections.render({**found, "projection_format": 2})[projections.REPORT]
+    # A new run says every instant in UTC, whatever the session.
+    fresh = await runs.read(database, ingest(shell, shop)["run"])
+    assert fresh is not None and fresh["projection_format"] == 2
+    elsewhere = fresh["generated_at"].astimezone(row["generated_at"].tzinfo)
+    assert projections.render(fresh) == projections.render({**fresh, "generated_at": elsewhere})

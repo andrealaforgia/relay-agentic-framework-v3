@@ -63,6 +63,28 @@ def _utc(at: datetime) -> str:
     return at.astimezone(UTC).isoformat()
 
 
+def _can_store(value: Any) -> bool:
+    """Whether every text in what an author wrote can be kept: PostgreSQL keeps neither
+    a NUL nor a lone surrogate, and one such text must not lose a whole proposal
+    (I-2-B2.3)."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return "\x00" not in value
+    if isinstance(value, dict):
+        return all(_can_store(key) and _can_store(each) for key, each in value.items())
+    if isinstance(value, list):
+        return all(_can_store(each) for each in value)
+    return True
+
+
+def _storable(text: str) -> str:
+    """A reason as it can be kept, whatever of an author's text it quotes."""
+    return text.replace("\x00", "\\0").encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _plain(text: str) -> str:
     """Text an author wrote, on one line and with nothing a terminal or a page would obey."""
     return " ".join("".join(each if each.isprintable() else " " for each in text).split())
@@ -84,7 +106,7 @@ class Decision:
 
     def refuse(self, failed: str, reason: str) -> None:
         if self.refused is None:
-            self.refused = (failed, reason)
+            self.refused = (failed, _storable(reason))
 
 
 def parse(data: bytes) -> dict[str, Any]:
@@ -107,6 +129,8 @@ def parse(data: bytes) -> dict[str, Any]:
     keys = [each.get("key") for each in claims]
     if not all(isinstance(each, str) and each and len(each) <= 100 for each in keys):
         raise Refused('every claim has a "key", a short text')
+    if not _can_store(keys):
+        raise Refused("a key holds a character that cannot be stored")
     if len(set(keys)) != len(keys):
         twice = sorted({each for each in keys if keys.count(each) > 1})
         raise Refused(f"a key is used once in a proposal, and these are not: {', '.join(twice)}")
@@ -227,6 +251,10 @@ async def _content(connection: Connection, run: dict[str, Any], row: dict[str, A
 def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> None:
     """The checks of a claim that need nothing read."""
     said, scopes = decision.said, tuple(run["configuration"]["scopes"])
+    if not _can_store(said):
+        return decision.refuse(
+            "text", "it holds a character that cannot be stored: a NUL, or half of a pair"
+        )
     statement = said.get("statement")
     if said.get("kind") not in KINDS:
         return decision.refuse("kind", f'"kind" is one of {", ".join(KINDS)}')
@@ -285,6 +313,14 @@ def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> No
             )
         if by_key == decision.key:
             return decision.refuse("relations", "a claim is not related to itself")
+        if by_claim is not None:
+            # An identity is one however it is spelled; a key is as it is written
+            # (I-2-B2.4).
+            try:
+                by_claim = str(uuid.UUID(by_claim))
+                relation = {**relation, "claim": by_claim}
+            except ValueError:
+                pass
         if by_claim is not None and by_claim not in known:
             # The same rule for a target named either way: what rests on a claim that is
             # not there is refused, and any other relation to it is dropped (I-2-B1.2).
@@ -656,8 +692,11 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
 
 
 def citation(run: dict[str, Any], evidence: dict[str, Any]) -> str:
-    """Which bytes Relay checked, in full (I-2.1)."""
-    where = evidence["path"] + (
+    """Which bytes Relay checked, in full (I-2.1). The path is quoted as JSON quotes it,
+    and the lines stand outside the quotes: a file named `notes:1-2` cited whole and
+    lines 1 to 2 of `notes` are told apart, and so is any character a name may hold
+    (I-2-B2.1)."""
+    where = json.dumps(evidence["path"], ensure_ascii=False) + (
         ""
         if evidence["first_line"] is None
         else f":{evidence['first_line']}-{evidence['last_line']}"
@@ -707,6 +746,15 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 "citations": [
                     {
                         "citation": citation(found, each),
+                        # The same, as it is stored: nothing has to be read out of text.
+                        "path": each["path"],
+                        "lines": None
+                        if each["first_line"] is None
+                        else [each["first_line"], each["last_line"]],
+                        "version": each["version"],
+                        "content": each["content"],
+                        "run": str(found["run_id"]),
+                        "commit": found["commit_hash"],
                         "relationship": each["relationship"],
                         "rationale": each["rationale"],
                         "citations_checked_at": _utc(each["checked_at"]),
@@ -835,16 +883,20 @@ async def read(pool: Pool, run: str) -> dict[str, Any]:
             await connection.execute("ROLLBACK")
 
 
-async def publish(
+async def published(
     pool: Pool, run: str, root: Path, identity: tuple[int, int] | None = None
-) -> str | None:
+) -> dict[str, Any]:
     """Write the run's current claims revision to `claims.md` in its own directory. Under
     the project's lock, and decided there: only the current revision is written, only
     over nothing or over a revision Relay made, whether or not that one's writing was
-    ever acknowledged (I-2-R2.5, I-2-R3.2). Returns what to tell the person, or None."""
+    ever acknowledged (I-2-R2.5, I-2-R3.2).
+
+    What it returns is of the revision it had under the lock, and of nothing read
+    before: the revision, whether the file there is now that revision, and what to tell
+    the person where it is not (I-2-B2.5)."""
     found = await read(pool, run)
     if found["claims_revision"] == 0:
-        return None
+        return {"claims_revision": 0, "in_place": False, "note": None}
     try:
         place = projections.Place(root, identity)
     except projections.Boundary as refused:
@@ -864,9 +916,22 @@ async def publish(
             if projections.digest(text) != now["revisions"][-1]["digest"]:
                 # What would be written is not what this revision was recorded as: it
                 # is not written, since a later writer could not know it for Relay's.
-                return (
+                note = (
                     f".relay/ingest/runs/{run}/{CLAIMS} was not written: revision "
                     f"{now['claims_revision']} does not render as it was recorded"
                 )
+                return {"claims_revision": now["claims_revision"], "in_place": False, "note": note}
             left = projections.advance(mine, CLAIMS, text, ours)
-    return f".relay/ingest/runs/{run}/{left}" if left else None
+    return {
+        "claims_revision": now["claims_revision"],
+        "in_place": left is None,
+        "note": f".relay/ingest/runs/{run}/{left}" if left else None,
+    }
+
+
+async def publish(
+    pool: Pool, run: str, root: Path, identity: tuple[int, int] | None = None
+) -> str | None:
+    """The same, for a caller that wants only what to tell the person, if anything."""
+    note: str | None = (await published(pool, run, root, identity))["note"]
+    return note
