@@ -121,3 +121,14 @@ def test_an_origin_is_taken_as_a_browser_writes_it_and_both_checks_use_that(  # 
     assert plain.origin == "http://127.0.0.1"
     assert reached(plain, "127.0.0.1", {"host": "127.0.0.1"}) is None
     assert login(plain, {"origin": "http://127.0.0.1"}, TOKEN)
+
+
+def test_where_relay_listens_is_the_operators_bind_and_never_the_public_name() -> None:
+    """S7-S1-3.1, S7-S1-3.5."""
+    unset = serving(public_origin="https://Relay.Example:443", token=TOKEN)
+    chosen = serving(public_origin="https://relay.example", token=TOKEN, bind="10.0.0.5")
+    assert (unset.host, chosen.host) == ("127.0.0.1", "10.0.0.5")
+    assert unset.origin == chosen.origin == "https://relay.example"
+    spelt_out = serving(bind="0:0:0:0:0:0:0:1")
+    assert (spelt_out.host, spelt_out.origin) == ("::1", "http://[::1]:8787")
+    assert reached(spelt_out, "::1", {"host": "[::1]:8787"}) is None

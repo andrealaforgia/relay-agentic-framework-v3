@@ -100,7 +100,10 @@ _ATTRIBUTED = """
 SELECT e.sequence, e.event_type, e.subject_id, e.recorded_at, e.payload,
        coalesce(v.worker_id::text,
                 nullif(split_part(e.payload->>'worker', '@', 2), ''),
-                e.payload->>'worker', e.payload->>'worker_id') AS worker,
+                e.payload->>'worker', e.payload->>'worker_id',
+                -- Who reclaimed a delivery, and not who had it before (S7-S1-3.4).
+                CASE WHEN e.event_type = 'delivery.reclaimed' THEN e.payload->>'consumer' END
+               ) AS worker,
        coalesce(v.role, a.role,
                 CASE WHEN e.event_type LIKE 'review.%%' THEN e.payload->>'role' END) AS role,
        v.provider, v.model AS requested_model, v.agent_name AS agent,
@@ -164,7 +167,8 @@ _MATCHING = (
 # it: a limit a policy reached, a budget used up.
 _RELAYS_OWN = ("autonomy.limit_reached", "budget.exhausted", "budget.available")
 # Events written by the worker they name.
-_ITS_WORKERS = ("delivery.dead_lettered",)
+# Events written by the worker they name, and under which name.
+_ITS_WORKERS = {"delivery.dead_lettered": "worker", "delivery.reclaimed": "consumer"}
 
 
 def _actor(event_type: str, payload: Mapping[str, Any]) -> str:
@@ -175,8 +179,9 @@ def _actor(event_type: str, payload: Mapping[str, Any]) -> str:
     worker that has gone. Who set a policy is not who reached its limit."""
     if event_type in _RELAYS_OWN:
         return "relay"
-    if event_type in _ITS_WORKERS and isinstance(payload.get("worker"), str):
-        return f"worker {payload['worker']}"
+    named = payload.get(_ITS_WORKERS.get(event_type, ""))
+    if isinstance(named, str):
+        return f"worker {named}"
     if event_type == "review.submitted" and isinstance(payload.get("role"), str):
         return str(payload["role"])
     for name in ("by", "asked_by"):
@@ -288,6 +293,8 @@ async def ledger_choices(connection: Any, project_id: str) -> dict[str, list[str
             "UNION SELECT 'worker', coalesce(nullif(split_part(payload->>'worker', '@', 2), ''), "
             "payload->>'worker', payload->>'worker_id') FROM events WHERE project_id = %(p)s "
             "AND (payload ? 'worker' OR payload ? 'worker_id') "
+            "UNION SELECT 'worker', payload->>'consumer' FROM events WHERE project_id = %(p)s "
+            "AND event_type = 'delivery.reclaimed' "
             "UNION SELECT 'provider', provider FROM invocations WHERE project_id = %(p)s "
             "UNION SELECT 'agent', agent_name FROM invocations WHERE project_id = %(p)s "
             "ORDER BY 1, 2",
@@ -365,6 +372,13 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
         "EXISTS (SELECT 1 FROM finding_verifications v JOIN integration_intents i "
         "ON i.cycle_id = v.cycle_id AND i.state = 'integrated' "
         "WHERE v.finding_id = f.finding_id) AS verified_on_trunk, "
+        # On the candidate under review now, the behaviour's latest: a fix verified on an
+        # earlier candidate says nothing of this one, which the finding may block
+        # (S7-S1-3.2).
+        "EXISTS (SELECT 1 FROM finding_verifications v WHERE v.finding_id = f.finding_id "
+        "AND v.cycle_id = (SELECT c.cycle_id FROM review_cycles c WHERE c.project_id = "
+        "f.project_id AND c.behaviour_id = f.behaviour_id ORDER BY c.created_at DESC LIMIT 1)) "
+        "AS verified_on_latest, "
         "EXISTS (SELECT 1 FROM finding_verifications v WHERE v.finding_id = f.finding_id) "
         "AS verified FROM findings f WHERE f.project_id = %s ORDER BY f.behaviour_id, f.finding_id",
         project_id,
@@ -507,8 +521,11 @@ def _evidence(
                 "status": (
                     "verified fixed on the integrated candidate"
                     if each["verified_on_trunk"]
-                    else "verified fixed on a candidate not yet on the trunk"
-                    if each["verified"]
+                    else "verified fixed on the candidate under review"
+                    if each["verified_on_latest"]
+                    else f"{each['status']} on the candidate under review (its fix was "
+                    "verified on an earlier candidate, which is history)"
+                    if each["verified"] and each["status"] == "open"
                     else each["status"]
                 ),
                 # What the reviewer wrote, as written.
@@ -602,7 +619,11 @@ async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any]
                 },
                 "costs": (
                     {
+                        # Ended, in flight, and of unknown end, each as the account froze
+                        # them: three counts, not one (S7-S1-3.6).
                         "calls": costs.get("calls"),
+                        "calls_in_flight": costs.get("calls_in_flight"),
+                        "calls_whose_end_is_not_known": costs.get("calls_whose_end_is_not_known"),
                         "known": (costs.get("cost_by_the_budgets_rule") or {}).get(
                             "cost_usd_known"
                         ),
@@ -659,8 +680,11 @@ def _gate(
         )
     elif gate["a_policy_was_asked"]:
         whose = f"waiting for you: the policy did not decide it ({gate['why_not']})"
-    elif policy is not None:
+    elif policy is not None and gate.get("kind", "story") == "story":
         whose = "waiting for you: it was open before the policy was set"
+    elif policy is not None:
+        # A policy approves story gates and no others (S7-S1-3.3).
+        whose = "waiting for you: an autonomy policy does not decide a gate of this kind"
     else:
         whose = "waiting for you"
     return {

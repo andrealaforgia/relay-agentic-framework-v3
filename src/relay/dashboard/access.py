@@ -102,7 +102,9 @@ def settle(
     """The way this dashboard is served, or why it will not be."""
     host = bind or "127.0.0.1"
     try:
-        ipaddress.ip_address(host)
+        # As the address is canonically written: what a browser's own spelling of it is
+        # compared with (S7-S1-3.5).
+        host = str(ipaddress.ip_address(host))
     except ValueError:
         raise CannotServe(f"--bind is an address, and {host!r} is not one") from None
     for each in trusted_proxies:
@@ -131,9 +133,11 @@ def settle(
             public_port = parts.port
         except ValueError:
             raise CannotServe("--public-origin has a port that is not one") from None
-        host = (parts.hostname or "").lower()
-        host = f"[{host}]" if ":" in host else host
-        public_origin = f"https://{host}" + (
+        # The public name, which is not where Relay listens: that is `host`, the
+        # operator's bind, and is left as it is (S7-S1-3.1).
+        named = (parts.hostname or "").lower()
+        named = f"[{named}]" if ":" in named else named
+        public_origin = f"https://{named}" + (
             "" if public_port in (None, 443) else f":{public_port}"
         )
     if (public_origin is not None or require_token) and (
