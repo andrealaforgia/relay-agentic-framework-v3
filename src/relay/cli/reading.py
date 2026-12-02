@@ -453,7 +453,8 @@ async def gate(pool: Pool, project_id: str, gate_id: str) -> dict[str, Any] | No
                 "SELECT payload->>'by' AS by, recorded_at FROM events WHERE project_id = %s "
                 "AND event_type LIKE 'gate.%%' AND payload->>'gate_id' = %s "
                 "ORDER BY sequence DESC LIMIT 1",
-                (project_id, gate_id),
+                # By the identity as it is kept, however it was typed (S6-S2-3.3).
+                (project_id, str(found["gate_id"])),
             )
         ).fetchone()
     return {
@@ -464,8 +465,17 @@ async def gate(pool: Pool, project_id: str, gate_id: str) -> dict[str, Any] | No
         "state": found["state"],
         "outcome": found["outcome"],
         "opened_at": found["opened_at"].isoformat(),
-        "decided_by": decided["by"] if decided else None,
-        "decided_at": decided["recorded_at"].isoformat() if decided else None,
+        # What the gate itself keeps of its decision, where it keeps it: the time is the
+        # decision's own, by the database's clock. For a gate decided before it kept
+        # them, the ledger's event (S6-S2-3.3).
+        "decided_by": found["decided_by"] or (decided["by"] if decided else None),
+        "decided_at": (
+            found["decided_at"].isoformat()
+            if found["decided_at"]
+            else decided["recorded_at"].isoformat()
+            if decided and found["state"] != "open"
+            else None
+        ),
         "policy_revision": found["policy_revision"],
         "manifest_digest": found["manifest_digest"],
         "manifest": found["manifest"],

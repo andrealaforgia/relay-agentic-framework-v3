@@ -21,6 +21,10 @@ AUTONOMY = "relay/autonomy"
 GAVE_NOTHING = ("rejected", "errored", "throttled")
 
 
+# The longest a policy may run: ten years, well within what a time can hold (S6-S2-3.4).
+MOST_HOURS = 87600
+
+
 class AutonomyRefused(ValueError):
     """A policy that cannot be: said before anything is changed."""
 
@@ -101,8 +105,10 @@ async def turn_on(
     had left is not carried over. The caller holds the feature's lock."""
     if bounds.stories <= 0:
         raise AutonomyRefused("a policy approves at least one story: --stories N, above nought")
-    if bounds.hours is not None and not (bounds.hours.is_finite() and bounds.hours > 0):
-        raise AutonomyRefused("--hours is a number above nought")
+    if bounds.hours is not None and not (
+        bounds.hours.is_finite() and 0 < bounds.hours <= MOST_HOURS
+    ):
+        raise AutonomyRefused(f"--hours is a number above nought, and at most {MOST_HOURS}")
     if bounds.cost_usd is not None and not (bounds.cost_usd.is_finite() and bounds.cost_usd >= 0):
         raise AutonomyRefused("--cost is a number of US dollars, not negative")
     if any(each is not None and each < 0 for each in (bounds.retries, bounds.findings)):
@@ -112,6 +118,10 @@ async def turn_on(
     ):
         raise AutonomyRefused("that is more than a policy can hold")
     before = await in_force(connection, project_id, feature_id, lock=True)
+    if before is not None and await _settle(connection, before, None, None):
+        # Its hours had passed, or its cost was at its limit: it ended of that, and the
+        # ledger says so, before the one that follows it is set (S6-S2-3.2).
+        before = None
     if before is not None:
         await connection.execute(
             "UPDATE autonomy_policies SET state = 'off', ended_at = clock_timestamp(), "
@@ -159,6 +169,9 @@ async def turn_off(
     policy = await in_force(connection, project_id, feature_id, lock=True)
     if policy is None:
         return None
+    if await _settle(connection, policy, None, None):
+        # Over already, of a limit: said as that, and there is nothing left to turn off.
+        return await latest(connection, project_id, feature_id)
     off = await _end(connection, policy, "off", "turned off")
     await append_event(
         connection,
@@ -270,7 +283,7 @@ async def check_limits(
 
 
 async def _settle(
-    connection: Connection, policy: Mapping[str, Any], limit: str, reached_by: str | None
+    connection: Connection, policy: Mapping[str, Any], limit: str | None, reached_by: str | None
 ) -> bool:
     """End a policy that has reached a limit, naming the limit that did: one already
     reached before this event, its hours say, is what ended it, and this event is not
@@ -283,11 +296,49 @@ async def _settle(
         await _reached(connection, policy, "hours", str(policy["hours_limit"]), None)
         return True
     now = await counted(connection, policy)
-    most = policy[f"{limit}_limit"]
-    if most is not None and now[limit] >= most:
-        await _reached(connection, policy, limit, now[limit], reached_by)
+    if policy["cost_limit_usd"] is not None and (
+        Decimal(now["cost_usd_known"]) >= policy["cost_limit_usd"]
+    ):
+        # Known to be at its limit already, whatever this event is (S6-S2-3.1).
+        await _reached(
+            connection,
+            policy,
+            "cost",
+            now["cost_usd_known"],
+            reached_by if limit == "cost" else None,
+        )
         return True
+    if limit in ("retries", "findings"):
+        most = policy[f"{limit}_limit"]
+        if most is not None and now[limit] >= most:
+            await _reached(connection, policy, limit, now[limit], reached_by)
+            return True
     return False
+
+
+async def cost_recorded(connection: Connection, call: uuid.UUID) -> None:
+    """A call's use has just been recorded. If what is known of the cost under the
+    revision that admitted it is now at its limit, the revision ends here, for cost,
+    naming the call: not later, of whatever happens next (S6-S2-3.1)."""
+    of = await (
+        await connection.execute(
+            "SELECT p.project_id, p.policy_id FROM invocations i JOIN autonomy_policies p "
+            "ON p.policy_id = i.autonomy_policy WHERE i.invocation_id = %s AND p.state = 'on' "
+            "AND p.cost_limit_usd IS NOT NULL",
+            (call,),
+        )
+    ).fetchone()
+    if of is None:
+        return
+    await lock_project(connection, of["project_id"])
+    policy = await (
+        await connection.execute(
+            "SELECT * FROM autonomy_policies WHERE policy_id = %s AND state = 'on' FOR UPDATE",
+            (of["policy_id"],),
+        )
+    ).fetchone()
+    if policy is not None:
+        await _settle(connection, policy, "cost", str(call))
 
 
 async def finding_raised(

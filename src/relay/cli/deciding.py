@@ -312,7 +312,10 @@ async def _on_autonomy(
         if (
             bounds.stories <= 0
             or bounds.stories > 2**31 - 1
-            or (bounds.hours is not None and not (bounds.hours.is_finite() and bounds.hours > 0))
+            or (
+                bounds.hours is not None
+                and not (bounds.hours.is_finite() and 0 < bounds.hours <= autonomy.MOST_HOURS)
+            )
             or (
                 bounds.cost_usd is not None
                 and not (bounds.cost_usd.is_finite() and bounds.cost_usd >= 0)
@@ -322,7 +325,10 @@ async def _on_autonomy(
                 for each in (bounds.retries, bounds.findings)
             )
         ):
-            raise CannotDecide("--stories and --hours are above nought, and no limit is negative")
+            raise CannotDecide(
+                f"--stories and --hours are above nought, --hours at most {autonomy.MOST_HOURS}, and "
+                "no limit is negative"
+            )
         shown = (
             f"In {project_id}, you are about to turn autonomy on for {feature_id}.\n\n"
             f"Relay will approve up to {bounds.stories} story(ies) without you, each only if "

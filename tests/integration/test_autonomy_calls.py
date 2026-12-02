@@ -244,3 +244,38 @@ async def test_a_failure_after_the_policy_ended_does_not_change_what_ended_it(
         ("retries", str(first)),
         ("hours", None),
     ]
+
+
+async def test_a_cost_that_reaches_its_limit_ends_the_policy_where_it_is_recorded(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S6-S2-3.1: one ending, for cost, naming the call; not for whatever fails next."""
+    await on(calling, "a-1", cost_usd="0.000001", retries=1)
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+
+    await calling.invocations.record(invocation, said("server_error.jsonl"))
+
+    ended = await calling.world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    # A failed call that was charged for reaches both limits at once: one ending, and it
+    # is for cost, which is settled before any other limit.
+    assert [each["limit"] for each in ended] == ["cost"]
+
+
+async def test_a_priced_success_over_the_cost_limit_ends_the_policy_for_cost(
+    calling: Calling,  # noqa: F811
+) -> None:
+    await on(calling, "a-1", cost_usd="0.000001", retries=5)
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+
+    await calling.invocations.record(invocation, said(), retained=KEPT)
+
+    [ended] = await calling.world.column(
+        "SELECT payload FROM events WHERE event_type = 'autonomy.limit_reached'"
+    )
+    assert (ended["limit"], ended["reached_by"]) == ("cost", str(invocation))
+    policy, _, _ = await standing(calling)
+    assert policy["ended_because"] == "limit reached: cost"

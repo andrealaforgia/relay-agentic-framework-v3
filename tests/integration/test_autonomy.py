@@ -297,6 +297,11 @@ async def test_the_command_says_what_a_policy_will_do_and_a_gate_it_decided_can_
     text = reading.gate_text(decided)
     assert "by relay/autonomy under revision 1 of the feature's autonomy policy" in text
     assert '"verdict": "met"' in text
+    # However its identity is typed, and with the time the gate itself keeps (S6-S2-3.3).
+    shouted = await reading.gate(world.database, PROJECT, said["gate_id"].upper())
+    assert shouted == decided and decided["decided_at"] is not None
+    [kept] = await world.column("SELECT decided_at FROM gates WHERE decided_under IS NOT NULL")
+    assert decided["decided_at"] == kept.isoformat()
     assert await reading.gate(world.database, PROJECT, "not-a-gate") is None
     assert await reading.gate(world.database, "another", said["gate_id"]) is None
 
@@ -365,3 +370,40 @@ def test_an_assessment_asked_for_before_there_was_a_verdict_is_still_taken() -> 
     assert check(None, {"statement": "it shows 120", "verdict": "yes"}) is not None  # type: ignore[arg-type]
     assert check(None, {"statement": " ", "verdict": "met"}) is not None  # type: ignore[arg-type]
     assert AssessTask.delivered["required"] == ["statement", "verdict"]
+
+
+async def test_a_policy_whose_hours_had_passed_is_ended_for_them_before_it_is_replaced_or_off(
+    world: StoryWorld,
+) -> None:
+    """S6-S2-3.2: the ledger says it ran out, and then what was set after it."""
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    await on(world, "a-1", stories=2, hours="1")
+    async with world.database.connection() as connection:
+        await connection.execute("UPDATE autonomy_policies SET deadline = clock_timestamp()")
+
+    assert (
+        await on(world, "a-2", revision="1:on", stories=2, hours="1")
+    ).disposition == "effective"
+
+    first, second = await policies(world)
+    assert (first["state"], first["ended_because"]) == ("ended", "limit reached: hours")
+    assert second["state"] == "on"
+    events = await world.events()
+    assert events.index("autonomy.limit_reached") < len(events) - 1 - events[::-1].index(
+        "autonomy.changed"
+    )
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE autonomy_policies SET deadline = clock_timestamp() WHERE state = 'on'"
+        )
+    assert (await off(world, "o-1", "2:on")).disposition == "effective"
+    assert [each["ended_because"] for each in await policies(world)] == ["limit reached: hours"] * 2
+    assert (await world.events()).count("autonomy.changed") == 2  # the two opt-ins
+
+
+async def test_a_deadline_that_could_not_be_read_back_is_refused(world: StoryWorld) -> None:
+    """S6-S2-3.4."""
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    with pytest.raises(ActionRefused, match="at most"):
+        await on(world, "a-1", stories=1, hours="100000000")
+    assert await policies(world) == []

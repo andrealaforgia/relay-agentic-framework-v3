@@ -638,6 +638,9 @@ class Invocations:
                         usage, observed, estimated, never_started=state == "not_started"
                     ),
                 )
+                # And what is known of the cost under its policy, if that is now at its
+                # limit (S6-S2-3.1).
+                await autonomy.cost_recorded(connection, invocation_id)
             if (
                 late
                 and live
