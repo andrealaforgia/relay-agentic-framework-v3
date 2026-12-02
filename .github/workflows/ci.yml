@@ -42,13 +42,13 @@ jobs:
         run: make lint typecheck
 
   test:
-    name: tests, part ${{ matrix.shard }} of 4
+    name: tests, part ${{ matrix.shard }} of 6
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -60,7 +60,7 @@ jobs:
         run: uv sync --locked --all-extras
 
       - name: Test
-        run: make test-shard SHARDS=4 SHARD=${{ matrix.shard }}
+        run: make test-shard SHARDS=6 SHARD=${{ matrix.shard }}
 
       - name: Show the services' logs
         if: failure()
