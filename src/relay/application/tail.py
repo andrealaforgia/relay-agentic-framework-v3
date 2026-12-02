@@ -724,9 +724,20 @@ async def read(
         # session or the installation's term changed meanwhile, what was read may be of
         # a session that is over or a Redis the installation has left, and none of it is
         # returned (S8-3.4, S8-S1-1.6).
-        async with connecting() as connection:
-            again = await latest(connection, project_id)
-            row = await (await connection.execute("SELECT term FROM installation")).fetchone()
+        try:
+            async with connecting() as connection:
+                again = await latest(connection, project_id)
+                row = await (await connection.execute("SELECT term FROM installation")).fetchone()
+        except Exception as failed:  # noqa: BLE001
+            # Redis answered, and the record could not be asked whether the session
+            # still stands: nothing is returned, and that is the reason given, not that
+            # Redis failed (S8-S2-3.1).
+            return {
+                **said,
+                "state": "unreadable",
+                "why": "Relay could not confirm the capture session in its database "
+                f"({type(failed).__name__}): nothing is shown until it can",
+            }
         now_term = int(row["term"]) if row else 0
         if again is None or again["standing"] != "active":
             # Off, as of the check made after Redis was read: said as that, at once, and

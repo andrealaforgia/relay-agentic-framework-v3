@@ -276,3 +276,45 @@ async def test_a_feature_is_delivered_between_processes_and_through_a_change_of_
         key async for key in running.broker.scan_iter(f"{running.installation}:*", _type="stream")
     ]
     assert streams != []
+
+
+@pytest.mark.timeout(600)
+async def test_a_worker_process_tails_its_own_call_when_the_tail_is_on(running: Running) -> None:
+    """Slice 8, S8-S2-2.4: through `relay worker start`, as a process of its own. The
+    tail is on before the worker starts; the control plane marks the broker; and what the
+    Analyst's call did is in the tail, from its launch to its end, once."""
+    from relay.application import tail
+    from relay.application.stories import set_logs
+    from relay.domain.story import HumanAction
+
+    world = running.world
+    receipt = await set_logs(
+        world.database,
+        PROJECT,
+        HumanAction(
+            PRODUCT_OWNER, "logs-on", "logs", "logs_on",
+            {"level": "activity", "minutes": "30", "as_shown": "0"},
+        ),
+    )  # fmt: skip
+    assert receipt.disposition == "effective"
+    running.start("up", "--every", "600")
+    running.start("worker", "start", "--role", "analyst")
+    await world.stories.open_feature(PRODUCT_OWNER, PROJECT, "F1", "prices need VAT")
+    await wake(world.database, running.installation, PROJECT)
+    await running.until(
+        "the roadmap is put to the person", "SELECT count(*) FROM gates WHERE state = 'open'", 1
+    )
+
+    async def kinds() -> list[str]:
+        found = await tail.read(world.database, running.broker, running.installation, PROJECT)
+        assert found["state"] == "on", found
+        return [each["kind"] for each in found["lines"] if each["role"] == "analyst"]
+
+    for _ in range(200):
+        if "call.ended" in await kinds():
+            break
+        await asyncio.sleep(0.1)
+    said = await kinds()
+    assert said.count("call.launched") == 1 and said.count("call.ended") == 1, said
+    assert said.index("call.launched") < said.index("call.ended")
+    assert await world.column("SELECT count(*) FROM invocations WHERE role = 'analyst'") == [1]

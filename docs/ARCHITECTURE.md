@@ -92,4 +92,4 @@ Each slice is a vertical cut with executable acceptance tests against real Postg
 | 5 | Lost lease, late result, unknown paid call | 10, 11 | Closed, not accepted: the design and steps 1 (dead letters), 2a (calls that give nothing), 2b (outages, the cap, hosts) and 3 (ownership, scenarios 10 and 11, D-21) each had three rounds. `docs/consensus/slice-5/README.md` has the dispositions, section 26 case by case, and the reservations. |
 | 6 | Bounded autonomy, budgets, pause and cancel | 8, 9 | Not accepted; closed with reservations (`docs/consensus/slice-6/README.md`) |
 | 7 | Dashboard: roadmap, ledger, conversations, usage and cost | 12 | Design accepted with reservations; no step accepted; closed with reservations, the browser check outstanding (`docs/consensus/slice-7/README.md`) |
-| 8 | Live redacted log tail | 13 | |
+| 8 | Live redacted log tail | 13 | Not accepted; closed with reservations, no browser having loaded its page (`docs/consensus/slice-8/README.md`) |

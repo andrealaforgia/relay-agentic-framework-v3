@@ -563,3 +563,27 @@ async def test_a_tail_turned_off_while_it_is_read_is_said_to_be_off(tailing: Tai
 
     assert found["state"] == "off" and found["lines"] == [] and found["cursor"] is None
     assert found["session"]["standing"] == "off"
+
+
+async def test_a_session_that_cannot_be_confirmed_is_not_blamed_on_redis(tailing: Tailing) -> None:
+    """S8-S2-3.1: Redis is read; the check after it fails. Nothing is returned, and the
+    reason is the database's."""
+    await tailing.on("l-1", "text")
+    await tailing.settle()
+    tailing.see(Said("a line"))
+    await tailing.settle()
+    asked = 0
+
+    def failing_the_second() -> Any:
+        nonlocal asked
+        asked += 1
+        if asked == 2:
+            raise ConnectionError("the database is away")
+        return tailing.pool.connection()
+
+    found = await tail.read(
+        tailing.pool, tailing.broker, tailing.installation, PROJECT, connecting=failing_the_second
+    )
+
+    assert found["state"] == "unreadable" and found["lines"] == []
+    assert "could not confirm the capture session" in found["why"] and "Redis" not in found["why"]

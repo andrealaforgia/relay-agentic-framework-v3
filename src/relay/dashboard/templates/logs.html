@@ -6,6 +6,8 @@
 <p id="standing" data-project="{{ project }}">
 {% if tail.state == "off" %}
 The tail is off. Turn it on at a terminal: <code>relay logs on --project {{ project }}</code>, or with <code>--level text</code> to see what is written as well as what happens.
+{% elif tail.state == "unreadable" and not tail.session %}
+The tail cannot be read: {{ tail.why }}.
 {% elif tail.state == "unreadable" %}
 The tail is on at the {{ tail.session.level }} level until {{ tail.session.ends_at }}, and its lines could not be read: {{ tail.why }}.
 {% else %}
