@@ -69,24 +69,41 @@ def known_secrets(environment: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(sorted(found, key=len, reverse=True))
 
 
-def redact_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+def _masked(matched: str, mask: str, keep_lines: bool) -> str:
+    """What stands in place of a protected span. Where lines are kept, each line the span
+    touched has a mask of its own and every line break in it stays where it was, so that
+    no line after it moves: what is cited by line in the masked text is that line in the
+    original (I-3.4, I-3-R2.4)."""
+    return "\n".join(mask for _ in matched.split("\n")) if keep_lines else mask
+
+
+def redact_text(text: str, secrets: tuple[str, ...] = (), *, keep_lines: bool = False) -> str:
     """Text with what Relay knows to be secret, and what has the shape of a secret,
-    masked. Each mask says what kind of thing was there, and holds no part of it."""
+    masked. Each mask says what kind of thing was there, and holds no part of it.
+
+    Every span is found on the whole text, so a value that runs over a line break is
+    found whole. With `keep_lines`, the masked text has the lines of the original."""
+    known = "[redacted: a value of this worker's environment]"
     for secret in secrets:
-        text = text.replace(secret, "[redacted: a value of this worker's environment]")
+        text = text.replace(secret, _masked(secret, known, keep_lines))
         # As it is written inside JSON, where a quote or a backslash in it is escaped
         # (S8-2.6).
         escaped = json.dumps(secret)[1:-1]
         if escaped != secret:
-            text = text.replace(escaped, "[redacted: a value of this worker's environment]")
-    text = _BLOCK.sub("[redacted: private key]", text)
+            text = text.replace(escaped, _masked(escaped, known, keep_lines))
+    text = _BLOCK.sub(
+        lambda found: _masked(found.group(0), "[redacted: private key]", keep_lines), text
+    )
     if _EDGE.search(text):
         raise Unclassifiable("one edge of a private key, without the other")
     for shape, mask in _SHAPES:
         text = shape.sub(mask, text)
     text = _HEADER.sub(lambda found: f"{found.group(1)}[redacted: credentials]", text)
     text = _USERINFO.sub(lambda found: f"{found.group(1)}[redacted: credentials]@", text)
-    return _ASSIGNED.sub(lambda found: f"{found.group(1)}[redacted: value]", text)
+    return _ASSIGNED.sub(
+        lambda found: found.group(1) + _masked(found.group(2), "[redacted: value]", keep_lines),
+        text,
+    )
 
 
 def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
