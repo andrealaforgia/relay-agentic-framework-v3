@@ -540,3 +540,26 @@ async def test_what_was_lost_is_said_once_redis_can_be_told_and_a_first_call_is_
     await tailing.capture.publish_one()
     [named] = [each for each in (await tailing.read())["lines"] if each["call"] == "call-y"]
     assert "\n" not in tail.line_text(named) and "two\\nlines" in tail.line_text(named)
+
+
+async def test_a_tail_turned_off_while_it_is_read_is_said_to_be_off(tailing: Tailing) -> None:
+    """S8-S2-2.2: by the check made after Redis was read."""
+    await tailing.on("l-1", "text")
+    await tailing.settle()
+    tailing.see(Said("a line"))
+    await tailing.settle()
+    real = tailing.broker.xrange
+
+    async def then_off(*told: Any, **named: Any) -> Any:
+        found = await real(*told, **named)
+        await tailing.off("l-2")
+        return found
+
+    tailing.broker.xrange = then_off  # type: ignore[method-assign]
+    try:
+        found = await tailing.read()
+    finally:
+        tailing.broker.xrange = real  # type: ignore[method-assign]
+
+    assert found["state"] == "off" and found["lines"] == [] and found["cursor"] is None
+    assert found["session"]["standing"] == "off"

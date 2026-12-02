@@ -727,14 +727,20 @@ async def read(
         async with connecting() as connection:
             again = await latest(connection, project_id)
             row = await (await connection.execute("SELECT term FROM installation")).fetchone()
-        if (
-            again is None
-            or again["standing"] != "active"
-            or again["revision"] != session["revision"]
-            or (int(row["term"]) if row else 0) != term
-        ):
+        now_term = int(row["term"]) if row else 0
+        if again is None or again["standing"] != "active":
+            # Off, as of the check made after Redis was read: said as that, at once, and
+            # not as the session the first check saw (S8-S2-2.2).
             return {
                 **said,
+                "session": None if again is None else facts(again),
+                "state": "off",
+                "cursor": None,
+            }
+        if again["revision"] != session["revision"] or now_term != term:
+            return {
+                **said,
+                "session": facts(again),
                 "state": "unreadable",
                 "why": "the tail or the control plane changed while it was being read: ask again",
             }

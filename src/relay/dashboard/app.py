@@ -50,6 +50,8 @@ HEADERS = {
 # How long the stream waits before it looks again, in seconds.
 EVERY = 1.0
 OPEN_TO_ALL = ("/login", "/static/style.css")
+# The most lines the Logs page keeps on screen.
+SHOWN = 2000
 # A token, every byte of it percent-encoded, and its field's name.
 LONGEST_FORM = 3 * rules.LONGEST_TOKEN + 64
 
@@ -203,7 +205,11 @@ def create(
             "logs.html",
             tail=found,
             asked=asked,
-            shown=[tail.line_text(each) for each in found["lines"]],
+            # The newest of them, as many as the page keeps, and how many older there are
+            # that it does not show (S8-S2-2.1).
+            shown=[tail.line_text(each) for each in found["lines"][-SHOWN:]],
+            older=max(0, len(found["lines"]) - SHOWN),
+            most=SHOWN,
             stream="/logs/stream?"
             + urlencode({**{k: v for k, v in asked.items() if v}, "cursor": found["cursor"] or ""}),
         )
@@ -220,7 +226,13 @@ def create(
             yield "retry: 2000\n\n"
             while not stopping.is_set() and not await request.is_disconnected():
                 found = await tailed(request, at)
-                now = (found["state"], (found["session"] or {}).get("revision"))
+                # With why it cannot be read, if it cannot: another reason is other news
+                # (S8-S2-2.3).
+                now = (
+                    found["state"],
+                    (found["session"] or {}).get("revision"),
+                    found.get("why") if found["state"] == "unreadable" else None,
+                )
                 if now != standing or found["replaced"]:
                     # How the tail stands, said whenever it changes: off, on, cannot be
                     # read, or its session or stream replaced under this reader.

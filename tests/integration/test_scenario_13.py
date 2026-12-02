@@ -219,6 +219,20 @@ async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enab
                 page = (await browser.get(f"{address}/logs")).text
                 assert "at the text level, as session 1" in page and "TEXT-INTERVAL" in page
                 assert SECRET not in page
+                # The other project's call says something too, on the same worker and
+                # while this tail is live at text: none of it is anywhere.
+                elsewhere = capture.observer("another", "analyst", "w-other", "call-other")
+                elsewhere(Said("OTHER-PROJECT-MARKER"))
+                await until(
+                    lambda: capture._queue.empty() and capture.held == 0, "the other's event passed"
+                )
+                assert [key async for key in broker.scan_iter(f"{installation}:logs:*")] == [
+                    tail.stream_of(installation, PROJECT, 1)
+                ]
+                assert "OTHER-PROJECT" not in "\n".join(seen)
+                assert "OTHER-PROJECT" not in str(
+                    await broker.xrange(tail.stream_of(installation, PROJECT, 1))
+                )
 
                 # Its level changes under the same reader, who is told; and from then
                 # what is written is not shown, and what happens is.
