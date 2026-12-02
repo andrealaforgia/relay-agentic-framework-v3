@@ -27,6 +27,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from relay.application import tail
+from relay.application.leadership import installation_of
 from relay.dashboard import access as rules
 from relay.dashboard import operations, reads
 from relay.dashboard.access import Access
@@ -175,6 +177,71 @@ def create(
                     }
         return page(request, "operations.html", operating=facts, queues=queues)
 
+    narrowing = ("role", "worker", "call", "search")
+
+    async def tailed(request: Request, cursor: str | None = None) -> dict[str, Any]:
+        """The project's log tail as it may be read now: authorised afresh on each read,
+        by the reader the command uses (slice 8). Nothing is changed by it."""
+        if broker is None:
+            return {"state": "unreadable", "why": "this dashboard was given no Redis to ask",
+                    "session": None, "lines": [], "cursor": None, "replaced": False,
+                    "kept": None}  # fmt: skip
+        async with reading() as connection:
+            installation = await installation_of(connection)
+        asked = {name: request.query_params.get(name) or None for name in narrowing}
+        return await tail.read(pool, broker, installation, project_id, cursor=cursor, **asked)
+
+    async def logs(request: Request) -> Response:
+        found = await tailed(request)
+        asked = {name: request.query_params.get(name, "") for name in narrowing}
+        return page(
+            request,
+            "logs.html",
+            tail=found,
+            asked=asked,
+            shown=[tail.line_text(each) for each in found["lines"]],
+            stream="/logs/stream?"
+            + urlencode({**{k: v for k, v in asked.items() if v}, "cursor": found["cursor"] or ""}),
+        )
+
+    async def logs_stream(request: Request) -> Response:
+        # Where a browser that reconnects had got to, or where the page had.
+        cursor = request.headers.get("last-event-id") or request.query_params.get("cursor") or None
+
+        async def lines() -> AsyncIterator[str]:
+            at, standing = cursor, None
+            yield "retry: 2000\n\n"
+            while not stopping.is_set() and not await request.is_disconnected():
+                found = await tailed(request, at)
+                now = (found["state"], (found["session"] or {}).get("revision"))
+                if now != standing or found["replaced"]:
+                    # How the tail stands, said whenever it changes: off, on, cannot be
+                    # read, or its session or stream replaced under this reader.
+                    standing = now
+                    said = {
+                        "state": found["state"],
+                        "why": found.get("why"),
+                        "session": found["session"],
+                        "replaced": found["replaced"],
+                    }
+                    yield f"event: tail\ndata: {json.dumps(said)}\n\n"
+                if found["state"] == "on":
+                    at = found["cursor"]
+                    for each in found["lines"]:
+                        yield (
+                            f"id: {at}\nevent: line\n"
+                            f"data: {json.dumps({'text': tail.line_text(each)})}\n\n"
+                        )
+                    if not found["lines"]:
+                        yield f"id: {at}\n: nothing new\n\n"
+                elif found["state"] == "off":
+                    at = None
+                # A bounded wait, and then the session is asked about afresh (S8-3.4).
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stopping.wait(), min(every, tail.WAIT))
+
+        return StreamingResponse(lines(), media_type="text/event-stream")
+
     async def ledger(request: Request) -> Response:
         filters = reads.Filters.of(request.query_params)
         before = _whole(request.query_params.get("before"))
@@ -263,6 +330,8 @@ def create(
         Route("/session/{conversation}", session),
         Route("/usage", usage),
         Route("/operations", operating),
+        Route("/logs", logs),
+        Route("/logs/stream", logs_stream),
         Route("/ledger", ledger),
         Route("/ledger/stream", stream),
         Route("/login", login_form, methods=["GET"]),

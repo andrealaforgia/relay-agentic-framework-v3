@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Logs{% endblock %}
+{% block main %}
+<h1>Logs</h1>
+<p class="note">What this project's calls are doing, while its log tail is turned on. Nothing is captured otherwise. Lines are redacted in the worker before they leave it, as well as Relay can: at the text level a secret of no known shape can be shown. A tail is not a record, and ends with its session.</p>
+<p id="standing">
+{% if tail.state == "off" %}
+The tail is off. Turn it on at a terminal: <code>relay logs on --project {{ project }}</code>, or with <code>--level text</code> to see what is written as well as what happens.
+{% elif tail.state == "unreadable" %}
+<span class="stopped">The tail is on at the {{ tail.session.level }} level until {{ tail.session.ends_at }}, and its lines could not be read: {{ tail.why }}.</span>
+{% else %}
+The tail is on at the <strong>{{ tail.session.level }}</strong> level, as session {{ tail.session.revision }}, enabled by {{ tail.session.enabled_by }}, until {{ tail.session.ends_at }}. {{ tail.kept }} line(s) kept. Turn it off: <code>relay logs off --project {{ project }}</code>.
+{% endif %}
+</p>
+<form method="get" action="/logs" class="filters">
+  <label>role <input name="role" value="{{ asked.role }}" size="12"></label>
+  <label>worker <input name="worker" value="{{ asked.worker }}" size="36"></label>
+  <label>call <input name="call" value="{{ asked.call }}" size="36"></label>
+  <label>containing <input name="search" value="{{ asked.search }}" size="24"></label>
+  <button type="submit">Show</button>
+</form>
+<pre id="tail" data-stream="{{ stream }}"><span>{% for each in shown %}{{ each }}
+{% endfor %}</span></pre>
+<p id="live" class="note">Following the tail.</p>
+<script src="/static/logs.js"></script>
+{% endblock %}
