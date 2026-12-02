@@ -9,10 +9,12 @@
 <article class="story">
   <h3>{{ each.about }} <span class="state">{{ each.kind | replace("_", " ") }}</span></h3>
   <p class="note">Since {{ each.since }}. What can be done, at a terminal:</p>
+  {% if each.in_this_order %}<p class="note">Its review has no call left. The first two are run in this order: more calls are allowed, and then it is retried.</p>{% endif %}
   <ul>{% for command in each.commands %}<li><code>{{ command }}</code></li>{% endfor %}</ul>
   {% for run in each.checks or [] %}
   <p>Check <strong>{{ run.check }}</strong>, run as execution <code>{{ run.execution }}</code>: {{ "satisfied" if run.satisfied else "not satisfied" }}. Its run ended with exit code {{ "none" if run.exit_code is none else run.exit_code }}{% if run.why_the_run_does_not_count %}, and does not count: {{ run.why_the_run_does_not_count }}{% endif %}. Its contract expects exit code {{ run.expected_exit_code }}{% if run.expected_output is not none %} and exactly this output:{% endif %}</p>
-  {% if run.expected_output is not none %}<pre>{{ run.expected_output }}</pre>{% endif %}
+  {# In an element of its own inside the block: a line break that begins the output is kept, where one straight after the block's opening would be dropped. #}
+  {% if run.expected_output is not none %}<pre><span>{{ run.expected_output }}</span></pre>{% endif %}
   <p class="note">What the run printed is not shown here: <code>relay show {{ each.item }} --project {{ project }}</code>.</p>
   {% endfor %}
 </article>

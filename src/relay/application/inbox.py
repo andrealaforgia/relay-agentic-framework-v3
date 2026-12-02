@@ -309,8 +309,12 @@ class Inbox:
             return await items_in(connection, project_id)
 
 
-async def items_in(connection: Connection, project_id: str) -> list[Item]:
-    """The same, read on the caller's connection: in the caller's snapshot, if it has one."""
+async def items_in(
+    connection: Connection, project_id: str, *, with_output: bool = True
+) -> list[Item]:
+    """The same, read on the caller's connection: in the caller's snapshot, if it has one.
+    `with_output=False`: what a failed final check's runs printed is not read at all, for
+    a reader that must not have it (S7-S3-3.4)."""
     found: list[Item] = []
     gates = await (
         await connection.execute(
@@ -330,8 +334,13 @@ async def items_in(connection: Connection, project_id: str) -> list[Item]:
             # the roadmap.
             runs = await (
                 await connection.execute(
-                    "SELECT o.name, o.contract, r.satisfied, e.exit_code, e.stdout, "
-                    "e.stderr, e.ineligibility FROM completion_receipts r JOIN obligations o "
+                    "SELECT o.name, o.contract, r.satisfied, e.exit_code, "
+                    + (
+                        "e.stdout, e.stderr, "
+                        if with_output
+                        else "NULL AS stdout, NULL AS stderr, "
+                    )
+                    + "e.ineligibility FROM completion_receipts r JOIN obligations o "
                     "USING (obligation_id) JOIN executions e USING (execution_id) "
                     "WHERE r.batch_id = %s ORDER BY o.name",
                     (gate["manifest"].get("batch_id"),),

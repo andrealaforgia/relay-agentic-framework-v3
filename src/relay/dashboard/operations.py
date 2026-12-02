@@ -61,7 +61,9 @@ def commands_for(
             # Its review has no call left: a retry alone would be refused. More are
             # allowed first, of the feature, and then it is retried (S7-S3-2.5).
             commands.append(f"relay extend {more_calls_for} N --project {project_id}")
-            commands.append(f"then: relay retry {item_id} --project {project_id}")
+            # Each is a command as it is typed, and nothing else: that they are to be
+            # run in this order is said beside them, not in them (S7-S3-3.1).
+            commands.append(f"relay retry {item_id} --project {project_id}")
         elif action == "retry" and kind == REFUSED_PUSH:
             # A refused push is retried with a reason; a parked call with none.
             commands.append(f'relay retry {item_id} --reason "..." --project {project_id}')
@@ -189,7 +191,7 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
             (project_id, project_id),
         )
     ).fetchone()
-    waiting = await items_in(connection, project_id)
+    waiting = await items_in(connection, project_id, with_output=False)
     features = await (
         await connection.execute(
             "SELECT feature_id, state, closed_by FROM features WHERE project_id = %s "
@@ -209,6 +211,7 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
         )
     ).fetchall()
     alive = {each["worker_id"]: await is_alive(connection, each["worker_id"]) for each in workers}
+    more = {each.item_id: await _more_calls_for(connection, project_id, each) for each in waiting}
     return {
         # Workers serve the installation, and are shown as that: who is alive is not a
         # fact of one project.
@@ -274,8 +277,10 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
                     each.kind,
                     tuple(each.actions),
                     tuple(each.evidence.get("reached") or ()),
-                    await _more_calls_for(connection, project_id, each),
+                    more[each.item_id],
                 ),
+                # More calls are allowed first, and then it is retried.
+                "in_this_order": more[each.item_id] is not None,
                 "checks": (
                     await _checks(connection, project_id, each.item_id)
                     if each.kind == FINAL_CHECK
@@ -330,8 +335,9 @@ def _owed(each: Any, alive: dict[Any, bool]) -> dict[str, Any]:
         if each["parked"]
         else "waiting on a question to you"
         if each["state"] == "asked"
-        else "taken up by a worker that has since gone: its call may still answer, and "
-        "recovery will give the work to another"
+        # What is known, and no more: what becomes of it is recovery's to find, and it
+        # may be the person who is asked (S7-S3-3.2).
+        else "taken up by a worker whose lock has since gone: its call may still answer"
         if gone
         else "taken up"
         if taken
@@ -357,6 +363,13 @@ def _owed(each: Any, alive: dict[Any, bool]) -> dict[str, Any]:
         ),
         "held_for_seconds": each["held_for"] if taken else None,
     }
+
+
+async def term_now(connection: Any) -> int:
+    """The installation's term as it is now: asked again after Redis was looked at, since
+    a control plane that started meanwhile may use another Redis, and the one looked at
+    would then be the old one (S7-S3-3.5)."""
+    return await _term(connection)
 
 
 async def _term(connection: Any) -> int:

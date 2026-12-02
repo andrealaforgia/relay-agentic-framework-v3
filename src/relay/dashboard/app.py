@@ -164,6 +164,15 @@ def create(
             if broker is not None
             else {"known": False, "why": "this dashboard was given no Redis to ask", "streams": []}
         )
+        if queues["known"]:
+            async with reading() as connection:
+                if await operations.term_now(connection) != facts["term"]:
+                    queues = {
+                        "known": False,
+                        "why": "the control plane changed while Redis was being looked at: "
+                        "what was seen may be of the Redis it used before",
+                        "streams": [],
+                    }
         return page(request, "operations.html", operating=facts, queues=queues)
 
     async def ledger(request: Request) -> Response:

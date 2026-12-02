@@ -229,7 +229,7 @@ def test_each_thing_that_can_be_done_has_the_command_the_command_line_takes() ->
     # A review with no call left is allowed more first, and then retried (S7-S3-2.5).
     assert of("P", "i", "counterpart_needed", ("retry", "waive"), (), "F1") == [
         "relay extend F1 N --project P",
-        "then: relay retry i --project P",
+        "relay retry i --project P",
         "relay waive i --project P",
         "relay show i --project P",
     ]
@@ -278,8 +278,88 @@ async def test_owed_work_is_said_in_relays_words_whatever_stops_it_or_holds_it(
     await worker.stop()
     facts = await recorded(calling)
     [held] = facts["owed"]
-    assert "a worker that has since gone" in held["state"] and held["held_by"] == str(
-        worker.worker_id
+    assert held["state"] == (
+        "taken up by a worker whose lock has since gone: its call may still answer"
     )
+    assert held["held_by"] == str(worker.worker_id)
     [flying] = facts["calls_in_flight"]
     assert flying["worker_gone"] is True
+    # Recovery then finds it: the call's end is not known, and the person is asked. The
+    # page promised nothing else (S7-S3-3.2).
+    await calling.invocations.recover(PROJECT)
+    after = await recorded(calling)
+    assert [each["kind"] for each in after["waiting_for_you"]] == ["parked_call"]
+    assert [each["state"] for each in after["owed"]] == ["stopped, waiting for you"]
+
+
+async def test_redis_looked_at_while_the_control_plane_changed_is_not_said_to_be_known(
+    calling: Calling,  # noqa: F811
+    broker: redis.Redis,
+) -> None:
+    """S7-S3-3.5: the term moves on between the record and the look at Redis."""
+    facts = await recorded(calling)
+    await broker.set(f"{facts['installation']}:control", str(facts["term"]))
+
+    class Changing:
+        """A Redis that is the old control plane's by the time it has been asked."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(broker, name)
+
+        async def get(self, key: str) -> Any:
+            said = await broker.get(key)
+            async with calling.world.database.connection() as connection:
+                await connection.execute("UPDATE installation SET term = term + 1")
+            return said
+
+    async with browser(calling, Changing()) as reading:
+        page = await reading.get("/operations")
+
+    assert page.status_code == 200 and "Transport health is unknown" in page.text
+    assert "the control plane changed while Redis was being looked at" in page.text
+
+
+def test_an_expected_output_is_shown_whole_from_its_first_character() -> None:
+    """S7-S3-3.3: parsed as a browser parses it, the text is the contract's."""
+    from html.parser import HTMLParser
+
+    from jinja2 import Environment, FileSystemLoader
+
+    from relay.dashboard.app import HERE
+
+    expected = "\n" + "x" * 205 + "\n  tail<&>"
+    item = {
+        "about": "the final check of F1 failed", "kind": "final_check", "since": "now",
+        "commands": [], "in_this_order": False, "item": "i",
+        "checks": [{"check": "c", "execution": "e-1", "satisfied": False, "exit_code": 1,
+                    "why_the_run_does_not_count": None, "expected_exit_code": 0,
+                    "expected_output": expected}],
+    }  # fmt: skip
+    environment = Environment(loader=FileSystemLoader(str(HERE / "templates")), autoescape=True)
+    page = environment.get_template("operations.html").render(
+        project="P", asks_for_token=False,
+        operating={"waiting_for_you": [item], "features": [], "roles_with_no_worker": [],
+                   "workers": [], "owed": [], "calls_in_flight": [], "budgets": [], "policies": [],
+                   "unpublished": 0, "dead_letters": 0},
+        queues={"known": False, "why": "not asked", "streams": []},
+    )  # fmt: skip
+
+    class Pre(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.inside, self.text = False, ""
+
+        def handle_starttag(self, tag: str, attrs: Any) -> None:
+            self.inside = self.inside or tag == "span"
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "span":
+                self.inside = False
+
+        def handle_data(self, data: str) -> None:
+            if self.inside:
+                self.text += data
+
+    parsed = Pre()
+    parsed.feed(page[page.index("<pre><span>") :].split("</pre>")[0] + "</pre>")
+    assert parsed.text == expected and "e-1" in page
