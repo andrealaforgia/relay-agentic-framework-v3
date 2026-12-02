@@ -14,6 +14,13 @@ dependencies = [
 [project.scripts]
 relay = "relay.cli.main:main"
 
+[project.optional-dependencies]
+dashboard = [
+    "jinja2>=3.1",
+    "starlette>=0.41",
+    "uvicorn>=0.32",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3",
@@ -21,6 +28,7 @@ dev = [
     "mypy>=1.13",
     "ruff>=0.8",
     "pytest-timeout>=2.4.0",
+    "httpx>=0.27",
 ]
 
 [build-system]
