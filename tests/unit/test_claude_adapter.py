@@ -82,6 +82,18 @@ def following(argv: list[str], flag: str) -> str:
     return argv[argv.index(flag) + 1]
 
 
+async def nobody_is_left_in(group: int) -> None:
+    """A killed group is gone. Its leader has been reaped by the adapter; a child of the
+    leader is killed with it and is reaped by whatever inherits it, which can take a
+    moment, and until then the group still answers. So it is given a few seconds, not
+    none; a group that was never killed stays, and fails this."""
+    with pytest.raises(ProcessLookupError):
+        async with asyncio.timeout(5):
+            while True:
+                os.killpg(group, signal.SIGCONT)
+                await asyncio.sleep(0.05)
+
+
 async def test_a_call_that_succeeded_is_returned_with_its_terminal_event(tmp_path: Path) -> None:
     result = await adapter(tmp_path).invoke(request(tmp_path))
 
@@ -273,8 +285,7 @@ async def test_a_run_that_does_not_finish_is_killed_with_its_children_and_is_unc
     assert result.outcome is Outcome.UNCERTAIN
     assert "1.0" in result.reason
     assert result.process_group is not None
-    with pytest.raises(ProcessLookupError):
-        os.killpg(result.process_group, signal.SIGCONT)  # nobody is left in it
+    await nobody_is_left_in(result.process_group)
 
 
 async def test_a_terminal_event_is_the_result_even_if_the_process_then_lingers(
@@ -286,8 +297,7 @@ async def test_a_terminal_event_is_the_result_even_if_the_process_then_lingers(
 
     assert result.outcome is Outcome.RETURNED
     assert result.process_group is not None
-    with pytest.raises(ProcessLookupError):
-        os.killpg(result.process_group, signal.SIGCONT)
+    await nobody_is_left_in(result.process_group)
 
 
 async def test_a_binary_that_cannot_be_launched_was_not_started(tmp_path: Path) -> None:
@@ -384,11 +394,7 @@ async def test_cancelling_the_caller_kills_the_run(tmp_path: Path) -> None:
 
     # Killed: the whole group is gone. Under load its last member can take a moment to be
     # reaped, so it is given a few seconds, not none; a group never killed stays.
-    with pytest.raises(ProcessLookupError):
-        async with asyncio.timeout(5):
-            while True:
-                os.killpg(groups[0], signal.SIGCONT)
-                await asyncio.sleep(0.05)
+    await nobody_is_left_in(groups[0])
 
 
 async def test_an_effort_the_cli_cannot_be_asked_for_is_refused_and_not_dropped(
