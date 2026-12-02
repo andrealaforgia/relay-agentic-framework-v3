@@ -522,3 +522,9 @@ async def test_what_was_lost_is_said_once_redis_can_be_told_and_a_first_call_is_
     await tailing.capture.publish_one()
     stored = str(await tailing.broker.xrange(tail.stream_of(tailing.installation, PROJECT, 1)))
     assert "known" not in stored and "\\x1b" in stored and "\x1b" not in stored
+    tailing.capture.note(
+        PROJECT, "builder", "w-1", "call-y", "call.launched", asked_for="two\nlines"
+    )
+    await tailing.capture.publish_one()
+    [named] = [each for each in (await tailing.read())["lines"] if each["call"] == "call-y"]
+    assert "\n" not in tail.line_text(named) and "two\\nlines" in tail.line_text(named)

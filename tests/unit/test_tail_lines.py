@@ -100,6 +100,19 @@ def test_a_value_is_redacted_whole_and_then_split_and_cut() -> None:
     written = json.dumps({"api_key": {"id": 1, "value": "anything"}, "ok": "yes"})
     [shown], _ = tail.lines_of(written, ())
     assert json.loads(shown) == {"api_key": "[redacted: value]", "ok": "yes"}
+    # With space before it, it is the same structure (S8-S1-3.1).
+    marked = "  \n" + json.dumps({"credentials": {"nested": "MARKER-in-a-secret"}})
+    [spaced], _ = tail.lines_of(marked, ())
+    assert "MARKER" not in spaced and "[redacted: value]" in spaced
+    # A value of very many lines is not made into very many (S8-S1-3.2).
+    kept, _ = tail.lines_of("\n" * 60_000, ())
+    assert len(kept) == tail.MOST_LINES + 1 and kept[-1] == "… 59801 more line(s) not shown"
+    assert tail._within(['"'] * 10_000, 64 * 1024) is None  # written out, each is four bytes
+    # A line is searched as it is shown, and a line break in a name does not begin a line.
+    line = {"kind": "model.said.text", "text": 'say "yes"'}
+    assert tail._matches(line, {"search": 'say "yes"'}) and not tail._matches(
+        line, {"search": "no"}
+    )
 
 
 def test_an_export_is_a_new_file_only_its_owner_can_read_and_never_overwrites(

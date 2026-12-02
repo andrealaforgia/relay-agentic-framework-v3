@@ -279,7 +279,9 @@ def _within(value: Any, limit: int) -> int | None:
         if isinstance(each, str):
             if len(each) > limit - seen:
                 return None
-            seen += len(each.encode("utf-8", "replace")) + 4
+            # As it would be written in JSON, escapes and all: bounded, since the string
+            # is no longer than what is left of the limit (S8-S1-3.2).
+            seen += len(json.dumps(each, ensure_ascii=False).encode("utf-8", "replace")) + 2
         elif isinstance(each, Mapping):
             if 2 * len(each) > limit - seen:
                 return None
@@ -304,7 +306,8 @@ def lines_of(
 ) -> tuple[list[str], str | None]:
     """A value's text as lines, redacted whole and then split and cut; or no lines and why
     its text is omitted. Run off the loop a provider's deadline runs on."""
-    if isinstance(value, str) and value[:1] in "[{":
+    # With whatever space comes before it: that is still JSON (S8-S1-3.1).
+    if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
         # A structure an adapter has already written out, as Claude's does a tool's
         # structured result: read back, so that it is redacted as the structure it is
         # and a member that names a secret is masked whole (S8-S1-1.1).
@@ -318,10 +321,15 @@ def lines_of(
     if room is not None and len(text.encode("utf-8", "replace")) > room:
         # More than was reserved for it: not kept, and not split into lines to be held.
         return [], "text omitted: the tail was holding too much"
-    lines = [_cut(each) for each in text.split("\n")]
-    if len(lines) > MOST_LINES:
-        return lines[:MOST_LINES] + [f"… {len(lines) - MOST_LINES} more line(s) not shown"], None
-    return lines, None
+    # Split no further than is kept: what is beyond the most lines a value becomes is
+    # counted, and never made into a list of lines (S8-S1-3.2).
+    parts = text.split("\n", MOST_LINES)
+    if len(parts) > MOST_LINES:
+        more = parts[MOST_LINES].count("\n") + 1
+        return [_cut(each) for each in parts[:MOST_LINES]] + [
+            f"… {more} more line(s) not shown"
+        ], None
+    return [_cut(each) for each in parts], None
 
 
 def _cut(line: str) -> str:
@@ -432,7 +440,10 @@ class Capture:
         if not isinstance(said, str):
             return said
         try:
-            return _cut(visible(redact_text(said, self._secrets)))[:200]
+            # One line of a terminal, whatever is in it: a line break in a configured
+            # name is shown as one, and does not begin another line (S8-S1-3.5).
+            shown = visible(redact_text(said, self._secrets))
+            return _cut(shown.replace("\n", "\\n").replace("\t", "\\t"))[:200]
         except Unclassifiable:
             return "omitted"
 
@@ -634,7 +645,9 @@ def _matches(line: Mapping[str, Any], narrowed: Mapping[str, str | None]) -> boo
         if narrowed.get(name) and line.get(name) != narrowed[name]:
             return False
     wanted = narrowed.get("search")
-    return not wanted or wanted in json.dumps(line, ensure_ascii=False)
+    # In what a reader sees of the line, as it is shown: its values, and not their
+    # serialisation, in which a quote has a backslash before it (S8-S1-3.6).
+    return not wanted or any(wanted in str(each) for each in line.values())
 
 
 async def read(
@@ -687,20 +700,21 @@ async def read(
                 # Of another session, or of another broker: what it pointed into is gone.
                 said["replaced"] = True
         stream = stream_of(installation, project_id, session["revision"])
-        if after not in ("-", "("):
-            # Whether the entry this reader had got to is still there. If the oldest kept
-            # is later, the stream was trimmed past it: part of the tail is not to be
-            # had, and reading starts from what there is (S8-1.8).
-            oldest = await asyncio.wait_for(broker.xrange(stream, count=1), WAIT)
-            if oldest and _later(oldest[0][0], after[1:]):
-                said["replaced"], after = True, "-"
-        # All that is kept after the cursor, in one read: the stream keeps at most KEPT
-        # lines, so one range is the whole of it as it stood at one moment, and a search
-        # or an export is of that and of no mixture of moments (S8-S1-1.3, S8-S1-2.3).
-        entries = await asyncio.wait_for(
-            broker.xrange(stream, min=after, max="+", count=KEPT), 3 * WAIT
+        # The whole of what is kept, in one read: its oldest entry, how many there are,
+        # and those after the cursor are all of that one moment. A trim between two
+        # reads cannot pass a follower unseen (S8-S1-2.3, S8-S1-3.3).
+        window = await asyncio.wait_for(broker.xrange(stream, count=KEPT), 3 * WAIT)
+        kept = len(window)
+        # Whether the entry this reader had got to is still there. If the oldest kept is
+        # later, the stream was trimmed past it: part of the tail is not to be had, and
+        # reading starts from what there is (S8-1.8).
+        if after not in ("-", "(") and window and _later(window[0][0], after[1:]):
+            said["replaced"], after = True, "-"
+        entries = (
+            window
+            if after in ("-", "(")
+            else [each for each in window if _later(each[0], after[1:])]
         )
-        kept = await asyncio.wait_for(broker.xlen(stream), WAIT)
         # Asked again after Redis was read: this is when the batch is authorised. If the
         # session or the installation's term changed meanwhile, what was read may be of
         # a session that is over or a Redis the installation has left, and none of it is

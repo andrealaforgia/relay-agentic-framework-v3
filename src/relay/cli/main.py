@@ -894,9 +894,13 @@ async def _logs(asked: argparse.Namespace) -> int:
         if asked.doing == "status":
             print(json.dumps(_tail_status(found), indent=2) if asked.json else _tail_text(found))
             return 0
-        if found["state"] != "on":
+        if found["state"] != "on" and not (asked.follow and found["state"] == "unreadable"):
             print(f"relay: {_tail_text(found)}", file=sys.stderr)
             return 1
+        if found["state"] == "unreadable":
+            # A follower that starts while the tail cannot be read says so, and waits
+            # for it as it would later on (S8-S1-3.4).
+            print(f"relay: {_tail_text(found)}", file=sys.stderr)
         if asked.export:
             try:
                 written = tail.export(Path(asked.export), found["lines"])
