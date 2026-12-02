@@ -22,7 +22,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.ingest import git, inventory, projections
+from relay.ingest import behaviours, git, inventory, projections
 from relay.ingest.runs import BoundaryRefused, Conflict, Refused, _lock
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -121,8 +121,17 @@ def parse(data: bytes) -> dict[str, Any]:
         said = json.loads(data)
     except ValueError, UnicodeDecodeError:
         raise Refused("the file is not JSON") from None
-    if not isinstance(said, dict) or said.get("schema") != SCHEMA:
-        raise Refused(f'the file is not a proposal: its "schema" is not "{SCHEMA}"')
+    if not isinstance(said, dict) or said.get("schema") not in (SCHEMA, behaviours.SCHEMA):
+        raise Refused(
+            f'the file is not a proposal: its "schema" is not "{SCHEMA}" or "{behaviours.SCHEMA}"'
+        )
+    if said["schema"] == behaviours.SCHEMA:
+        # Only this schema carries behaviours. A `/1` document with a `behaviours` member
+        # is judged as it always was: the member is not read (I-4.6).
+        try:
+            behaviours.check_shape(said, _can_store)
+        except behaviours.Whole as whole:
+            raise Refused(str(whole)) from None
     if not isinstance(said.get("run"), str) or not isinstance(said.get("commit"), str):
         raise Refused('a proposal names its "run" and that run\'s "commit"')
     claims = said.get("claims")
@@ -563,6 +572,17 @@ async def record_in(
     proposal = uuid.uuid7()
     revision = now["claims_revision"] + 1
     recorded = {key: uuid.uuid7() for key, each in decisions.items() if each.refused is None}
+    # Behaviours are judged after the claims they rest on, each on its own (I-4).
+    with_behaviours = said["schema"] == behaviours.SCHEMA
+    judged = (
+        behaviours.judge(
+            said, recorded, set(decisions), known,
+            tuple(found["configuration"]["scopes"]), asked, _can_store,
+        )
+        if with_behaviours
+        else []
+    )  # fmt: skip
+    made = {each.key: uuid.uuid7() for each in judged if each.refused is None}
     receipt = {
         "schema": "relay.ingest.receipt/1",
         "proposal": str(proposal),
@@ -586,6 +606,13 @@ async def record_in(
         ],
         "replayed": False,
     }
+    if with_behaviours:
+        receipt["behaviours"] = behaviours.receipt_of(judged, made)
+    elif "behaviours" in said:
+        # Said on a new receipt, and changing nothing of what a `/1` document is.
+        receipt["behaviours_not_read"] = (
+            f'a "{SCHEMA}" document carries no behaviours: hand them in as "{behaviours.SCHEMA}"'
+        )
     await connection.execute(
         "INSERT INTO ingest_proposals (proposal_id, run_id, digest, handed_in_by, received_at, "
         "revision, receipt, origin_call) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
@@ -649,6 +676,8 @@ async def record_in(
                 "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                 (recorded[decision.key], target, relation["type"]),
             )
+    if judged:
+        await behaviours.record(connection, found["run_id"], proposal, judged, made)
     await _revise(connection, found["run_id"], revision, "proposal", proposal, now["at"])
     about = {"run": said["run"], "proposal": str(proposal), "claims_revision": revision}
     await append_event(
@@ -659,6 +688,12 @@ async def record_in(
         await append_event(
             connection, found["project_id"], "ingest.claims_recorded", subject_id=said["run"],
             payload={**about, "claims": sorted(str(each) for each in recorded.values())},
+        )  # fmt: skip
+    if judged:
+        await append_event(
+            connection, found["project_id"], "ingest.behaviours_judged", subject_id=said["run"],
+            payload={**about, "recorded": sorted(str(each) for each in made.values()),
+                     "refused": sorted(each.key for each in judged if each.refused is not None)},
         )  # fmt: skip
     if len(recorded) < len(decisions):
         await append_event(
@@ -737,7 +772,11 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
         "ORDER BY p.revision, c.position"
     )
     found["support"] = await rows(
-        "SELECT s.claim_id, s.relationship, s.rationale, s.checked_at, e.* FROM ingest_support s "
+        "SELECT s.claim_id, s.relationship, s.rationale, s.checked_at, e.*, "
+        # What kind of file a citation is into, as the inventory classified it: what a
+        # part of a behaviour is inferred from, or what a document says (I-4.2).
+        "(SELECT i.kind FROM ingest_inventory i WHERE i.run_id = e.run_id AND i.path = e.path) "
+        "AS file_kind FROM ingest_support s "
         "JOIN ingest_evidence e USING (evidence_id) WHERE e.run_id = %s "
         'ORDER BY s.claim_id, e.path COLLATE "C", e.first_line NULLS FIRST, e.last_line, s.relationship'
     )
@@ -750,6 +789,7 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
         "SELECT f.*, p.revision FROM ingest_claim_refusals f JOIN ingest_proposals p "
         "USING (proposal_id) WHERE p.run_id = %s ORDER BY p.revision, f.position"
     )
+    found.update(await behaviours.read(connection, run))
     return found
 
 
@@ -829,6 +869,7 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 "citations": [
                     {
                         "citation": citation(found, each),
+                        "file_kind": each["file_kind"],
                         # The same, as it is stored: nothing has to be read out of text.
                         "path": each["path"],
                         "lines": None
@@ -998,6 +1039,9 @@ def render(found: dict[str, Any]) -> bytes:
                     f"- A supersession of this claim is proposed by `{by}`. It is still current."
                 )
             text.append("")
+    # Only where a run has any: a revision recorded before it had behaviours renders as
+    # it did (I-4).
+    text += behaviours.section(found, claims)
     if found["refusals"]:
         text += ["## Refused", "", "Claims that were handed in and not recorded, and why.", ""]
         text += [

@@ -1,0 +1,535 @@
+"""Behaviours (slice I-4): something the system does that can be seen from outside it,
+written in parts, each resting on claims.
+
+How a part is known is derived, never asserted, and the citation earns it, whatever its
+author said. Of the brief's four dimensions this slice gives one, `inferred`: nothing is
+run until slice I-5, so nothing is observed; a document saying something does not make
+it intended, which waits for the Product Owner's word in slice I-6; and a desired future
+is not taken. Wherever a dimension is shown, so is that nothing was run."""
+
+from __future__ import annotations
+
+import posixpath
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from relay.ingest import inventory
+from relay.persistence.database import Connection
+
+SCHEMA = "relay.ingest.proposal/2"
+PARTS = (
+    ("stimulus", "stimulus"),
+    ("preconditions", "precondition"),
+    ("outcomes", "outcome"),
+    ("failure_modes", "failure_mode"),
+)
+FIELDS = frozenset({"key", "capability", "component", "stimulus", "preconditions", "outcomes",
+                    "failure_modes"})  # fmt: skip
+MOST = 200
+MOST_PARTS = 20
+MOST_REFERENCES = 20
+LONGEST = 2000
+# What a citation must be into for a part to be inferred, and for a document to say it.
+STATIC = ("source", "test")
+DOCUMENT = "documentation"
+
+INFERRED, DOCUMENTED, UNQUALIFIED, NOTHING = (
+    "inferred",
+    "a document says",
+    "recorded, with no qualifying source or test citation",
+    "nothing recorded under it",
+)
+NOTHING_RAN = "Nothing was run: nothing here was observed."
+
+
+class Whole(Exception):
+    """The document cannot be judged at all: said before any write."""
+
+
+@dataclass
+class Judged:
+    key: str
+    position: int
+    capability: str = ""
+    component: str | None = None
+    # Each: (kind, position, text, the claims it rests on).
+    parts: list[tuple[str, int, str, list[uuid.UUID]]] = field(default_factory=list)
+    refused: tuple[str, str] | None = None
+    dropped: list[str] = field(default_factory=list)
+
+
+def check_shape(said: dict[str, Any], can_store: Any) -> None:
+    """What makes a document with behaviours no document at all (I-4-R2.6)."""
+    behaviours = said.get("behaviours", [])
+    if not isinstance(behaviours, list) or not all(isinstance(each, dict) for each in behaviours):
+        raise Whole('"behaviours" is a list of behaviours')
+    if len(behaviours) > MOST:
+        raise Whole(f"a proposal has at most {MOST} behaviours, and this has {len(behaviours)}")
+    keys = [each.get("key") for each in behaviours]
+    if not all(isinstance(each, str) and each and len(each) <= 100 for each in keys):
+        raise Whole('every behaviour has a "key", a short text')
+    if not can_store(keys):
+        raise Whole("a behaviour's key holds a character that cannot be stored")
+    if len(set(keys)) != len(keys):
+        twice = sorted({each for each in keys if keys.count(each) > 1})
+        raise Whole(
+            f"a behaviour's key is used once in a proposal, and these are not: {', '.join(twice)}"
+        )
+
+
+def judge(
+    said: dict[str, Any],
+    recorded: dict[str, uuid.UUID],
+    of_the_proposal: set[str],
+    known: set[str],
+    scopes: tuple[str, ...],
+    asked: tuple[str, ...],
+    can_store: Any,
+) -> list[Judged]:
+    """Each behaviour of a document, judged on its own after its claims: `recorded` is
+    the claims of this proposal that were recorded, by key; `of_the_proposal`, every key
+    it had; `known`, the identities of the run's recorded claims."""
+    judged = []
+    for position, given in enumerate(said.get("behaviours", [])):
+        behaviour = Judged(given["key"], position)
+        judged.append(behaviour)
+        component = given.get("component")
+        if isinstance(component, str) and component and can_store(component):
+            behaviour.component = component
+        if not can_store(given):
+            behaviour.refused = ("text", "it holds a character that cannot be stored")
+            continue
+        if unknown := sorted(set(given) - FIELDS):
+            behaviour.refused = (
+                "fields",
+                (
+                    f"a behaviour has no {', '.join(repr(each) for each in unknown)}: how a "
+                    "behaviour is known is Relay's to derive, and is not said in a proposal"
+                ),
+            )
+            continue
+        capability = given.get("capability")
+        if not isinstance(capability, str) or not capability.strip() or len(capability) > 200:
+            behaviour.refused = ("capability", '"capability" is a short text')
+            continue
+        behaviour.capability = " ".join(capability.split())
+        if (
+            not isinstance(component, str)
+            or not component
+            or component.startswith("/")
+            or ".." in component.split("/")
+        ):
+            behaviour.component = None
+            behaviour.refused = ("component", '"component" is a path of the checkout, or "."')
+            continue
+        component = behaviour.component = posixpath.normpath(component)
+        for within, whose in ((scopes, "the run's"), (asked, "what this call was asked")):
+            if within and (component == "." or not inventory._selects(within, component)):
+                behaviour.refused = (
+                    "component",
+                    f"the component {component} is outside {whose} ({', '.join(within)})",
+                )
+                break
+        if behaviour.refused is not None:
+            continue
+        problem = _parts_of(given, behaviour, recorded, of_the_proposal, known)
+        if problem is not None:
+            behaviour.refused = problem
+            continue
+        if not any(
+            claims for kind, _, _, claims in behaviour.parts if kind in ("outcome", "failure_mode")
+        ):
+            lost = "; ".join(behaviour.dropped) or "none of them names a claim"
+            behaviour.refused = (
+                "rests_on",
+                f"no outcome or failure mode of it rests on a recorded claim: {lost}",
+            )
+    return judged
+
+
+def _parts_of(
+    given: dict[str, Any], behaviour: Judged, recorded: dict[str, uuid.UUID],
+    of_the_proposal: set[str], known: set[str],
+) -> tuple[str, str] | None:  # fmt: skip
+    """A behaviour's parts, in the order written, each with the claims it still rests
+    on. A reference to a claim that was refused, or is not there, is dropped and the
+    part kept, and which part lost which reference is noted (I-4-R2.6)."""
+    for name, kind in PARTS:
+        written = given.get(name)
+        if kind == "stimulus":
+            if written is None:
+                return "parts", 'a behaviour has a "stimulus"'
+            written = [written]
+        elif written is None:
+            written = []
+        if not isinstance(written, list) or len(written) > MOST_PARTS:
+            return "parts", f'"{name}" is a list of at most {MOST_PARTS} parts'
+        for position, part in enumerate(written):
+            if not isinstance(part, dict) or set(part) - {"text", "rests_on"}:
+                return "parts", f'a part of "{name}" has "text" and "rests_on", and nothing else'
+            text = part.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > LONGEST:
+                return "parts", f'a part of "{name}" has "text" of at most {LONGEST} characters'
+            references = part.get("rests_on", [])
+            if not isinstance(references, list) or len(references) > MOST_REFERENCES:
+                return "rests_on", f'"rests_on" is a list of at most {MOST_REFERENCES} references'
+            claims: list[uuid.UUID] = []
+            for reference in references:
+                by_key = reference.get("key") if isinstance(reference, dict) else None
+                by_claim = reference.get("claim") if isinstance(reference, dict) else None
+                if (
+                    not isinstance(reference, dict)
+                    or set(reference) - {"key", "claim"}
+                    or (by_key is None) == (by_claim is None)
+                    or not isinstance(by_key or by_claim, str)
+                ):
+                    return (
+                        "rests_on",
+                        (
+                            'a reference is {"key": …}, to a claim of this proposal, or '
+                            '{"claim": …}, to a claim of this run: one of them'
+                        ),
+                    )
+                where = f"{kind} {position + 1}"
+                if by_key is not None:
+                    if by_key in recorded:
+                        claims.append(recorded[by_key])
+                    elif by_key in of_the_proposal:
+                        behaviour.dropped.append(f"{where} lost {by_key}: that claim was refused")
+                    else:
+                        behaviour.dropped.append(f"{where} lost {by_key}: not in this proposal")
+                    continue
+                try:
+                    identity = uuid.UUID(by_claim)
+                except ValueError, TypeError:
+                    identity = None
+                if identity is not None and str(identity) in known:
+                    claims.append(identity)
+                else:
+                    behaviour.dropped.append(f"{where} lost {by_claim}: no such claim in this run")
+            behaviour.parts.append(
+                (kind, position, " ".join(text.split()), list(dict.fromkeys(claims)))
+            )
+    return None
+
+
+async def record(
+    connection: Connection, run: uuid.UUID, proposal: uuid.UUID, judged: list[Judged],
+    made: dict[str, uuid.UUID],
+) -> None:  # fmt: skip
+    """Write down each behaviour that was not refused, under the identity it was given,
+    with its parts and what each rests on; and each refusal."""
+    for behaviour in judged:
+        if behaviour.refused is not None:
+            await connection.execute(
+                "INSERT INTO ingest_behaviour_refusals (proposal_id, key, position, component, "
+                "failed, reason) VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    proposal,
+                    behaviour.key,
+                    behaviour.position,
+                    behaviour.component,
+                    *behaviour.refused,
+                ),
+            )
+            continue
+        identity = made[behaviour.key]
+        await connection.execute(
+            "INSERT INTO ingest_behaviours (behaviour_id, run_id, proposal_id, position, key, "
+            "capability, component) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (identity, run, proposal, behaviour.position, behaviour.key, behaviour.capability,
+             behaviour.component),
+        )  # fmt: skip
+        for kind, position, text, claims in behaviour.parts:
+            await connection.execute(
+                "INSERT INTO ingest_behaviour_parts (behaviour_id, kind, position, text) "
+                "VALUES (%s, %s, %s, %s)",
+                (identity, kind, position, text),
+            )
+            for claim in claims:
+                await connection.execute(
+                    "INSERT INTO ingest_behaviour_part_claims (behaviour_id, kind, position, "
+                    "claim_id) VALUES (%s, %s, %s, %s)",
+                    (identity, kind, position, claim),
+                )
+
+
+def receipt_of(judged: list[Judged], made: dict[str, uuid.UUID]) -> dict[str, Any]:
+    return {
+        "recorded": [
+            {"key": each.key, "behaviour": str(made[each.key]), "dropped_references": each.dropped}
+            for each in sorted(judged, key=lambda each: each.key)
+            if each.refused is None
+        ],
+        "refused": [
+            {
+                "key": each.key,
+                "check": each.refused[0],
+                "reason": each.refused[1],
+                "dropped_references": each.dropped,
+            }
+            for each in sorted(judged, key=lambda each: each.key)
+            if each.refused is not None
+        ],
+    }
+
+
+async def read(connection: Connection, run: uuid.UUID) -> dict[str, list[dict[str, Any]]]:
+    """A run's behaviours as recorded, in this transaction."""
+
+    async def rows(query: str) -> list[dict[str, Any]]:
+        return [dict(each) for each in await (await connection.execute(query, (run,))).fetchall()]
+
+    return {
+        "behaviours": await rows(
+            "SELECT b.*, p.revision AS proposal_revision, p.handed_in_by, p.origin_call "
+            "FROM ingest_behaviours b JOIN ingest_proposals p USING (proposal_id) "
+            "WHERE b.run_id = %s ORDER BY p.revision, b.position"
+        ),
+        "behaviour_parts": await rows(
+            "SELECT t.* FROM ingest_behaviour_parts t JOIN ingest_behaviours b USING (behaviour_id) "
+            "WHERE b.run_id = %s ORDER BY t.behaviour_id, array_position(ARRAY['stimulus', "
+            "'precondition', 'outcome', 'failure_mode'], t.kind), t.position"
+        ),
+        "behaviour_claims": await rows(
+            "SELECT l.* FROM ingest_behaviour_part_claims l JOIN ingest_behaviours b "
+            "USING (behaviour_id) WHERE b.run_id = %s ORDER BY l.behaviour_id, l.kind, "
+            "l.position, l.claim_id"
+        ),
+        "behaviour_refusals": await rows(
+            "SELECT f.*, p.revision, p.origin_call FROM ingest_behaviour_refusals f "
+            "JOIN ingest_proposals p USING (proposal_id) WHERE p.run_id = %s "
+            "ORDER BY p.revision, f.position"
+        ),
+    }
+
+
+def _earned(claim: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """The citations by which a claim earns `inferred`, and those by which a document
+    says it: a checked citation that supports it, into source or a test, or into
+    documentation. What its author asserted earns nothing either way (I-4.2)."""
+    supports = [each for each in claim["citations"] if each["relationship"] == "supports"]
+    return (
+        [each["citation"] for each in supports if each["file_kind"] in STATIC],
+        [each["citation"] for each in supports if each["file_kind"] == DOCUMENT],
+    )
+
+
+def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each behaviour as it is shown: its parts, each with what stands under it and what
+    earned that; every contradiction that touches a claim it rests on, as the thing that
+    was recorded; and that nothing was run. `claims` is the run's claims as shown."""
+    by_claim = {each["claim"]: each for each in claims}
+    contradicts = [
+        (str(each["source_claim"]), str(each["target_claim"]))
+        for each in found["relations"]
+        if each["type"] == "contradicts"
+    ]
+    said = []
+    for behaviour in found["behaviours"]:
+        identity = behaviour["behaviour_id"]
+        parts = []
+        for part in (each for each in found["behaviour_parts"] if each["behaviour_id"] == identity):
+            under = [
+                by_claim[str(each["claim_id"])]
+                for each in found["behaviour_claims"]
+                if (each["behaviour_id"], each["kind"], each["position"])
+                == (identity, part["kind"], part["position"])
+                and str(each["claim_id"]) in by_claim
+            ]
+            parts.append(_part(part, under, by_claim, contradicts))
+        counts = {state: sum(each["state"] == state for each in parts) for state in
+                  (INFERRED, DOCUMENTED, UNQUALIFIED, NOTHING)}  # fmt: skip
+        said.append(
+            {
+                "behaviour": str(identity),
+                "key": behaviour["key"],
+                "proposal": str(behaviour["proposal_id"]),
+                "from": behaviour["handed_in_by"],
+                "call": None if behaviour["origin_call"] is None else str(behaviour["origin_call"]),
+                "capability": behaviour["capability"],
+                "component": behaviour["component"],
+                "parts": parts,
+                "parts_by_state": counts,
+                # The brief's four dimensions, as far as this slice can say any of them.
+                "observed": False,
+                "inferred": "in full"
+                if counts[INFERRED] == len(parts)
+                else "in part"
+                if counts[INFERRED]
+                else "no",
+                "intended": None,
+                "desired": None,
+                "nothing_was_run": True,
+                "disputed": any(each["contradictions"] for each in parts),
+                "conflict": any(each["conflict"] for each in parts),
+            }
+        )
+    return said
+
+
+def _part(
+    part: dict[str, Any], under: list[dict[str, Any]], by_claim: dict[str, dict[str, Any]],
+    contradicts: list[tuple[str, str]],
+) -> dict[str, Any]:  # fmt: skip
+    earned = {each["claim"]: _earned(each) for each in under}
+    inferring = [each for each in under if earned[each["claim"]][0]]
+    documents = [
+        each for each in under if earned[each["claim"]][1] and not earned[each["claim"]][0]
+    ]
+    state = (
+        INFERRED if inferring else DOCUMENTED if documents else UNQUALIFIED if under else NOTHING
+    )
+    here = {each["claim"] for each in under}
+    contradictions: list[dict[str, Any]] = []
+    for source, target in contradicts:
+        if source in here or target in here:
+            contradictions.append(
+                {
+                    "form": "a relation between two claims, as its proposer reported it",
+                    "claims": [
+                        _brief(by_claim[each]) for each in (source, target) if each in by_claim
+                    ],
+                    "within_this_part": source in here and target in here,
+                }
+            )
+    for claim in under:
+        for cited in claim["citations"]:
+            if cited["relationship"] == "contradicts":
+                contradictions.append(
+                    {
+                        "form": "a citation that contradicts a claim, as its proposer reported it",
+                        "claim": _brief(claim),
+                        "citation": cited["citation"],
+                    }
+                )
+    # The narrow case: under this one part, what the code is inferred to do against
+    # what a document says, each related to the other.
+    against = [
+        (each, other)
+        for each in inferring
+        for other in documents
+        if (each["claim"], other["claim"]) in contradicts
+        or (other["claim"], each["claim"]) in contradicts
+    ]
+    return {
+        "kind": part["kind"],
+        "position": part["position"] + 1,
+        "text": part["text"],
+        "state": state,
+        "earned_by": [
+            {"claim": each["claim"], "citations": earned[each["claim"]][0]} for each in inferring
+        ],
+        # A document's word is shown as agreeing only where nothing recorded disputes it.
+        "a_document_says": [
+            {
+                "claim": each["claim"],
+                "statement": each["statement"],
+                "citations": earned[each["claim"]][1],
+            }
+            for each in documents
+            if not any(each is other for _, other in against)
+        ],
+        "a_document_says_otherwise": [
+            {
+                "inferred": _brief(each),
+                "document": _brief(other),
+            }
+            for each, other in against
+        ],
+        "claims": [
+            {
+                **_brief(each),
+                "asserted_status": each["asserted_status"],
+                "basis": each["basis"],
+                "asserted_by": each["asserted_by"],
+            }
+            for each in under
+        ],
+        "contradictions": contradictions,
+        "conflict": bool(against),
+    }
+
+
+def _brief(claim: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "claim": claim["claim"],
+        "statement": claim["statement"],
+        "citations": [each["citation"] for each in claim["citations"]],
+    }
+
+
+def _one_line(text: str) -> str:
+    return " ".join("".join(each if each.isprintable() else " " for each in text).split())
+
+
+def section(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[str]:
+    """The behaviours of a run for `claims.md`: by capability, then component. Nothing
+    where the run has none and none was refused."""
+    if not found["behaviours"] and not found["behaviour_refusals"]:
+        return []
+    said = [
+        "## Behaviours",
+        "",
+        (
+            f"{NOTHING_RAN} Each part of a behaviour is shown with what stands under it. "
+            "**inferred** means only that a claim under it cites lines that exist in source or "
+            "in a test: not that the part follows from them, and not that anything was seen to "
+            "happen. What is intended is not said here: a document saying something is shown "
+            "as that."
+        ),
+        "",
+    ]
+    everything = shown(found, claims)
+    for capability in sorted({each["capability"] for each in everything}):
+        said += [f"### {_one_line(capability)}", ""]
+        of = [each for each in everything if each["capability"] == capability]
+        for behaviour in sorted(of, key=lambda each: (each["component"], each["behaviour"])):
+            counts = behaviour["parts_by_state"]
+            said += [
+                f"#### `{_one_line(behaviour['component'])}`: behaviour `{behaviour['behaviour']}`",
+                "",
+                f"- From: {_one_line(behaviour['from'])}",
+                "- Its parts: "
+                + "; ".join(f"{count} {state}" for state, count in counts.items() if count),
+            ]
+            for part in behaviour["parts"]:
+                said.append(
+                    f"- {part['kind'].replace('_', ' ')} {part['position']}: "
+                    f"{_one_line(part['text'])} **{part['state']}**"
+                )
+                for earned in part["earned_by"]:
+                    said.append(
+                        f"  - by claim `{earned['claim']}`, which cites "
+                        + ", ".join(f"`{each}`" for each in earned["citations"])
+                    )
+                for document in part["a_document_says"]:
+                    said.append(
+                        f"  - a document says: {_one_line(document['statement'])} (claim "
+                        f"`{document['claim']}`, "
+                        + ", ".join(f"`{each}`" for each in document["citations"])
+                        + ")"
+                    )
+                for otherwise in part["a_document_says_otherwise"]:
+                    said.append(
+                        "  - **a document says otherwise.** Inferred: "
+                        f"{_one_line(otherwise['inferred']['statement'])} (claim "
+                        f"`{otherwise['inferred']['claim']}`). The document: "
+                        f"{_one_line(otherwise['document']['statement'])} (claim "
+                        f"`{otherwise['document']['claim']}`). Reported by their proposer; "
+                        "Relay checked that the cited lines exist"
+                    )
+                if part["state"] == UNQUALIFIED:
+                    for claim in part["claims"]:
+                        said.append(f"  - claim `{claim['claim']}` is recorded under it")
+            said.append("")
+    if found["behaviour_refusals"]:
+        said += ["### Behaviours that were handed in and not recorded", ""]
+        said += [
+            f"- Proposal `{each['proposal_id']}`, key `{_one_line(each['key'])}`: {each['failed']}. "
+            f"{_one_line(each['reason'])}"
+            for each in found["behaviour_refusals"]
+        ]
+        said.append("")
+    return said
