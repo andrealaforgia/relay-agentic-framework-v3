@@ -28,6 +28,21 @@ async def recorded(calling: Calling) -> dict[str, Any]:  # noqa: F811
         return await operations.record(connection, PROJECT)
 
 
+async def budgets_raised(calling: Calling) -> None:  # noqa: F811
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.set_limits(connection, PROJECT, "feature", "F1", Limits(9), "product-owner")
+    async with calling.world.database.connection() as connection:
+        await connection.execute("DELETE FROM budgets WHERE scope = 'project'")
+
+
+async def budgets_lowered(calling: Calling) -> dict[str, Any]:  # noqa: F811
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.set_limits(connection, PROJECT, "feature", "F1", Limits(0), "product-owner")
+    return await recorded(calling)
+
+
 def browser(calling: Calling, broker: Any) -> httpx.AsyncClient:  # noqa: F811
     serving = access.settle(
         bind=None, port=8787, public_origin=None, token=None, require_token=False
@@ -74,6 +89,27 @@ async def test_the_record_says_who_works_what_is_owed_and_what_waits_with_its_co
         f"relay budget raise {waiting['item']} --calls N --project {PROJECT}",
         f"relay show {waiting['item']} --project {PROJECT}",
     ]
+    # The feature itself can be paused or cancelled, whatever waits (S7-S3-1.6); and a
+    # session's turn still being answered is a call in flight (S7-S3-1.7).
+    [feature] = facts["features"]
+    assert feature["commands"] == [
+        f'relay pause F1 --reason "..." --project {PROJECT}',
+        f'relay cancel F1 --reason "..." --project {PROJECT}',
+    ]
+    from relay.application import conversations
+
+    await budgets_raised(calling)
+    talk = await conversations.open_conversation(calling.world.database, PROJECT)
+    await conversations.begin_turn(calling.world.database, talk, "hello", "claude-haiku-5-5")
+    assert sorted(each["role"] for each in (await recorded(calling))["calls_in_flight"]) == [
+        "builder",
+        "interpreter",
+    ]
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE conversation_turns SET gives_up_at = clock_timestamp()")
+    assert [each["role"] for each in (await recorded(calling))["calls_in_flight"]] == ["builder"]
+    facts = await budgets_lowered(calling)
+    [waiting] = facts["waiting_for_you"]
     # Run from another project's checkout, a command that names its project is of the
     # project it names: nothing of where it is run is asked.
     assert (
@@ -163,3 +199,30 @@ async def test_with_redis_away_the_record_is_whole_and_transport_is_unknown(
     assert page.status_code == 200 and "Transport health is unknown" in page.text
     assert "Calls in flight" in page.text and "builder" in page.text
     assert unknown["known"] is False and unknown["streams"] == []
+
+
+def test_each_thing_that_can_be_done_has_the_command_the_command_line_takes() -> None:
+    """S7-S3-1.1, S7-S3-1.2: by the inbox's own names for its actions, for every kind of
+    item; a refused push is retried with a reason and a parked call with none; and a
+    budget is raised by each limit it reached."""
+    from relay.application.inbox import ACTIONS
+
+    for kind, actions in ACTIONS.items():
+        commands = operations.commands_for("P", "item-1", kind, actions, ("cost", "tokens"))
+        assert len(commands) == len(actions) + 1, kind
+        assert all("--project P" in each and "item-1" in each for each in commands), kind
+        assert not [each for each in commands if each.startswith("(")], kind  # none unknown
+    of = operations.commands_for
+    assert of("P", "i", "parked_call", ACTIONS["parked_call"])[:2] == [
+        "relay retry i --project P",
+        "relay set-aside i --project P",
+    ]
+    assert of("P", "i", "refused_push", ("retry",))[0] == 'relay retry i --reason "..." --project P'
+    assert of("P", "i", "gate", ("approve", "request-changes", "reject"))[1:3] == [
+        'relay request-changes i --reason "..." --project P',
+        'relay reject i --reason "..." --project P',
+    ]
+    assert of("P", "i", "budget_used_up", ("raise",), ("cost", "tokens"))[0] == (
+        "relay budget raise i --cost X --tokens N --project P"
+    )
+    assert of("P", "i", "new_kind", ("unheard-of",))[0].startswith("(unheard-of: see `relay show i")

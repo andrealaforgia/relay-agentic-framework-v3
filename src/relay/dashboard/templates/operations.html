@@ -10,16 +10,25 @@
   <h3>{{ each.about }} <span class="state">{{ each.kind | replace("_", " ") }}</span></h3>
   <p class="note">Since {{ each.since }}. What can be done, at a terminal:</p>
   <ul>{% for command in each.commands %}<li><code>{{ command }}</code></li>{% endfor %}</ul>
+  {% for run in each.checks or [] %}
+  <p>Check <strong>{{ run.check }}</strong>: {{ "satisfied" if run.satisfied else "not satisfied" }}. Expected {{ run.expected }}; its run ended with exit code {{ "none" if run.exit_code is none else run.exit_code }}{% if run.why_the_run_does_not_count %}, and does not count: {{ run.why_the_run_does_not_count }}{% endif %}. What it printed is not shown here: <code>relay show {{ each.item }} --project {{ project }}</code>.</p>
+  {% endfor %}
 </article>
+{% endfor %}
+
+<h2>Features</h2>
+{% if not operating.features %}<p>None.</p>{% endif %}
+{% for each in operating.features %}
+<p><strong>{{ each.feature }}</strong> <span class="state">{{ each.state }}</span>{% for command in each.commands %} <code>{{ command }}</code>{% endfor %}</p>
 {% endfor %}
 
 <h2>Workers</h2>
 <p class="note">Workers serve every project of the installation. A worker's fault is shown where it was seen in this project.</p>
-{% if operating.roles_with_no_worker %}<p class="stopped">No worker is alive for: {{ operating.roles_with_no_worker | join(", ") }}. Start them with <code>relay worker ROLE</code>.</p>{% endif %}
+{% if operating.roles_with_no_worker %}<p class="stopped">No worker is alive for: {{ operating.roles_with_no_worker | join(", ") }}. Start one with <code>relay worker start --role ROLE</code>. A red run, an integration and a final check are taken up by the control plane itself: <code>relay up</code>.</p>{% endif %}
 <table>
   {% if operating.workers %}<tr><th>Worker</th><th>Role</th><th>Host</th><th>Alive</th><th>Cannot launch</th></tr>{% endif %}
   {% for each in operating.workers %}
-  <tr><td><code>{{ each.worker }}</code></td><td>{{ each.role }}</td><td>{{ each.host }}</td><td>{{ "yes" if each.alive else "no" }}</td><td>{{ each.cannot_launch | join("; ") or "nothing known" }}</td></tr>
+  <tr><td><code>{{ each.worker }}</code></td><td>{{ each.role }}</td><td>{{ each.host }}</td><td>{{ "yes" if each.alive else "no" }}</td><td>{% for fault in each.cannot_launch %}{{ fault.kind | replace("_", " ") }} for {{ fault.model or "its model" }}{% if fault.effort %}, effort {{ fault.effort }}{% endif %}: {{ fault.remedy }}{% if not loop.last %}; {% endif %}{% else %}nothing known{% endfor %}</td></tr>
   {% endfor %}
 </table>
 
@@ -28,7 +37,7 @@
 <table>
   {% if operating.owed %}<tr><th>Work</th><th>Of</th><th>To</th><th>State</th><th>Owed for</th><th>Held by</th><th>Held for</th></tr>{% endif %}
   {% for each in operating.owed %}
-  <tr><td>{{ each.work }}</td><td>{{ each.of }}</td><td>{{ each.to }}</td><td>{{ each.state }}</td><td>{{ each.owed_for_seconds }} s</td><td>{% if each.held_by %}<code>{{ each.held_by }}</code>{% endif %}</td><td>{% if each.held_for_seconds is not none %}{{ each.held_for_seconds }} s{% endif %}</td></tr>
+  <tr><td>{{ each.work }}</td><td>{{ each.of }}</td><td>{{ each.to }}</td><td>{{ each.state }}</td><td>{{ each.owed_for_seconds }} s</td><td>{{ each.held_by or "" }}</td><td>{% if each.held_for_seconds is not none %}{{ each.held_for_seconds }} s{% endif %}</td></tr>
   {% endfor %}
 </table>
 
@@ -37,7 +46,7 @@
 <table>
   {% if operating.calls_in_flight %}<tr><th>Call</th><th>By</th><th>Of</th><th>Asked for</th><th>Worker</th><th>For</th></tr>{% endif %}
   {% for each in operating.calls_in_flight %}
-  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.of }}</td><td>{{ each.asked_for }}</td><td><code>{{ each.worker }}</code></td><td>{{ each.for_seconds }} s</td></tr>
+  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.of }}</td><td>{{ each.asked_for }}</td><td>{% if each.worker %}<code>{{ each.worker }}</code>{% else %}a session{% endif %}</td><td>{{ each.for_seconds }} s</td></tr>
   {% endfor %}
 </table>
 
@@ -63,7 +72,7 @@
   {% for each in operating.policies %}
   <tr>
     <td>{{ each.feature_id }}</td>
-    <td>{% if each.state == "on" %}on, revision {{ each.revision }}{% else %}{{ each.state }}, revision {{ each.revision }}: {{ each.ended_because }}{% endif %}</td>
+    <td>{% if each.state == "on" and each.hours_passed %}on, revision {{ each.revision }}, but its hours have passed: the next story gate waits for you{% elif each.state == "on" %}on, revision {{ each.revision }}{% else %}{{ each.state }}, revision {{ each.revision }}: {{ each.ended_because }}{% endif %}</td>
     <td>{{ each.stories_approved }} of {{ each.limits.stories }}</td>
     <td>{{ each.counted.retries }}{% if each.limits.retries is not none %} of {{ each.limits.retries }}{% endif %}</td>
     <td>{{ each.counted.findings }}{% if each.limits.findings is not none %} of {{ each.limits.findings }}{% endif %}</td>
@@ -74,7 +83,7 @@
 </table>
 
 <h2>Queues</h2>
-<p class="note">From the record: {{ operating.unpublished }} message(s) written and not yet sent to a queue; {{ operating.dead_letters }} delivery(ies) buried as dead letters.</p>
+<p class="note">From the record: {{ operating.unpublished }} message(s) awaiting publication to a queue, sent before or not; {{ operating.dead_letters }} delivery(ies) buried as dead letters.</p>
 <h3>Transport, as Redis has it now</h3>
 <p class="note">Transport, not record: Redis carries commands to workers and holds nothing Relay relies on. This page only looks at it.</p>
 {% if not queues.known %}
@@ -85,10 +94,10 @@
   {% for each in queues.streams %}
   <tr>
     <td>{{ each.role }}</td>
-    {% if not each.there %}<td colspan="3">no stream yet: nothing has been sent to this role</td>
+    {% if not each.there %}<td colspan="3">no stream present</td>
     {% else %}<td>{{ each.retained }}</td>
     {% if each.has_a_group %}<td>{{ each.unacknowledged }}</td><td>{{ "not said by this Redis" if each.undelivered is none else each.undelivered }}</td>
-    {% else %}<td colspan="2">no worker has read this queue yet: all {{ each.retained }} are waiting</td>{% endif %}
+    {% else %}<td colspan="2">no group figures: this stream has no group for its role</td>{% endif %}
     {% endif %}
   </tr>
   {% endfor %}
