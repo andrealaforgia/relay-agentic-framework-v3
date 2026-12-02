@@ -23,6 +23,8 @@ DEFAULT_DEFINITIONS = {
     "builder": "alf-atdd-developer",
     "qa": "alf-test-design-reviewer",
     "sentinel": "alf-security-assessor",
+    # docs/INGEST.md, section 5: an existing definition where one suffices.
+    "archaeologist": "alf-system-explorer",
 }
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")

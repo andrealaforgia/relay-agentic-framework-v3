@@ -1072,7 +1072,12 @@ async def usage(connection: Any, project_id: str) -> dict[str, Any]:
             (project_id,),
         )
     ).fetchall()
-    return usage_of(project_id, list(calls), list(turns))
+    # Ingestion's calls are the project's own too, of no feature: counted once, here, as
+    # `relay costs` counts them (I-3-R2.6).
+    from relay.ingest.calls import AS_A_CALL
+
+    ingestion = await (await connection.execute(AS_A_CALL, (project_id,))).fetchall()
+    return usage_of(project_id, list(calls), [*turns, *ingestion])
 
 
 def _billed(call: Mapping[str, Any]) -> set[str]:

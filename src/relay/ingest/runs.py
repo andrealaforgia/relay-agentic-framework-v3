@@ -635,6 +635,10 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
         "files_kept": kept["n"],
         "forgotten": found["forgotten_at"] is not None,
         "readiness": "not assessed",
+        # What the run may spend on calls to a model, and what it has.
+        "calls_allowed": found["call_limit"],
+        "calls_admitted": found["calls_admitted"],
+        "cost_limit_usd": None if found["cost_limit_usd"] is None else str(found["cost_limit_usd"]),
         "next": (f"relay ingest resume {run}" if found["state"] == "inventoried" else None),
     }
 

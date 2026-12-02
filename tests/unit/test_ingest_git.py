@@ -4,6 +4,7 @@ first bytes. Against a repository the test makes."""
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -186,3 +187,25 @@ def test_a_file_is_classified_by_its_name_its_place_and_its_first_bytes() -> Non
     assert classify.with_content(of("logo.png"), b"\x89PNG\x00").kind == "binary"
     assert classify.with_content(of("billing/vat.py"), b"def vat") == of("billing/vat.py")
     assert classify.VERSION == "1"
+
+
+def test_a_change_made_in_the_instant_the_index_was_written_is_still_seen(repository: Path) -> None:
+    """Git cannot tell a file from its index entry by their times where the file was
+    changed in the same instant the index was written, and so reads it. Status is asked
+    of a copy of the index: the copy must be of that same instant, or such a change, of
+    the same size, would be taken for no change."""
+    run(repository, "config", "core.trustctime", "false")
+    vat, index = repository / "billing" / "vat.py", repository / ".git" / "index"
+    before = vat.stat()
+    vat.write_text("def vat(net):\n    return net * 1.9\n")  # the same size
+    assert vat.stat().st_size == before.st_size
+    os.utime(vat, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.utime(index, ns=(before.st_atime_ns, before.st_mtime_ns))
+    # Git compares these times by the second. A copy of the index made in a later second
+    # than the index was written is what would hide the change.
+    time.sleep(1.1)
+
+    assert [each.path for each in git.changed(repository)] == ["billing/vat.py"]
+    # As Git itself says, asked afterwards: asked first, it would have rewritten the
+    # index in a way that hides the case.
+    assert "billing/vat.py" in run(repository, "status", "--porcelain")

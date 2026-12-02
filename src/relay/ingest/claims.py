@@ -248,7 +248,9 @@ async def _content(connection: Connection, run: dict[str, Any], row: dict[str, A
     return data
 
 
-def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> None:
+def _judge_claim(
+    decision: Decision, run: dict[str, Any], known: set[str], asked: tuple[str, ...] = ()
+) -> None:
     """The checks of a claim that need nothing read."""
     said, scopes = decision.said, tuple(run["configuration"]["scopes"])
     if not _can_store(said):
@@ -297,6 +299,14 @@ def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> No
     elif scopes and not inventory._selects(scopes, scope):
         return decision.refuse(
             "scope", f"the scope {scope} is outside the run's ({', '.join(scopes)})"
+        )
+    if asked and scope != "." and not inventory._selects(asked, scope):
+        return decision.refuse(
+            "scope", f"the scope {scope} is outside what this call was asked ({', '.join(asked)})"
+        )
+    if asked and scope == ".":
+        return decision.refuse(
+            "scope", f"this call was asked about {', '.join(asked)}, and not the whole checkout"
         )
     relations = []
     for relation in said.get("relations", []):
@@ -435,8 +445,30 @@ async def propose(
     found = await _bound(pool, said, run, project)
     # The run as it is stored, whatever spelling the document used.
     said = {**said, "run": str(found["run_id"])}
+    async with pool.connection() as connection, connection.transaction():
+        return await record_in(connection, found, said, hashlib.sha256(data).hexdigest(), by)
+
+
+async def record_in(
+    connection: Connection,
+    found: dict[str, Any],
+    said: dict[str, Any],
+    digest: str,
+    by: str,
+    *,
+    origin: uuid.UUID | None = None,
+    shown: set[str] | None = None,
+    asked: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Judge a parsed proposal for a bound run and record what it decides, on the
+    caller's connection and in the caller's transaction: so that an ingestion call's
+    reply becomes its proposal and the call becomes `applied` together (I-3-R2.3).
+
+    For a call's proposal: `origin` is the call, and replay is by it, whatever the
+    bytes; `shown` is the paths that call was given, and a citation of any other is
+    refused before the graph is settled; `asked` is the scope that call was asked for,
+    and a claim outside it is refused (I-3.7)."""
     rows = {each["path"]: each for each in found["rows"]}
-    digest = hashlib.sha256(data).hexdigest()
     decisions = {
         claim["key"]: Decision(claim["key"], position, claim)
         for position, claim in enumerate(said["claims"])
@@ -445,12 +477,20 @@ async def propose(
     # claims decides nothing (I-2-R2.3).
     cited: dict[str, dict[str, Any]] = {}
     for decision in decisions.values():
-        for given in decision.said.get("evidence", []):
-            row, why = _eligible(found, rows, given)
+        for cited_as in decision.said.get("evidence", []):
+            named = cited_as.get("path") if isinstance(cited_as, dict) else None
+            if shown is not None and isinstance(named, str) and named not in shown:
+                # Not something this call was shown: a claim about what was not seen is
+                # not this call's to make. Said before anything else is said of the
+                # path, so that a reply learns nothing of a file it was not given
+                # (I-3.7).
+                decision.refuse("evidence", f"{_storable(named)}: not given to this call")
+                continue
+            row, why = _eligible(found, rows, cited_as)
             if row is None:
                 decision.refuse("evidence", why or "")
             else:
-                decision.evidence.append((given, row))
+                decision.evidence.append((cited_as, row))
                 cited[row["path"]] = row
     would_read = sum(each["size"] or 0 for each in cited.values())
     if would_read > MOST_READ:
@@ -458,160 +498,160 @@ async def propose(
             f"judging this proposal would read {would_read} bytes of {len(cited)} files, and "
             f"at most {MOST_READ} are read for one: hand it in as smaller proposals"
         )
-    async with pool.connection() as connection, connection.transaction():
-        await _lock(connection, found["project_id"])
-        # The lock `forget` takes: a proposal is judged wholly before it or wholly after.
-        now = await (
-            await connection.execute(
-                "SELECT forgotten_at, claims_revision, clock_timestamp() AS at FROM ingestion_runs "
-                "WHERE run_id = %s FOR UPDATE",
-                (found["run_id"],),
-            )
-        ).fetchone()
-        assert now is not None
-        before = await (
-            await connection.execute(
-                "SELECT receipt FROM ingest_proposals WHERE run_id = %s AND digest = %s",
-                (found["run_id"], digest),
-            )
-        ).fetchone()
-        if before is not None:
-            return {**before["receipt"], "replayed": True}
-        existing = await (
-            await connection.execute(
-                "SELECT claim_id FROM ingest_claims WHERE run_id = %s", (found["run_id"],)
-            )
-        ).fetchall()
-        known = {str(each["claim_id"]) for each in existing}
-        contents: dict[str, bytes | str] = {}
-        for path in sorted(cited):
-            contents[path] = await _content(connection, found, cited[path])
-        for decision in decisions.values():
-            _judge_claim(decision, found, known)
-            for given, row in decision.evidence:
-                had = contents[row["path"]]
-                if isinstance(had, str):
-                    decision.refuse("evidence", f"{row['path']}: {had}")
-                    continue
-                lines = given.get("lines")
-                if lines is not None and lines[1] > lines_of(had):
-                    decision.refuse(
-                        "evidence",
-                        f"{row['path']}: lines {lines[0]} to {lines[1]} were cited, and the file "
-                        f"has {lines_of(had)}",
-                    )
-            supports = [
-                given for given, _ in decision.evidence if given["relationship"] == "supports"
-            ]
-            if decision.said.get("status") == "supported" and not supports:
-                decision.refuse(
-                    "status", "`supported` needs at least one piece of evidence that supports"
-                )
-        _settle_graph(decisions)
-        proposal = uuid.uuid7()
-        revision = now["claims_revision"] + 1
-        recorded = {key: uuid.uuid7() for key, each in decisions.items() if each.refused is None}
-        receipt = {
-            "schema": "relay.ingest.receipt/1",
-            "proposal": str(proposal),
-            "run": said["run"],
-            "commit": found["commit_hash"],
-            "handed_in_by": by,
-            "judged_at": _utc(now["at"]),
-            "claims_revision": revision,
-            "recorded": [
-                {
-                    "key": key,
-                    "claim": str(recorded[key]),
-                    "dropped_relations": decisions[key].dropped,
-                }
-                for key in sorted(recorded)
-            ],
-            "refused": [
-                {"key": each.key, "check": each.refused[0], "reason": each.refused[1]}
-                for each in sorted(decisions.values(), key=lambda each: each.key)
-                if each.refused is not None
-            ],
-            "replayed": False,
-        }
+    await _lock(connection, found["project_id"])
+    # The lock `forget` takes: a proposal is judged wholly before it or wholly after.
+    now = await (
         await connection.execute(
-            "INSERT INTO ingest_proposals (proposal_id, run_id, digest, handed_in_by, received_at, "
-            "revision, receipt) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            (proposal, found["run_id"], digest, by, now["at"], revision, Jsonb(receipt)),
+            "SELECT forgotten_at, claims_revision, clock_timestamp() AS at FROM ingestion_runs "
+            "WHERE run_id = %s FOR UPDATE",
+            (found["run_id"],),
         )
-        for decision in sorted(decisions.values(), key=lambda each: each.position):
-            if decision.refused is not None:
-                await connection.execute(
-                    "INSERT INTO ingest_claim_refusals (proposal_id, key, position, failed, reason) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (proposal, decision.key, decision.position, *decision.refused),
-                )
+    ).fetchone()
+    assert now is not None
+    before = await (
+        await connection.execute(
+            "SELECT receipt FROM ingest_proposals WHERE origin_call = %s"
+            if origin is not None
+            else "SELECT receipt FROM ingest_proposals WHERE run_id = %s AND digest = %s "
+            "AND origin_call IS NULL",
+            (origin,) if origin is not None else (found["run_id"], digest),
+        )
+    ).fetchone()
+    if before is not None:
+        return {**before["receipt"], "replayed": True}
+    existing = await (
+        await connection.execute(
+            "SELECT claim_id FROM ingest_claims WHERE run_id = %s", (found["run_id"],)
+        )
+    ).fetchall()
+    known = {str(each["claim_id"]) for each in existing}
+    contents: dict[str, bytes | str] = {}
+    for path in sorted(cited):
+        contents[path] = await _content(connection, found, cited[path])
+    for decision in decisions.values():
+        _judge_claim(decision, found, known, asked)
+        for given, row in decision.evidence:
+            had = contents[row["path"]]
+            if isinstance(had, str):
+                decision.refuse("evidence", f"{row['path']}: {had}")
                 continue
-            claim, told = recorded[decision.key], decision.said
+            lines = given.get("lines")
+            if lines is not None and lines[1] > lines_of(had):
+                decision.refuse(
+                    "evidence",
+                    f"{row['path']}: lines {lines[0]} to {lines[1]} were cited, and the file "
+                    f"has {lines_of(had)}",
+                )
+        supports = [given for given, _ in decision.evidence if given["relationship"] == "supports"]
+        if decision.said.get("status") == "supported" and not supports:
+            decision.refuse(
+                "status", "`supported` needs at least one piece of evidence that supports"
+            )
+    _settle_graph(decisions)
+    proposal = uuid.uuid7()
+    revision = now["claims_revision"] + 1
+    recorded = {key: uuid.uuid7() for key, each in decisions.items() if each.refused is None}
+    receipt = {
+        "schema": "relay.ingest.receipt/1",
+        "proposal": str(proposal),
+        "run": said["run"],
+        "commit": found["commit_hash"],
+        "handed_in_by": by,
+        "judged_at": _utc(now["at"]),
+        "claims_revision": revision,
+        "recorded": [
+            {
+                "key": key,
+                "claim": str(recorded[key]),
+                "dropped_relations": decisions[key].dropped,
+            }
+            for key in sorted(recorded)
+        ],
+        "refused": [
+            {"key": each.key, "check": each.refused[0], "reason": each.refused[1]}
+            for each in sorted(decisions.values(), key=lambda each: each.key)
+            if each.refused is not None
+        ],
+        "replayed": False,
+    }
+    await connection.execute(
+        "INSERT INTO ingest_proposals (proposal_id, run_id, digest, handed_in_by, received_at, "
+        "revision, receipt, origin_call) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (proposal, found["run_id"], digest, by, now["at"], revision, Jsonb(receipt), origin),
+    )
+    for decision in sorted(decisions.values(), key=lambda each: each.position):
+        if decision.refused is not None:
             await connection.execute(
-                "INSERT INTO ingest_claims (claim_id, run_id, proposal_id, position, key, kind, "
-                "statement, scope, asserted_status, asserted_by, confidence, confidence_rationale) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    claim, found["run_id"], proposal, decision.position, decision.key, told["kind"],
-                    told["statement"].strip(), decision.scope, told["status"], by, told["confidence"],
-                    told["confidence_rationale"].strip(),
-                ),
-            )  # fmt: skip
-            for given, row in decision.evidence:
-                first, last = given.get("lines") or (None, None)
-                evidence = await (
-                    await connection.execute(
-                        "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, "
-                        "first_line, last_line, content) VALUES (%s, %s, 'file', %s, "
-                        "%s, %s, %s, %s) ON CONFLICT (run_id, path, version, first_line, "
-                        "last_line, content) DO UPDATE SET path = EXCLUDED.path RETURNING evidence_id",
-                        (uuid.uuid7(), found["run_id"], row["path"], row["version"], first, last,
-                         row["content"]),
-                    )
-                ).fetchone()  # fmt: skip
-                assert evidence is not None
-                await connection.execute(
-                    "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale, "
-                    "checked_at) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                    (
-                        claim,
-                        evidence["evidence_id"],
-                        given["relationship"],
-                        given.get("rationale", ""),
-                        # When Relay read it for this claim: a location two proposals
-                        # cite was read for each (I-2-B1.8).
-                        now["at"],
-                    ),
-                )
-        for decision in decisions.values():
-            if decision.refused is not None:
-                continue
-            for relation in decision.relations:
-                target = relation.get("claim") or recorded.get(relation["key"])
-                if target is None:
-                    continue  # dropped, and said so on the receipt
-                await connection.execute(
-                    "INSERT INTO ingest_claim_relations (source_claim, target_claim, type) "
-                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    (recorded[decision.key], target, relation["type"]),
-                )
-        await _revise(connection, found["run_id"], revision, "proposal", proposal, now["at"])
-        about = {"run": said["run"], "proposal": str(proposal), "claims_revision": revision}
-        await append_event(
-            connection, found["project_id"], "ingest.proposal_received", subject_id=said["run"],
-            payload={**about, "digest": digest, "handed_in_by": by, "claims": len(decisions)},
+                "INSERT INTO ingest_claim_refusals (proposal_id, key, position, failed, reason) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (proposal, decision.key, decision.position, *decision.refused),
+            )
+            continue
+        claim, told = recorded[decision.key], decision.said
+        await connection.execute(
+            "INSERT INTO ingest_claims (claim_id, run_id, proposal_id, position, key, kind, "
+            "statement, scope, asserted_status, asserted_by, confidence, confidence_rationale) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                claim, found["run_id"], proposal, decision.position, decision.key, told["kind"],
+                told["statement"].strip(), decision.scope, told["status"], by, told["confidence"],
+                told["confidence_rationale"].strip(),
+            ),
         )  # fmt: skip
-        if recorded:
-            await append_event(
-                connection, found["project_id"], "ingest.claims_recorded", subject_id=said["run"],
-                payload={**about, "claims": sorted(str(each) for each in recorded.values())},
-            )  # fmt: skip
-        if len(recorded) < len(decisions):
-            await append_event(
-                connection, found["project_id"], "ingest.claims_refused", subject_id=said["run"],
-                payload={**about, "refused": receipt["refused"]},
-            )  # fmt: skip
+        for given, row in decision.evidence:
+            first, last = given.get("lines") or (None, None)
+            evidence = await (
+                await connection.execute(
+                    "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, "
+                    "first_line, last_line, content) VALUES (%s, %s, 'file', %s, "
+                    "%s, %s, %s, %s) ON CONFLICT (run_id, path, version, first_line, "
+                    "last_line, content) DO UPDATE SET path = EXCLUDED.path RETURNING evidence_id",
+                    (uuid.uuid7(), found["run_id"], row["path"], row["version"], first, last,
+                     row["content"]),
+                )
+            ).fetchone()  # fmt: skip
+            assert evidence is not None
+            await connection.execute(
+                "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale, "
+                "checked_at) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                (
+                    claim,
+                    evidence["evidence_id"],
+                    given["relationship"],
+                    given.get("rationale", ""),
+                    # When Relay read it for this claim: a location two proposals
+                    # cite was read for each (I-2-B1.8).
+                    now["at"],
+                ),
+            )
+    for decision in decisions.values():
+        if decision.refused is not None:
+            continue
+        for relation in decision.relations:
+            target = relation.get("claim") or recorded.get(relation["key"])
+            if target is None:
+                continue  # dropped, and said so on the receipt
+            await connection.execute(
+                "INSERT INTO ingest_claim_relations (source_claim, target_claim, type) "
+                "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (recorded[decision.key], target, relation["type"]),
+            )
+    await _revise(connection, found["run_id"], revision, "proposal", proposal, now["at"])
+    about = {"run": said["run"], "proposal": str(proposal), "claims_revision": revision}
+    await append_event(
+        connection, found["project_id"], "ingest.proposal_received", subject_id=said["run"],
+        payload={**about, "digest": digest, "handed_in_by": by, "claims": len(decisions)},
+    )  # fmt: skip
+    if recorded:
+        await append_event(
+            connection, found["project_id"], "ingest.claims_recorded", subject_id=said["run"],
+            payload={**about, "claims": sorted(str(each) for each in recorded.values())},
+        )  # fmt: skip
+    if len(recorded) < len(decisions):
+        await append_event(
+            connection, found["project_id"], "ingest.claims_refused", subject_id=said["run"],
+            payload={**about, "refused": receipt["refused"]},
+        )  # fmt: skip
     return receipt
 
 

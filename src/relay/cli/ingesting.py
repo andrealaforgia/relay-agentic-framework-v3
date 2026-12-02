@@ -7,6 +7,7 @@
     relay ingest proposals [--run RUN]
     relay ingest allow PROVIDER [--days N] [--with-uncommitted] | disallow PROVIDER | allowed
     relay ingest limit RUN [--calls N] [--budget USD]
+    relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -40,7 +41,9 @@ from relay.ingest.inventory import SENSITIVE, Limits
 from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
-SUBCOMMANDS = ("status", "report", "resume", "forget", "claims", "proposals", "allowed")
+SUBCOMMANDS = (
+    "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
+)  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
     "into Relay's store, where they stay until `relay ingest forget RUN`. No command "
@@ -102,6 +105,11 @@ def add_parser(commands: Any, which: str) -> None:
     )
     ingesting.add_argument("--calls", help="for limit: how many ingestion calls the run may make")
     ingesting.add_argument("--request-id", help="for allow, disallow and limit: repeat a request")
+    ingesting.add_argument(
+        "--finish",
+        action="store_true",
+        help="for discover: only put right what earlier commands left, and make no call",
+    )
     ingesting.add_argument("--status", help="for claims: only those asserted with this status")
     ingesting.add_argument("--disputed", action="store_true", help="for claims: only the disputed")
     ingesting.add_argument("--json", action="store_true", help="a versioned status, on every exit")
@@ -359,6 +367,89 @@ async def _claims(
     )
 
 
+async def _discover(
+    asked: argparse.Namespace, pool: Pool, broker: Any, project: str, run: str | None,
+    ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest discover`: one call to a model about a run, through the provider's
+    client on this host, or what such a call would be given. The first thing in ingest
+    that sends source anywhere (D-33, D-34)."""
+    import asyncio
+
+    from relay.application.redaction import known_secrets
+    from relay.ingest import calls
+    from relay.providers.boundary_suite import runtime_now
+    from relay.providers.claude import ClaudeAdapter
+    from relay.providers.confinement import boundary_digest
+    from relay.providers.definitions import DEFAULT_DEFINITIONS, find_definition, search_path
+    from relay.runtime import assemble, profile_of, stated_policy
+
+    relay = await assemble(pool, broker)
+    binary = str(relay.settings.get("cli", "claude"))
+    configured = [Path(each) for each in relay.settings.get("definitions", [])]
+    try:
+        definition = find_definition(
+            DEFAULT_DEFINITIONS[calls.ROLE], search_path(configured, project=None, home=Path.home())
+        )
+    except (LookupError, OSError, ValueError) as missing:
+        return ended(2, "refused", f"the Archaeologist's agent definition was not found: {missing}")
+    async with pool.connection() as connection:
+        policy = await stated_policy(connection)
+    profile = profile_of(relay.settings, calls.ROLE)
+    means = calls.Means(
+        packages=Path(relay.settings["workspaces"]) / "ingest-packages",
+        definition=definition,
+        model=profile.model,
+        timeout=profile.timeout,
+        runtime=await asyncio.to_thread(runtime_now, policy, binary),
+        boundaries=relay.boundaries,
+        stated=stated_policy,
+        digest_of=boundary_digest,
+        effort=profile.effort,
+        budget_usd=profile.budget_usd,
+        secrets=known_secrets(os.environ),
+    )
+    if asked.finish:
+        if asked.dry_run or asked.scope:
+            return ended(2, "refused", "--finish makes no call, and takes no scope or dry run")
+        recovered = await calls.recover(pool, project, means)
+        if not asked.json:
+            print(
+                f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['uncertain'])} "
+                f"call(s) found abandoned, {len(recovered['removed'])} package(s) removed"
+            )
+        return ended(0, "finished", None, recovered=recovered)
+    done = await calls.discover(
+        pool, ClaudeAdapter(binary), means, project=project, run=run,
+        scopes=tuple(asked.scope), dry_run=asked.dry_run,
+    )  # fmt: skip
+    if not asked.json:
+        left = "; ".join(f"{count} that {why}" for why, count in done["left_out"].items())
+        given = (
+            f"{done['files_given']} file(s), {done['bytes_given']} bytes, "
+            f"{done['files_redacted']} with something masked. Left out: {left or 'nothing'}"
+        )
+        if asked.dry_run:
+            print(
+                f"A dry run: nothing was sent, written or charged.\nRun {done['run']} would "
+                f"give {done['provider']} ({done['model']}), under approval revision "
+                f"{done['approval_revision']}: {given}"
+            )
+        else:
+            receipt = done.get("receipt")
+            said = f" ({done['reason']})" if done["reason"] else ""
+            print(f"call {done['call']}: {done['state']}{said}")
+            print(f"given to {done['provider']} ({done['model']}): {given}")
+            if receipt:
+                print(
+                    f"its reply became proposal {receipt['proposal']}: {len(receipt['recorded'])} "
+                    f"claim(s) recorded, {len(receipt['refused'])} refused. `relay ingest claims` "
+                    "shows them. Relay checked that each citation exists, and not that it "
+                    "supports its claim."
+                )
+    return ended(0, done["state"], None, **done)
+
+
 async def _write_claims(pool: Pool, run: dict[str, Any]) -> dict[str, Any]:
     """Write a run's claims into its checkout, if the directory at the run's path is still
     that project's checkout. The publisher's own account of what it did."""
@@ -418,6 +509,7 @@ async def run(
         "--disputed": asked.disputed, "--days": asked.days is not None,
         "--with-uncommitted": asked.with_uncommitted, "--calls": asked.calls is not None,
         "--request-id": asked.request_id is not None,
+        "--finish": asked.finish,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -429,6 +521,7 @@ async def run(
             "--with-uncommitted",
             "--calls",
             "--request-id",
+            "--finish",
         },
         "status": {"--run", "--project"},
         "report": {"--run", "--project"},
@@ -437,6 +530,7 @@ async def run(
         "claims": {"--run", "--project", "--status", "--disputed"},
         "proposals": {"--run", "--project"},
         "allowed": {"--project"},
+        "discover": {"--run", "--project", "--scope", "--dry-run", "--finish"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -446,7 +540,7 @@ async def run(
             f"{', '.join(stray)}: nothing was done",
         )  # fmt: skip
     try:
-        async with opened() as (pool, _):
+        async with opened() as (pool, broker):
             await pool.wait(timeout=5.0)
             if doing == "ingest":
                 if len(words) > 1:
@@ -541,6 +635,10 @@ async def run(
                     if not listed:
                         print(f"the source of {project} is approved for no provider")
                 return ended(0, "listed", None, project=project, approvals=listed)
+            if doing == "discover":
+                if project is None:
+                    return ended(2, "refused", "which project is meant was not said")
+                return await _discover(asked, pool, broker, project, identity, ended)
             if doing in ("claims", "proposals"):
                 assert project is not None
                 return await _claims(asked, pool, doing, words, identity, project, ended)

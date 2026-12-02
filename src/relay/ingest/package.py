@@ -193,8 +193,9 @@ async def assemble(
 
 
 def place_of(root: Path, call: str) -> tuple[Path, Path]:
-    """Where a call's package is, and the lock its writer holds, beside it and not in it."""
-    return root / call, root / f"{call}.lock"
+    """Where a call's package is, and the lock its writer holds, beside it and not in it.
+    The package is `<root>/<the call>/tree`, as every workspace a run is confined to is."""
+    return root / call / "tree", root / f"{call}.lock"
 
 
 class Written:
@@ -204,7 +205,7 @@ class Written:
         self.directory, self._lock, self._lock_file = directory, lock, lock_file
 
     def remove(self) -> None:
-        shutil.rmtree(self.directory, ignore_errors=True)
+        shutil.rmtree(self.directory.parent, ignore_errors=True)
         if self._lock >= 0:
             self._lock_file.unlink(missing_ok=True)
             os.close(self._lock)
@@ -225,8 +226,8 @@ def write(package: Package, root: Path, call: str) -> Written:
         raise NotFaithful(f"another writer holds the package of call {call}") from None
     written = Written(directory, lock, lock_file)
     try:
-        shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir(mode=0o700)
+        shutil.rmtree(directory.parent, ignore_errors=True)
+        directory.mkdir(mode=0o700, parents=True)
         for each in package.files:
             target = directory / each.path
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -283,7 +284,7 @@ def sweep(root: Path, has_a_live_owner: Callable[[str], bool]) -> list[str]:
             os.close(lock)
             continue  # its writer is alive
         try:
-            shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(directory.parent, ignore_errors=True)
             lock_file.unlink(missing_ok=True)
             removed.append(call)
         finally:

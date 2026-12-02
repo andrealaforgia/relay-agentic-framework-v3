@@ -138,4 +138,6 @@ def test_the_roles_default_to_the_definitions_the_specification_names() -> None:
         "builder": "alf-atdd-developer",
         "qa": "alf-test-design-reviewer",
         "sentinel": "alf-security-assessor",
+        # The ingest brief's System Archaeologist, by an existing definition (D-33).
+        "archaeologist": "alf-system-explorer",
     }

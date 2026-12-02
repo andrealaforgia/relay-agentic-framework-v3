@@ -465,6 +465,10 @@ async def live_usage(pool: Pool, project_id: str, feature_id: str | None = None)
                     (project_id,),
                 )
             ).fetchall()
+            # And so are ingestion's calls, of a run and of no feature (D-33).
+            from relay.ingest.calls import AS_A_CALL
+
+            calls += await (await connection.execute(AS_A_CALL, (project_id,))).fetchall()
     return {"project": project_id, "feature": feature_id, **account_of(calls)}
 
 

@@ -269,9 +269,13 @@ def changed(root: Path, commit: str | None = None) -> list[Changed]:
         )
         try:
             if index.exists():
-                shutil.copyfile(index, shadow / "index")
+                # With its times: Git reads a file whose entry is as new as the index
+                # itself, since it cannot tell such a file from its entry by their
+                # times. A copy made now would look newer than every entry, and a
+                # change made in the instant the index was written would be missed.
+                shutil.copy2(index, shadow / "index")
                 for shared in index.parent.glob("sharedindex.*"):
-                    shutil.copyfile(shared, shadow / shared.name)
+                    shutil.copy2(shared, shadow / shared.name)
         except OSError as cannot:
             raise GitFailed(f"the index could not be read: {cannot.strerror}") from None
         said = _run(
