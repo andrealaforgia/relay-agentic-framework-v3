@@ -657,6 +657,7 @@ async def read(
     project_id: str,
     *,
     cursor: str | None = None,
+    connecting: Callable[[], Any] | None = None,
     **narrowed: str | None,
 ) -> dict[str, Any]:
     """The lines of the project's current session, after a cursor if one is given, and how
@@ -668,13 +669,17 @@ async def read(
     none yet); `unreadable` (the session is active and its lines could not be read, with
     why). A cursor is of a session and a broker as well as an entry: one of another is
     said to be replaced, and reading starts from what there is."""
-    async with pool.connection() as connection:
+    # How a connection is had for each of the two checks: the pool's own, or one a caller
+    # gives that can write nothing, as the dashboard's does (S8-S2-1.3).
+    connecting = connecting or pool.connection
+    async with connecting() as connection:
         session = await latest(connection, project_id)
         row = await (await connection.execute("SELECT term FROM installation")).fetchone()
     term = int(row["term"]) if row else 0
     said: dict[str, Any] = {
         "session": None if session is None else facts(session),
         "lines": [],
+        "cursors": [],
         "cursor": cursor,
         "replaced": False,
         "kept": None,
@@ -719,7 +724,7 @@ async def read(
         # session or the installation's term changed meanwhile, what was read may be of
         # a session that is over or a Redis the installation has left, and none of it is
         # returned (S8-3.4, S8-S1-1.6).
-        async with pool.connection() as connection:
+        async with connecting() as connection:
             again = await latest(connection, project_id)
             row = await (await connection.execute("SELECT term FROM installation")).fetchone()
         if (
@@ -739,7 +744,7 @@ async def read(
             "state": "unreadable",
             "why": f"Redis could not be asked: {type(failed).__name__}",
         }
-    lines = []
+    lines, cursors = [], []
     for entry, fields in entries:
         try:
             line = json.loads(fields["line"])
@@ -747,10 +752,14 @@ async def read(
             continue
         if _matches(line, narrowed):
             lines.append(line)
+            # Where a reader has got to once it has this line, and no further: a reader
+            # cut off after it resumes at the next, and misses none (S8-S2-1.1).
+            cursors.append(mine + entry)
     return {
         **said,
         "state": "on",
         "lines": lines,
+        "cursors": cursors,
         # Of this stream even before its first entry, so that a quiet follower is told
         # when the session under it changes (S8-S1-1.8).
         "cursor": mine + entries[-1][0]
@@ -806,3 +815,13 @@ def export(destination: Any, lines: list[dict[str, Any]]) -> int:
     finally:
         os.unlink(temporary)
     return len(lines)
+
+
+def cursor_of(typed: str | None) -> str | None:
+    """A cursor as a reader may give one, or None if what was given is not one: a
+    revision, a term, and an entry of a stream or nothing. Nothing else that is typed is
+    carried into a read or echoed back (S8-S2-1.4)."""
+    import re
+
+    shaped = r"\d{1,9}:\d{1,9}:(\d{1,20}-\d{1,20})?"
+    return typed if typed and re.fullmatch(shaped, typed) else None

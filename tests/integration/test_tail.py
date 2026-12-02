@@ -351,6 +351,18 @@ async def test_a_reader_resumes_from_its_cursor_and_is_told_when_it_cannot(
     ]
     assert not live["replaced"]
     assert kinds(await tailing.read(role="qa")) == ["model.said", "model.said.text"]
+    # Each matching line has where a reader has got to with it: cut off after the first
+    # of two, a reader resumes at the second, once (S8-S2-1.1).
+    filtered = await tailing.read(search="line")
+    assert len(filtered["cursors"]) == len(filtered["lines"]) == 4
+    assert len(set(filtered["cursors"])) == 4 and filtered["cursors"][-1] != filtered["cursor"]
+    resumed = await tailing.read(search="line", cursor=filtered["cursors"][0])
+    assert [each["text"] for each in resumed["lines"]] == ["line 1", "line 2", "line 3"]
+    for typed, taken in (
+        (filtered["cursor"], filtered["cursor"]), (f"1:{tailing.term}:", f"1:{tailing.term}:"),
+        ("1:2:3-4\nevent: forged", None), ("../etc", None), ("", None), (None, None),
+    ):  # fmt: skip
+        assert tail.cursor_of(typed) == taken
     assert len((await tailing.read(search="line 2"))["lines"]) == 1
     assert (await tailing.read(call="call-2", search="line"))["lines"] == []
 

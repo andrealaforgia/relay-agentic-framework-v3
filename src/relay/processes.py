@@ -240,6 +240,12 @@ return 1
 """
 
 
+def capture_for(relay: Any, broker: Any, **more: Any) -> Capture:
+    """A worker process's capture for the log tail: with the values of this process's own
+    environment that are secrets by their names, which it masks wherever they appear."""
+    return Capture(relay.pool, broker, relay.installation, known_secrets(os.environ), **more)
+
+
 async def mark(broker: redis.Redis, installation: str, term: int, lasting: int) -> bool:
     """Leave this control plane's term in the Redis it publishes to. False if a later
     term's is there already."""
@@ -343,7 +349,7 @@ async def worker(
     beating = asyncio.create_task(heartbeat())
     # The log tail: this worker watches its calls, and publishes lines only while the
     # Product Owner has a session open for the project (slice 8).
-    capture = Capture(relay.pool, broker, relay.installation, known_secrets(os.environ))
+    capture = capture_for(relay, broker)
     capturing = asyncio.create_task(capture.run(stop))
     serving: Any = Worker(
         session, relay.claims, relay.invocations, provider, relay.tasks[role], relay.boundaries,

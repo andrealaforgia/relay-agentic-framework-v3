@@ -3,15 +3,16 @@
 {% block main %}
 <h1>Logs</h1>
 <p class="note">What this project's calls are doing, while its log tail is turned on. Nothing is captured otherwise. Lines are redacted in the worker before they leave it, as well as Relay can: at the text level a secret of no known shape can be shown. A tail is not a record, and ends with its session.</p>
-<p id="standing">
+<p id="standing" data-project="{{ project }}">
 {% if tail.state == "off" %}
 The tail is off. Turn it on at a terminal: <code>relay logs on --project {{ project }}</code>, or with <code>--level text</code> to see what is written as well as what happens.
 {% elif tail.state == "unreadable" %}
-<span class="stopped">The tail is on at the {{ tail.session.level }} level until {{ tail.session.ends_at }}, and its lines could not be read: {{ tail.why }}.</span>
+The tail is on at the {{ tail.session.level }} level until {{ tail.session.ends_at }}, and its lines could not be read: {{ tail.why }}.
 {% else %}
-The tail is on at the <strong>{{ tail.session.level }}</strong> level, as session {{ tail.session.revision }}, enabled by {{ tail.session.enabled_by }}, until {{ tail.session.ends_at }}. {{ tail.kept }} line(s) kept. Turn it off: <code>relay logs off --project {{ project }}</code>.
+The tail is on at the {{ tail.session.level }} level, as session {{ tail.session.revision }}, enabled by {{ tail.session.enabled_by }}, until {{ tail.session.ends_at }}. Turn it off at a terminal: <code>relay logs off --project {{ project }}</code>.
 {% endif %}
 </p>
+{% if tail.state == "on" %}<p class="note">{{ tail.kept }} line(s) were kept when this page was loaded.</p>{% endif %}
 <form method="get" action="/logs" class="filters">
   <label>role <input name="role" value="{{ asked.role }}" size="12"></label>
   <label>worker <input name="worker" value="{{ asked.worker }}" size="36"></label>
@@ -21,6 +22,7 @@ The tail is on at the <strong>{{ tail.session.level }}</strong> level, as sessio
 </form>
 <pre id="tail" data-stream="{{ stream }}"><span>{% for each in shown %}{{ each }}
 {% endfor %}</span></pre>
+<p id="removed" class="note"></p>
 <p id="live" class="note">Following the tail.</p>
 <script src="/static/logs.js"></script>
 {% endblock %}

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 import redis.asyncio as redis
 import uvicorn
 
@@ -30,6 +31,7 @@ from relay.application.workers import WorkerSession
 from relay.cli import deciding
 from relay.dashboard import access
 from relay.dashboard.app import create
+from relay.processes import capture_for
 from relay.providers.claude import ProviderResult, Request
 from relay.providers.stream import Said, ToolCall
 from tests.integration.fixtures import PRODUCT_OWNER
@@ -78,8 +80,17 @@ class Speaking:
         return result
 
 
+async def until(holds: Any, what: str, patience: float = 20.0) -> None:
+    """Wait for something to be observed, and not for a time to pass."""
+    waited = 0.0
+    while not holds():
+        assert waited < patience, f"never observed: {what}"
+        await asyncio.sleep(0.02)
+        waited += 0.02
+
+
 async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enabled(
-    delivering_world: Delivering, broker: redis.Redis
+    delivering_world: Delivering, broker: redis.Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     at = delivering_world
     pool = at.world.database
@@ -93,7 +104,10 @@ async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enab
 
     # A worker, with its capture, as a worker process has it; and its call under way
     # before anyone has enabled anything.
-    capture = tail.Capture(pool, broker, installation, (SECRET,), every=0.05)
+    # Made as a worker process makes it: it finds for itself which values of its own
+    # environment are secrets.
+    monkeypatch.setenv("WORKER_SERVICE_TOKEN", SECRET)
+    capture = capture_for(SimpleNamespace(pool=pool, installation=installation), broker, every=0.05)
     stop = asyncio.Event()
     capturing = asyncio.create_task(capture.run(stop))
     await at.world.stories.open_feature(PRODUCT_OWNER, PROJECT, "F1", "prices need VAT")
@@ -109,7 +123,11 @@ async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enab
 
     async def say(event: Any) -> None:
         await provider.to_say.put(event)
-        await asyncio.sleep(0.4)  # the worker's two loops, each several times over
+        # Until the worker has taken it and published whatever it made of it.
+        await until(
+            lambda: provider.to_say.empty() and capture._queue.empty() and capture.held == 0,
+            "the event taken up",
+        )
 
     await say(Said("said BEFORE-THE-TAIL"))
 
@@ -135,32 +153,41 @@ async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enab
         features=SimpleNamespace(logs=lambda project, action: set_logs(pool, project, action)),
     )
 
-    async def decided(request: str, asked: str) -> None:
+    def knows(revision: int | None, level: str | None = None) -> bool:
+        view = capture._view(PROJECT)
+        if revision is None:
+            return view is None
+        return view is not None and (view.revision, view.level) == (revision, level)
+
+    async def decided(request: str, asked: str, revision: int | None, level: str | None) -> None:
         decision = await deciding.resolve(relay, PROJECT, "logs", "logs", asked)
         assert (await decision.carry_out(request)).disposition == "effective"
-        await asyncio.sleep(0.4)  # within which the worker learns of it
+        await until(lambda: knows(revision, level), f"the worker learning of {asked}")
 
     seen: list[str] = []
     standings: list[dict[str, Any]] = []
 
-    async def following(reader: httpx.Response, until: str) -> None:
+    async def following(reader: httpx.Response) -> None:
         kind = ""
         async for line in reader.aiter_lines():
             if line.startswith("event: "):
                 kind = line[7:]
-            elif line.startswith("data: "):
-                said = json.loads(line[6:])
-                if kind == "line":
-                    seen.append(said["text"])
-                    if until in said["text"]:
-                        return
-                else:
-                    standings.append(said)
-                    if until == f"state:{said['state']}":
-                        return
+            elif line.startswith("data: ") and kind == "line":
+                seen.append(json.loads(line[6:])["text"])
+            elif line.startswith("data: ") and kind == "tail":
+                standings.append(json.loads(line[6:]))
+
+    def stands(state: str, revision: int | None = None, level: str | None = None) -> bool:
+        if not standings or standings[-1]["state"] != state:
+            return False
+        session = standings[-1]["session"] or {}
+        return revision is None or (session.get("revision"), session.get("level")) == (
+            revision,
+            level,
+        )
 
     try:
-        async with httpx.AsyncClient(timeout=30) as browser:
+        async with httpx.AsyncClient(timeout=60) as browser:
             # Without the token there is no tail to read.
             assert (await browser.get(f"{address}/logs/stream")).status_code == 401
             taken = await browser.post(
@@ -169,41 +196,53 @@ async def test_scenario_13_a_running_call_is_tailed_live_and_redacted_while_enab
             assert taken.status_code == 303
             assert "The tail is off" in (await browser.get(f"{address}/logs")).text
 
-            # The Product Owner enables it, at the text level, while the call goes on.
-            await decided("on-text", "on|text|30")
+            # One reader, open from before the tail is on until after it is off.
             async with browser.stream("GET", f"{address}/logs/stream") as reader:
                 assert reader.status_code == 200
-                speaking = asyncio.create_task(
-                    say(Said(f"ordinary words beside {SECRET} in TEXT-INTERVAL"))
+                reading = asyncio.create_task(following(reader))
+                await until(lambda: stands("off"), "the reader told the tail is off")
+
+                # The Product Owner enables it, at the text level, while the call goes on.
+                await decided("on-text", "on|text|30", 1, "text")
+                await until(lambda: stands("on", 1, "text"), "the reader told it is on at text")
+                await say(Said(f"ordinary words beside {SECRET} in TEXT-INTERVAL"))
+                await until(
+                    lambda: any("TEXT-INTERVAL" in each for each in seen), "the line on the stream"
                 )
-                await asyncio.wait_for(following(reader, "TEXT-INTERVAL"), 20)
-                await speaking
-            # A live, redacted line of the call that was already running.
-            [words] = [each for each in seen if "TEXT-INTERVAL" in each]
-            assert "ordinary words beside [redacted: a value of this worker's environment]" in words
-            assert SECRET not in "\n".join(seen) and "BEFORE-THE-TAIL" not in "\n".join(seen)
-            page = (await browser.get(f"{address}/logs")).text
-            assert "at the <strong>text</strong> level" in page and "TEXT-INTERVAL" in page
-            assert SECRET not in page
+                # A live, redacted line of the call that was already running.
+                [words] = [each for each in seen if "TEXT-INTERVAL" in each]
+                assert (
+                    "ordinary words beside [redacted: a value of this worker's environment]"
+                    in words
+                )
+                assert SECRET not in "\n".join(seen) and "BEFORE-THE-TAIL" not in "\n".join(seen)
+                page = (await browser.get(f"{address}/logs")).text
+                assert "at the text level, as session 1" in page and "TEXT-INTERVAL" in page
+                assert SECRET not in page
 
-            # Its level changed: what is written is no longer shown, and what happens is.
-            await decided("on-activity", "on|activity|30")
-            await say(Said("said in ACTIVITY-INTERVAL"))
-            await say(ToolCall("t-1", "Read", {"file_path": "/etc/ACTIVITY-INPUT"}))
-            quiet = await tail.read(pool, broker, installation, PROJECT)
-            assert [each["kind"] for each in quiet["lines"]] == ["model.said", "tool.called"]
-            assert "ACTIVITY" not in json.dumps(
-                quiet["lines"]
-            ) and "TEXT-INTERVAL" not in json.dumps(quiet["lines"])
-            assert quiet["session"]["revision"] == 2 and quiet["lines"][1]["tool"] == "Read"
+                # Its level changes under the same reader, who is told; and from then
+                # what is written is not shown, and what happens is.
+                before = len(seen)
+                await decided("on-activity", "on|activity|30", 2, "activity")
+                await until(
+                    lambda: stands("on", 2, "activity"), "the reader told it is now at activity"
+                )
+                await say(Said("said in ACTIVITY-INTERVAL"))
+                await say(ToolCall("t-1", "Read", {"file_path": "/etc/ACTIVITY-INPUT"}))
+                await until(lambda: len(seen) >= before + 2, "the two activity lines")
+                since = seen[before:]
+                assert "model.said" in since[0] and "tool.called  tool=Read" in since[1]
+                assert "ACTIVITY" not in "\n".join(since)
 
-            # Turned off, with the call still running: a follower is told, and nothing
-            # said after is anywhere.
-            async with browser.stream("GET", f"{address}/logs/stream") as reader:
-                turning_off = asyncio.create_task(decided("off", "off"))
-                await asyncio.wait_for(following(reader, "state:off"), 20)
-                await turning_off
-            await say(Said("said AFTER-THE-TAIL"))
+                # Turned off, with the call still running: the reader is told, and
+                # nothing said after is anywhere.
+                await decided("off", "off", None, None)
+                await until(lambda: stands("off"), "the reader told the tail is off again")
+                shown = len(seen)
+                await say(Said("said AFTER-THE-TAIL"))
+                await asyncio.sleep(0.5)  # nothing is expected: time for it to be wrong
+                assert len(seen) == shown and "AFTER-THE-TAIL" not in "\n".join(seen)
+                reading.cancel()
             after = await tail.read(pool, broker, installation, PROJECT)
             assert after["state"] == "off" and after["lines"] == []
             assert "The tail is off" in (await browser.get(f"{address}/logs")).text

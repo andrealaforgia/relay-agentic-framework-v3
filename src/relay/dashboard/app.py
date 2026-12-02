@@ -189,7 +189,11 @@ def create(
         async with reading() as connection:
             installation = await installation_of(connection)
         asked = {name: request.query_params.get(name) or None for name in narrowing}
-        return await tail.read(pool, broker, installation, project_id, cursor=cursor, **asked)
+        # Each of the reader's two checks in a transaction that can write nothing, with
+        # the look at Redis between them (S8-S2-1.3).
+        return await tail.read(
+            pool, broker, installation, project_id, cursor=cursor, connecting=reading, **asked
+        )
 
     async def logs(request: Request) -> Response:
         found = await tailed(request)
@@ -206,7 +210,10 @@ def create(
 
     async def logs_stream(request: Request) -> Response:
         # Where a browser that reconnects had got to, or where the page had.
-        cursor = request.headers.get("last-event-id") or request.query_params.get("cursor") or None
+        # Only a cursor that is one: what a reader types is not carried further.
+        cursor = tail.cursor_of(request.headers.get("last-event-id")) or tail.cursor_of(
+            request.query_params.get("cursor")
+        )
 
         async def lines() -> AsyncIterator[str]:
             at, standing = cursor, None
@@ -226,14 +233,15 @@ def create(
                     }
                     yield f"event: tail\ndata: {json.dumps(said)}\n\n"
                 if found["state"] == "on":
-                    at = found["cursor"]
-                    for each in found["lines"]:
+                    # Each line with where a reader has got to once it has that line.
+                    for each, reached in zip(found["lines"], found["cursors"], strict=True):
                         yield (
-                            f"id: {at}\nevent: line\n"
+                            f"id: {reached}\nevent: line\n"
                             f"data: {json.dumps({'text': tail.line_text(each)})}\n\n"
                         )
-                    if not found["lines"]:
-                        yield f"id: {at}\n: nothing new\n\n"
+                    # And then past what was read and did not match, with nothing lost.
+                    at = found["cursor"]
+                    yield f"id: {at}\nevent: read\ndata: {{}}\n\n"
                 elif found["state"] == "off":
                     at = None
                 # A bounded wait, and then the session is asked about afresh (S8-3.4).
