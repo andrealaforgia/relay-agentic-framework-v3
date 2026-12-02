@@ -703,3 +703,130 @@ async def test_the_discover_command_refuses_before_it_reaches_a_provider(
     assert await count(database, "ingest_calls") == 0
     status = with_no_terminal(["ingest", "status"], shell, root).printed
     assert "calls admitted: 0" in status
+
+
+async def test_what_is_asked_again_at_admission_besides_the_approvals_revision(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-3.2, I-3.3: an approval that ran out, a boundary pass that no longer stands, a
+    restated policy and an allowance spent, each between assembly and admission; that a
+    dry run recovers nothing; and that uncommitted source goes only where approved."""
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return 'UNCOMMITTED-BYTES'\n")
+    identity = await a_run(database, shell, shop, "--include-dirty")
+    await allowed(database, identity)  # committed source only
+    provider = StandIn(
+        *(replying(claim("c", path="billing/tests/test_vat.py", lines=[1, 1])) for _ in range(6))
+    )
+    said = {"policy": POLICY}
+
+    async def stated(connection: Any) -> str | None:
+        return said["policy"]
+
+    means = calls.Means(**{**means.__dict__, "stated": stated})
+
+    def changing(how: str) -> Any:
+        async def at(point: str) -> None:
+            if point != "assembled":
+                return
+            if how == "expired":
+                async with database.connection() as connection:
+                    await connection.execute(
+                        "UPDATE ingest_source_approvals SET stated_at = stated_at - interval '2 days', "
+                        "until = clock_timestamp() - interval '1 second'"
+                    )
+            elif how == "no pass":
+                means.boundaries.holding = False  # type: ignore[attr-defined]
+            elif how == "restated":
+                said["policy"] = "another statement"
+            elif how == "spent":
+                async with database.connection() as connection, connection.transaction():
+                    await approvals.set_limit(
+                        connection, "shop", identity, "0", "keep", "product-owner"
+                    )
+
+        return at
+
+    for how, kind in (("no pass", calls.NotBounded), ("restated", calls.NotBounded),
+                      ("spent", calls.NoAllowance), ("expired", calls.NeedsDecision)):  # fmt: skip
+        with pytest.raises(kind) as refused:
+            await calls.discover(
+                database, provider, means, project="shop", run=identity, hold=changing(how)
+            )
+        assert type(refused.value) is kind, how
+        means.boundaries.holding, said["policy"] = True, POLICY  # type: ignore[attr-defined]
+        async with database.connection() as connection, connection.transaction():
+            await approvals.set_limit(connection, "shop", identity, "5", "keep", "product-owner")
+    assert provider.requests == [] and await count(database, "ingest_calls") == 0
+    async with database.connection() as connection, connection.transaction():
+        await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
+
+    # Uncommitted source the run kept is not given under an approval that does not say so.
+    done = await calls.discover(database, provider, means, project="shop", run=identity)
+    assert done["state"] == "applied" and done["uncommitted_source"] is False
+    assert (
+        "billing/vat.py" not in provider.saw[0] and "billing/tests/test_vat.py" in provider.saw[0]
+    )
+    assert not [each for each in provider.saw[0].values() if b"UNCOMMITTED-BYTES" in each]
+    assert done["left_out"][package.UNCOMMITTED] == 1
+
+    # A dry run reads: a reply left recorded and not applied is still that after one.
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    with pytest.raises(Killed):
+        await calls.discover(database, provider, means, project="shop", run=identity, hold=dies)
+    plan = await calls.discover(
+        database, provider, means, project="shop", run=identity, dry_run=True
+    )
+    assert plan["state"] == "planned"
+    assert [each["state"] for each in await call_rows(database)] == ["applied", "returned"]
+    finished = await calls.recover(database, "shop", means)
+    assert len(finished["applied"]) == 1
+
+
+async def test_a_call_that_never_started_is_known_to_have_cost_nothing(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """I-3-R3.1: an admission, counted, and settled as known and nought: a budget with a
+    limit on cost is not left with a call whose cost nobody knows."""
+    from decimal import Decimal
+
+    from relay.application import budgets
+
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity)
+    async with database.connection() as connection, connection.transaction():
+        await budgets.set_limits(
+            connection,
+            "shop",
+            budgets.PROJECT,
+            "",
+            budgets.Limits(calls=5, cost_usd=Decimal(1)),
+            "po",
+        )
+    settled: list[budgets.Use] = []
+    real = budgets.settle
+
+    async def watching(connection: Any, call: uuid.UUID, use: budgets.Use) -> None:
+        settled.append(use)
+        await real(connection, call, use)
+
+    monkeypatch.setattr(budgets, "settle", watching)
+    monkeypatch.setattr(package, "unfaithful", lambda made, directory: "two names became one")
+
+    done = await calls.discover(database, StandIn(), means, project="shop", run=identity)
+
+    assert done["state"] == "not_started"
+    assert [(each.cost_usd, each.tokens) for each in settled] == [(Decimal(0), 0)]
+    async with database.connection() as connection:
+        admitted = await (
+            await connection.execute("SELECT calls_admitted FROM ingestion_runs")
+        ).fetchone()
+        budget = await (await connection.execute("SELECT calls_used FROM budgets")).fetchone()
+    assert admitted is not None and budget is not None
+    assert (admitted["calls_admitted"], budget["calls_used"]) == (1, 1)

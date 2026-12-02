@@ -464,12 +464,30 @@ relay ingest claims
 - The claims are written to `.relay/ingest/runs/<run>/claims.md`, with what was refused and why.
 - Whoever is at the shell may hand in a proposal. It takes no passphrase, and its claims are labelled as an operator's.
 
-**Before a model is given any source,** two things are yours to decide, each with your passphrase. Nothing uses them yet: the command that calls a model is not built.
+**Before a model is given any source,** two things are yours to decide, each with your passphrase.
 
 - `relay ingest allow claude [--days N] [--with-uncommitted]` approves this project's source being given to that provider, for 30 days unless you say otherwise. Uncommitted source that a run kept is covered only if you say `--with-uncommitted`. `relay ingest disallow claude` withdraws it, for calls not yet admitted: what has been given stays given. `relay ingest allowed` shows what stands.
 - `relay ingest limit RUN --calls N [--budget USD]` sets how many calls to a model a run may make, and optionally at most what cost at API prices. A limit you do not name stays; `--budget none` removes the limit on cost. A run with no allowance can make no call.
 
 With `relay ingest`, options go after the words: `relay ingest allow claude --days 7`.
+
+**Asking a model about the architecture.** `relay ingest discover` makes one call to Claude about a run, through the `claude` command on this machine, and records what it replies as claims. It is the only ingest command that sends your source anywhere, and it makes one call each time you run it: never a second by itself.
+
+```console
+relay ingest discover --dry-run
+relay ingest discover --scope billing
+```
+
+- **It needs four things**, and refuses before anything is sent if one is missing: your approval for the provider; an allowance for the run; a stated remote policy (`relay policy state`); and a pass of the bounds a read-only run is held to (`relay doctor`). All four are asked again in the instant the call is admitted, so an approval withdrawn or narrowed while it was preparing stops it.
+- **The model is not given your checkout.** It is given a package Relay writes: only files the run inventoried and classified, in the scope asked, at most 2,000 files and 16 MiB. A sensitive file, a link, a binary, an oversized file and anything Relay's redaction cannot classify are not in it. Neither are two files whose names differ only by case, nor a file whose name itself holds a known secret. Uncommitted source goes only if your approval says `--with-uncommitted`.
+- **What looks like a secret is masked first**, with the lines kept where they were. That is best effort.
+- **`--dry-run`** says what would be given and what would be left out and why, and sends, writes and charges nothing.
+- **Its reply is only ever a proposal.** Each claim is recorded only if Relay finds the lines it cites, in a file that call was given. The model can read and search the package and can do nothing else: it has no tool that writes or runs anything. A file can still mislead it into a wrong claim.
+- **There is no container around the model's run.** It is held by the `claude` command's own tool list and settings, which `relay doctor` tests. The package, which holds only what may be shown, is what does not depend on that.
+- **If the command is interrupted:** a call cut off before its reply was recorded is counted against the allowance, marked as one nobody knows the end of, and never made again by itself. A reply that was recorded is applied by the next `relay ingest discover`, or by `relay ingest discover --finish`, which makes no call.
+- Its cost is in `relay ingest status`, `relay costs`, the dashboard and the project's budget, once in each.
+
+Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
 | --- | --- |
@@ -529,5 +547,5 @@ Every command that decides or sets something prints `request <id>` before it ask
 - **Python projects only have been tried.** The container image and the test commands are whatever the agents and you agree, but nothing else has been exercised.
 - **Models and spending caps cannot be changed from the command line.** Each role uses `claude-sonnet-5-5` with a cap of two US dollars a call unless the installation's settings say otherwise, and there is no command yet to change those settings. `relay session --model` does choose the session's model.
 - **No API.** The dashboard shows and decides nothing; everything is done from the command line.
-- **Ingest takes an inventory and records claims you hand it.** `relay ingest` does not yet read code for meaning, run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
+- **Ingest takes an inventory, records claims, and can ask a model about the architecture, a call at a time.** It has not been run against a real provider. It does not yet run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
 - **Not reviewed to completion.** The design and each step were reviewed by a second model in up to three rounds. No step was accepted outright, and the fixes made after each last round have not been reviewed. `docs/consensus/` has the whole exchange and every reservation.
