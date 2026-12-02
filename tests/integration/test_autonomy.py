@@ -407,3 +407,22 @@ async def test_a_deadline_that_could_not_be_read_back_is_refused(world: StoryWor
     with pytest.raises(ActionRefused, match="at most"):
         await on(world, "a-1", stories=1, hours="100000000")
     assert await policies(world) == []
+
+
+async def test_a_story_gate_keeps_the_costs_it_was_decided_on_and_costs_by_story_has_them_now(
+    world: StoryWorld,
+) -> None:
+    """S6-1.9: frozen with the gate, the story's own apart from its feature's."""
+    from relay.application.usage import story_usage
+
+    gate, _ = await at_the_story_gate(world)
+
+    [item] = await world.stories.inbox(PROJECT)
+    frozen = item.manifest["costs"]
+    assert item.gate_id == gate and frozen["as_of"] == "when this gate opened"
+    assert (frozen["story"], frozen["feature"]) == ("S1", "F1")
+    assert "calls" in frozen and "calls" in frozen["of_the_feature_and_no_story"]
+    now = await story_usage(world.database, PROJECT, "S1")
+    assert now["calls"] == frozen["calls"]
+    with pytest.raises(LookupError, match="no story"):
+        await story_usage(world.database, PROJECT, "S9")

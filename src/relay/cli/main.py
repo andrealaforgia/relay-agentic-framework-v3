@@ -41,6 +41,7 @@ from relay.application.usage import (
     beside_its_summary,
     frozen_account,
     live_usage,
+    story_usage,
     summary_text,
 )
 from relay.application.workers import LostIdentity
@@ -1214,7 +1215,13 @@ async def _costs(asked: argparse.Namespace) -> int:
             # The summary first, and then now: what is frozen can then never know more
             # than what is beside it as the present. And a name that is no feature is
             # refused before either.
-            if asked.summary:
+            if asked.story and (asked.feature or asked.summary):
+                raise LookupError(
+                    "a story's account is asked for by itself: `relay costs --story S1`"
+                )
+            if asked.story:
+                account, frozen = await story_usage(pool, project, asked.story), None
+            elif asked.summary:
                 account, frozen = await beside_its_summary(pool, project, asked.feature)
             else:
                 account, frozen = await live_usage(pool, project, asked.feature), None
@@ -1236,6 +1243,15 @@ async def _costs(asked: argparse.Namespace) -> int:
         )
         return 0
     print(account_text(account))
+    if asked.story:
+        # Apart, and in no story's own figures: the roadmap's proposal and its review.
+        own = account["of_the_feature_and_no_story"]
+        print()
+        print(
+            f"apart, the work of feature {account['feature']} that is of no story (its "
+            "roadmap and the roadmap's review):"
+        )
+        print(account_text({**own, "project": account["project"], "feature": account["feature"]}))
     if asked.summary:
         print()
         print(summary_text(frozen))
@@ -1621,6 +1637,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             acting.add_argument("--reason", required="--reason" in takes)
     costing = commands.add_parser("costs", help="what calls have used, as known now")
     costing.add_argument("feature", nargs="?", help="one feature's (default: the project's)")
+    costing.add_argument(
+        "--story", metavar="STORY", help="one story's, with its feature's own work apart"
+    )
     costing.add_argument(
         "--summary", action="store_true", help="beside it, a completed feature's summary"
     )

@@ -216,7 +216,10 @@ waiting for the Product Owner: nothing
 relay costs            # the project
 relay costs F1         # one feature
 relay costs F1 --summary   # and what was recorded when F1 completed
+relay costs --story S1     # one story, with its feature's own work apart
 ```
+
+A story's gate keeps the story's costs as they stood when the gate opened: that is what you, or an autonomy policy, decided on. `relay costs --story S1` shows them as they stand now, which a late result may have added to. The roadmap's proposal and its review belong to the feature and to no story, so they are listed apart.
 
 Relay keeps four things apart, because adding them together would say something untrue:
 
@@ -254,6 +257,22 @@ What matters of a conversation outlasts it. Its analysis, the questions it meant
 The passphrase is what makes a decision yours. It is read from your terminal and from nowhere else: never from an argument, a file or standard input.
 
 **Never tell it to the Interpreter, or to any AI agent, and do not type it where one can read your terminal.** An agent that knows your passphrase can decide for you, and Relay cannot tell the difference. Change it with `relay passphrase`.
+
+## Pausing and cancelling
+
+```sh
+relay pause F1 --reason "waiting for the design"
+relay resume F1
+relay cancel F1 --reason "no longer wanted"
+```
+
+- **Pause stops new work on the feature.** No call is admitted, no gate opens and nothing is released. Work claimed and not started is handed back.
+- **A call already running finishes.** Its result is kept with what it used, and applied when you resume. A push already authorised still lands.
+- **Resume takes up where it stopped.** Held results are applied, gates that became due open, and waiting work is announced again.
+- **Cancel ends the feature for good.** It cannot be undone or resumed. Its open gates and questions close, and its inbox items go.
+- **A cancelled feature's running calls still finish and are still counted.** What they used appears in `relay costs` once, and counts against the project's budget. Their results are recorded and never applied: no gate, no approval, no further work.
+- **A story cannot be cancelled alone.** Cancel its feature, or send the story back with `relay request-changes`.
+- **A pause, a question, a used-up budget are separate stops.** Lifting one leaves the others.
 
 ## Budgets
 

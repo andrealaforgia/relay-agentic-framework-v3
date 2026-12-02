@@ -264,6 +264,55 @@ async def _require_feature(connection: Any, project_id: str, feature_id: str) ->
         raise NoSuchFeature(f"there is no feature {feature_id!r} in {project_id}")
 
 
+_CALLS = (
+    "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
+    "v.price_table, v.provider, v.model, v.envelope->'modelUsage' AS billed_by_model "
+    "FROM invocations v JOIN assignments a USING (assignment_id) WHERE a.project_id = %s "
+)
+
+
+async def story_account(
+    connection: Any, project_id: str, feature_id: str, story_id: str
+) -> dict[str, Any]:
+    """A story's account as it is known now, on the caller's connection: its own calls,
+    by the work they were admitted for; and, apart, the work of its feature that is of no
+    story (the roadmap's proposal and its review), which no story's account includes
+    (S6-1.9)."""
+    own = await (
+        await connection.execute(
+            _CALLS + "AND a.story_id = %s ORDER BY v.started_at", (project_id, story_id)
+        )
+    ).fetchall()
+    of_the_feature = await (
+        await connection.execute(
+            _CALLS + "AND a.feature_id = %s AND a.story_id IS NULL ORDER BY v.started_at",
+            (project_id, feature_id),
+        )
+    ).fetchall()
+    return {
+        "project": project_id,
+        "feature": feature_id,
+        "story": story_id,
+        **account_of(own),
+        "of_the_feature_and_no_story": account_of(of_the_feature),
+    }
+
+
+async def story_usage(pool: Pool, project_id: str, story_id: str) -> dict[str, Any]:
+    """`relay costs --story`: a story's account as it stands now, which a late result may
+    have added to since its gate froze what a decision saw."""
+    async with pool.connection() as connection:
+        of = await (
+            await connection.execute(
+                "SELECT feature_id FROM stories WHERE project_id = %s AND story_id = %s",
+                (project_id, story_id),
+            )
+        ).fetchone()
+        if of is None:
+            raise NoSuchFeature(f"there is no story {story_id!r} in {project_id}")
+        return await story_account(connection, project_id, of["feature_id"], story_id)
+
+
 async def live_usage(pool: Pool, project_id: str, feature_id: str | None = None) -> dict[str, Any]:
     """The account of a project's calls, or of one feature's, as it is known now. A
     feature that has made no call yet has an account of nothing; a name that is no
@@ -346,7 +395,9 @@ def account_text(account: Mapping[str, Any]) -> str:
     """The same facts, for a person: every estimate labelled an estimate, with its table,
     and whatever is not known said to be unknown."""
     of = (
-        f"feature {account['feature']} of {account['project']}"
+        f"story {account['story']} of feature {account['feature']} of {account['project']}"
+        if account.get("story")
+        else f"feature {account['feature']} of {account['project']}"
         if account.get("feature")
         else f"project {account['project']}"
     )

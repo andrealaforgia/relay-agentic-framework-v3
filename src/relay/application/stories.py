@@ -816,6 +816,15 @@ async def _evaluate_story_gate(connection: Connection, project_id: str, story_id
         (project_id, story_id),
     )
     manifest = await _story_review(connection, story, listed, assessment)
+    # The story's account as it stands at this moment: what the person, or the policy,
+    # decides on. Frozen with the gate; `relay costs --story` has it as it stands later
+    # (S6-1.9).
+    from relay.application.usage import story_account  # it imports this module's callers
+
+    manifest["costs"] = {
+        "as_of": "when this gate opened",
+        **await story_account(connection, project_id, story["feature_id"], story_id),
+    }
     basis = _story_basis(story, assessment, await story_basis(connection, project_id, story_id))
     # Story, then project, then feature, then the policy: the order a decision takes
     # them in, so that turning a policy off and approving under it are one after the
