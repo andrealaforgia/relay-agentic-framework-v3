@@ -218,3 +218,61 @@ def test_relays_own_output_and_a_submodule_are_not_inventoried_or_entered(
 
     assert (rows["vendor/library"].kind, rows["vendor/library"].state) == ("submodule", "excluded")
     assert not [each for each in rows if each.startswith(("vendor/library/", ".relay"))]
+
+
+def test_a_parent_directory_that_has_become_a_link_is_not_read_through(
+    repository: Path, tmp_path: Path
+) -> None:
+    """I-2.6: the open itself refuses, whatever was checked before it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "app.ts").write_text("export const stolen = 1;\n")
+    assert inventory._read_inside(repository, "web/app.ts", 1000)[0] == b"export const app = 1;\n"
+    os.rename(repository / "web", repository / "web-moved")
+    os.symlink(outside, repository / "web")
+
+    with pytest.raises(OSError):
+        inventory._read_inside(repository, "web/app.ts", 1000)
+    os.symlink(outside / "app.ts", repository / "direct.ts")
+    with pytest.raises(OSError):
+        inventory._read_inside(repository, "direct.ts", 1000)
+
+
+def test_a_committed_file_of_a_sensitive_name_is_listed_and_not_read(repository: Path) -> None:
+    """I-3.5: the rule is of the path, whatever its version."""
+    (repository / "deploy").mkdir()
+    (repository / "deploy" / ".env.production").write_text("#!/usr/bin/env python\nTOKEN=1\n")
+    run(repository, "add", "-f", "deploy/.env.production")
+    run(repository, "commit", "-q", "-m", "a committed settings file")
+
+    taken = inventory.take(repository, git.head(repository).commit)
+    row = by_path(taken)["deploy/.env.production"]
+
+    assert (row.state, row.version) == ("metadata only", "commit")
+    assert "sensitive-file rules: not read" in row.reason
+    # Not read: its first line would have said it was a Python script.
+    assert row.kind == "configuration" and row.language is None
+
+
+def test_an_object_that_is_not_there_is_unavailable_and_is_not_fetched(
+    repository: Path, tmp_path: Path
+) -> None:
+    """I-2.6: with a remote that has the object and promises it, nothing is fetched."""
+    commit = git.head(repository).commit
+    source = tmp_path / "source.git"
+    run(tmp_path, "clone", "-q", "--bare", str(repository), str(source))
+    wanted = next(
+        each for each in git.listed(repository, commit, "billing") if each.path.endswith("vat.py")
+    )
+    (repository / ".git" / "objects" / wanted.oid[:2] / wanted.oid[2:]).unlink()
+    run(repository, "remote", "add", "origin", f"file://{source}")
+    run(repository, "config", "remote.origin.promisor", "true")
+    run(repository, "config", "extensions.partialClone", "origin")
+
+    with pytest.raises(git.Unavailable):
+        git.blob(repository, wanted.oid, 100)
+    row = by_path(inventory.take(repository, commit))["billing/vat.py"]
+
+    assert row.state == "unexamined" and "was not fetched" in row.reason
+    assert not (repository / ".git" / "objects" / wanted.oid[:2] / wanted.oid[2:]).exists()
+    assert not list((repository / ".git" / "objects" / "pack").glob("*.pack"))

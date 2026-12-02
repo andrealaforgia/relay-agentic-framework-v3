@@ -160,7 +160,8 @@ def listed(root: Path, commit: str, directory: str = "") -> list[Entry]:
                 kind,
                 mode,
                 oid,
-                None if size == "-" else int(size),
+                # `-` for what is not a blob; and not a number for a blob that is not there.
+                int(size) if size.isdigit() else None,
             )
         )
     return sorted(entries, key=lambda each: os.fsencode(each.path))

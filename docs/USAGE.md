@@ -411,6 +411,50 @@ When a required review cannot get a counterpart, because no worker is running, i
 
 The board and `relay session` show each review under way, its rounds and calls, and whose turn it is. At the gate, the review shows what the counterpart raised, how the Analyst answered, and in which round each was settled, beside how the review ended.
 
+## An inventory of an existing repository
+
+`relay ingest` is the start of Relay learning a codebase it did not write. So far it does one thing: it takes an **inventory** of the files of a commit. No model is called and nothing of the repository is run, so it costs nothing.
+
+**Readiness is not assessed.** An inventory is not an understanding: it says what files there are and what kind each seems to be, not what the system does.
+
+```console
+cd ~/code/shop
+relay init            # once: ingest needs a registered project
+relay ingest . --dry-run
+relay ingest .
+```
+
+- **A run is of the checkout at the path you give**, and of the project that checkout is registered as. `--project` or `RELAY_PROJECT` naming another project makes it refuse.
+- **It must be on the project's trunk.** For any other branch, or a detached `HEAD`, say `--project P --at-this-commit`; the run is then marked as not of the trunk.
+- **`--scope billing --scope 'web/*.ts'`** narrows it. A scope is a directory, written from the checkout's root, or a glob. A subdirectory given as the path is a scope too.
+- **`--dry-run`** prints what a run would cover and writes nothing: no run, no event, no file.
+- **`--json`** prints a status with a `schema` on every exit.
+
+**What it reads.** Relay uses Git's status for what has changed, and takes its inventory content from committed blobs. Your uncommitted work is listed, by path, as Git reports it, and is not read.
+
+**`--include-dirty`** reads the working versions of changed and untracked files instead, and **copies the bytes it read into Relay's store**, at most 64 MiB a run. No command returns them. `relay ingest forget <run>` removes them, with your passphrase. Relay does not open, and does not keep, the working copy of a file that Git ignores or that matches the project's sensitive-file rules (`.env` and its variants, private keys, credential stores). Git itself may read a tracked file to tell whether it has changed. The rules go by name: a secret in a file of an ordinary name is kept if that file is included.
+
+**What it writes**, under `.relay/ingest/` of the checkout and nowhere else:
+
+| File | What it is |
+| --- | --- |
+| `runs/<run>/report.md` | The run's report: coverage, kinds of file, what was not read and why |
+| `runs/<run>/manifest.yaml` | The same in a form a program can read |
+| `manifest.yaml` | The manifest of the project's latest run |
+
+Relay replaces one of these only while it is exactly as Relay wrote it. A file you have edited is left alone, and the command says so. Relay does not commit `.relay`; whether to version it or ignore it is yours to decide.
+
+**Limits.** 50,000 files; 64 KiB read of each to classify it; files over 1 MiB are listed and not read. What a limit left out is reported as not listed, and Relay does not count what it did not list.
+
+| Command | What it does |
+| --- | --- |
+| `relay ingest status [--run RUN]` | How a run stands |
+| `relay ingest report [--run RUN]` | A run's report, from Relay's store, wherever the checkout is now |
+| `relay ingest resume RUN` | Finish publishing an interrupted run. Refuses if the checkout has moved to another commit |
+| `relay ingest forget RUN` | Remove the uncommitted file contents a run kept |
+
+Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
+
 ## When something stops
 
 Start with:
@@ -455,6 +499,6 @@ Every command that decides or sets something prints `request <id>` before it ask
 - **One feature is delivered at a time** in a project. Others wait their turn.
 - **Python projects only have been tried.** The container image and the test commands are whatever the agents and you agree, but nothing else has been exercised.
 - **Models and spending caps cannot be changed from the command line.** Each role uses `claude-sonnet-5-5` with a cap of two US dollars a call unless the installation's settings say otherwise, and there is no command yet to change those settings. `relay session --model` does choose the session's model.
-- **No web interface and no API.** The command line is all there is.
-- **No way to import an existing backlog or codebase analysis.**
+- **No API.** The dashboard shows and decides nothing; everything is done from the command line.
+- **Ingest only takes an inventory.** `relay ingest` does not yet read code for meaning, run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
 - **Not reviewed to completion.** The design and each step were reviewed by a second model in up to three rounds. No step was accepted outright, and the fixes made after each last round have not been reviewed. `docs/consensus/` has the whole exchange and every reservation.
