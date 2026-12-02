@@ -1,5 +1,14 @@
 {% extends "base.html" %}
-{% block title %}Usage and cost{% endblock %}
+{% block title %}Usage and cost
+<h2>Each call</h2>
+{% if not usage.calls %}<p>None.</p>{% endif %}
+<table>
+  {% if usage.calls %}<tr><th>Call</th><th>By</th><th>For</th><th>State</th><th>Asked for</th><th>Billed under</th><th>Charged (US dollars, API prices)</th><th>Estimated</th></tr>{% endif %}
+  {% for each in usage.calls %}
+  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.story or each.feature or "the project" }}</td><td>{{ each.state }}</td><td>{{ each.asked_for }}</td><td>{{ each.billed_under | join(", ") or "not said" }}</td><td>{{ each.charged_usd }}</td><td>{{ each.estimated_usd }}</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}
 {% block main %}
 <h1>Usage and cost</h1>
 <p class="note">{{ usage.said }}</p>
@@ -46,4 +55,13 @@
 <h3>{{ name }}</h3>
 <pre>{{ account.as_relay_costs_says_it }}</pre>
 {% endfor %}
+
+<h2>Each call</h2>
+{% if not usage.calls %}<p>None.</p>{% endif %}
+<table>
+  {% if usage.calls %}<tr><th>Call</th><th>By</th><th>For</th><th>State</th><th>Asked for</th><th>Billed under</th><th>Charged (US dollars, API prices)</th><th>Estimated</th></tr>{% endif %}
+  {% for each in usage.calls %}
+  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.story or each.feature or "the project" }}</td><td>{{ each.state }}</td><td>{{ each.asked_for }}</td><td>{{ each.billed_under | join(", ") or "not said" }}</td><td>{{ each.charged_usd }}</td><td>{{ each.estimated_usd }}</td></tr>
+  {% endfor %}
+</table>
 {% endblock %}

@@ -1540,7 +1540,9 @@ async def in_full(
             "FROM exchange_findings WHERE exchange_id = %s UNION ALL SELECT f.finding_id, "
             "o.finding_id, o.inherited_of FROM first f JOIN exchange_findings o "
             "ON o.finding_id = f.inherited_of) "
-            "SELECT x.*, r.number AS first_raised_in FROM exchange_findings x "
+            "SELECT x.*, r.number AS first_raised_in, r.exchange_id AS first_raised_review, "
+            "(SELECT v.exchange_id FROM exchange_rounds v WHERE v.round_id = x.resolved_in) "
+            "AS resolved_review FROM exchange_findings x "
             "JOIN first f ON f.finding_id = x.finding_id AND f.inherited_of IS NULL "
             "JOIN exchange_findings o ON o.finding_id = f.origin "
             "JOIN exchange_rounds r ON r.round_id = o.raised_in "
@@ -1554,12 +1556,15 @@ async def in_full(
             "FROM exchange_requests WHERE exchange_id = %s UNION ALL SELECT f.request_id, "
             "o.request_id, o.inherited_of FROM first f JOIN exchange_requests o "
             "ON o.request_id = f.inherited_of) "
-            "SELECT x.*, r.number AS first_raised_in, a.number AS answered_in_number "
+            "SELECT x.*, r.number AS first_raised_in, r.exchange_id AS first_raised_review, "
+            "a.number AS answered_in_number, a.exchange_id AS answered_review, "
+            "c.number AS closed_in_number, c.exchange_id AS closed_review "
             "FROM exchange_requests x "
             "JOIN first f ON f.request_id = x.request_id AND f.inherited_of IS NULL "
             "JOIN exchange_requests o ON o.request_id = f.origin "
             "JOIN exchange_rounds r ON r.round_id = o.raised_in "
             "LEFT JOIN exchange_rounds a ON a.round_id = x.answered_in "
+            "LEFT JOIN exchange_rounds c ON c.round_id = x.closed_in "
             "WHERE x.exchange_id = %s ORDER BY x.request_id",
             (exchange_id, exchange_id),
         )
@@ -1603,6 +1608,10 @@ async def in_full(
             {
                 "finding": str(each["finding_id"]),
                 "raised_in_round": each["first_raised_in"],
+                # The review that round was of: this one, or an earlier one it was
+                # carried on from. A round's number alone does not say (S7-S2-2.4).
+                "raised_in_review": str(each["first_raised_review"]),
+                "resolved_in_review": _text(each["resolved_review"]),
                 "carried_on": each["inherited_of"] is not None,
                 "blocking": each["blocking"],
                 "state": each["state"],
@@ -1618,6 +1627,10 @@ async def in_full(
             {
                 "request": str(each["request_id"]),
                 "raised_in_round": each["first_raised_in"],
+                "raised_in_review": str(each["first_raised_review"]),
+                "answered_in_review": _text(each["answered_review"]),
+                "closed_in_round": each["closed_in_number"],
+                "closed_in_review": _text(each["closed_review"]),
                 "carried_on": each["inherited_of"] is not None,
                 "asked": each["asked"],
                 # unanswered; answered, and awaiting the counterpart's review; or closed.
@@ -1665,6 +1678,10 @@ def _retained(turn: Mapping[str, Any], recorded_at: Any = None) -> list[dict[str
             }
         )
     return kept
+
+
+def _text(value: Any) -> str | None:
+    return None if value is None else str(value)
 
 
 def _disposition(reply: Any) -> str | None:

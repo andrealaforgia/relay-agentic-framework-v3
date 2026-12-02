@@ -79,7 +79,7 @@ async def test_a_review_not_agreed_and_then_approved_shows_both_and_what_is_outs
 
     assert before.status_code == 200 and "not agreed: a counterpart reviewed it" in before.text
     assert "exports are &lt;b&gt;zero-rated&lt;/b&gt;" in before.text  # shown, not run
-    assert "Raised by the counterpart in round 1" in before.text and "blocking" in before.text
+    assert "raised by the counterpart in round 1" in before.text and "blocking" in before.text
     assert "CHALLENGE (took effect; recorded by Relay at " in before.text
     assert "What was reviewed" in before.text and "100 net is shown as 120" in before.text
     # The outcome stays what the gate showed; the approval is a person's decision beside it.
@@ -100,6 +100,12 @@ async def test_a_review_not_agreed_and_then_approved_shows_both_and_what_is_outs
     # still shown as it was (S7-S2-1.3).
     assert facts["outstanding"] == [] and len(facts["outstanding_when_the_gate_opened"]) == 1
     assert "What was outstanding when its gate opened" in after.text
+    # Each claim has its identity beside it, which a verdict or an answer names
+    # (S7-S2-2.5); and one a person decided past is said to be that.
+    [settled] = facts["other_findings"]
+    assert f"Finding <code>{settled['finding']}</code>" in after.text
+    assert "disposed of: the Product Owner decided past it" in after.text
+    assert facts["asked_and_open_when_the_gate_opened"] == []
     assert after.text.count("exports are &lt;b&gt;zero-rated&lt;/b&gt;") >= 2
     assert [each["number"] for each in facts["rounds"]] == [1]  # no round nought
     assert [each["exchange"] for each in listed["reviews"]] == [identity]

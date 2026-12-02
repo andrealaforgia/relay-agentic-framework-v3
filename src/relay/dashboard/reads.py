@@ -736,7 +736,10 @@ def _reply_shown(reply: Mapping[str, Any]) -> dict[str, Any]:
         # else, since nothing of a late reply is applied (S7-S2-1.4).
         "verdicts": _plain(said.get("verdicts") or []),
         "findings": _plain(said.get("findings") or []),
-        "requests": _plain(said.get("requests") or []),
+        # What it asked for: new questions, and earlier requests it asks again, as the
+        # counterpart's reply names them (S7-S2-2.1).
+        "asks": _plain(said.get("asks") or []),
+        "repeats": _plain(said.get("repeats") or []),
     }
 
 
@@ -754,6 +757,12 @@ def _reviewed(material: Any) -> list[dict[str, Any]]:
         for each in stories or []
         if isinstance(each, Mapping)
     ]
+
+
+def _decisions_reviewed(material: Any) -> Any:
+    """The decisions a round put before the counterpart with the stories: a review is of
+    both, and an acceptance is of exactly these (S7-S2-2.3)."""
+    return _plain(material.get("decisions") if isinstance(material, Mapping) else None)
 
 
 async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str, Any] | None:
@@ -788,7 +797,12 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
         await connection.execute(
             # What the gate showed of the review when it opened: what a person approved
             # past, if they did, stays here whatever was disposed of since (S7-S2-1.3).
-            "SELECT manifest->'review'->'outstanding' AS outstanding FROM gates "
+            "SELECT manifest->'review'->'outstanding' AS outstanding, "
+            # And the requests still open then, and why an acceptance did not make it
+            # agreed, if that is what happened (S7-S2-2.2, S7-S2-2.3).
+            "manifest->'review'->'asked' AS asked, "
+            "manifest->'review'->'accepted_other_material' AS accepted_other_material "
+            "FROM gates "
             "WHERE project_id = %s AND gate_id::text = %s",
             (project_id, whole["gate_id"] or ""),
         )
@@ -799,6 +813,13 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
         "outstanding_when_the_gate_opened": (
             None if frozen is None else _plain(frozen["outstanding"] or [])
         ),
+        "asked_and_open_when_the_gate_opened": (
+            None if frozen is None else _plain(frozen["asked"] or [])
+        ),
+        "accepted_other_material": (
+            None if frozen is None else _plain(frozen["accepted_other_material"])
+        ),
+        "this_review": whole["exchange_id"],
         "state": whole["state"],
         "outcome": {
             "agreed": "agreed: a counterpart reviewed it and accepted what was shown",
@@ -827,6 +848,7 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
                 "state": each["state"],
                 "issued_at": each["issued_at"].isoformat(timespec="seconds"),
                 "reviewed": _reviewed(each["material"]),
+                "decisions_reviewed": _decisions_reviewed(each["material"]),
                 "replies": [_reply_shown(reply) for reply in each["replies"]],
                 # The Analyst's answer in this round, as written.
                 "the_analyst_responded": _plain(each["response"]),
@@ -1055,6 +1077,25 @@ def _billed(call: Mapping[str, Any]) -> set[str]:
     }
 
 
+def _divided(call: Mapping[str, Any]) -> bool:
+    """Whether the provider said what each model it billed a call under was charged: on
+    the lines of its usage, or, for a call recorded before those kept it, in the
+    provider's own breakdown by model. The rule the account itself goes by (S7-S2-2.6)."""
+    if any(
+        isinstance(line, Mapping) and line.get("provider_cost_usd") is not None
+        for line in call["usage"] or ()
+    ):
+        return True
+    breakdown = call.get("billed_by_model")
+    return isinstance(breakdown, Mapping) and any(
+        isinstance(each, Mapping) and each.get("costUSD") is not None for each in breakdown.values()
+    )
+
+
+def _amount(value: Any) -> str:
+    return "unknown" if value is None else str(value)
+
+
 def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, Any]:
     """The account of a project's calls and its Interpreter's turns, and its parts."""
     from relay.application.usage import _by_the_budgets_rule, account_of, account_text, cost_text
@@ -1123,9 +1164,22 @@ def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, A
             for each in everything
             if each["provider_cost_usd"] is not None
             and len(_billed(each)) > 1
-            and not any(
-                isinstance(line, Mapping) and line.get("provider_cost_usd") is not None
-                for line in each["usage"] or ()
-            )
+            and not _divided(each)
+        ],
+        # Each call, so that any one can be traced: what it was for, what it asked, what
+        # it was billed under, and what is known of its cost (S7-S2-2.7).
+        "calls": [
+            {
+                "call": each.get("call"),
+                "role": each["role"],
+                "feature": each["feature_id"],
+                "story": each["story_id"],
+                "state": each["state"],
+                "asked_for": f"{each['provider']} / {each['model']}",
+                "billed_under": sorted(_billed(each)),
+                "charged_usd": _amount(each["provider_cost_usd"]),
+                "estimated_usd": _amount(each["estimated_cost_usd"]),
+            }
+            for each in everything
         ],
     }

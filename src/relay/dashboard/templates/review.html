@@ -19,15 +19,22 @@
 {% if review.outstanding_when_the_gate_opened is not none %}
 <h2>What was outstanding when its gate opened</h2>
 <p class="note">As the gate showed it then. Whoever approved the gate decided past these, and they stay here as they were.</p>
-{% if not review.outstanding_when_the_gate_opened %}<p>Nothing.</p>{% endif %}
+{% if review.accepted_other_material %}
+<p><strong>The counterpart accepted, and of other material than the gate showed:</strong></p>{{ said(review.accepted_other_material) }}
+{% endif %}
+<h3>Findings</h3>
+{% if not review.outstanding_when_the_gate_opened %}<p>None.</p>{% endif %}
 {% for each in review.outstanding_when_the_gate_opened %}<article class="story">{{ said(each) }}</article>{% endfor %}
+<h3>Information asked for and not settled</h3>
+{% if not review.asked_and_open_when_the_gate_opened %}<p>None.</p>{% endif %}
+{% for each in review.asked_and_open_when_the_gate_opened %}<article class="story">{{ said(each) }}</article>{% endfor %}
 {% endif %}
 
 <h2>Unresolved disagreement now</h2>
 {% if not review.outstanding %}<p>None: no finding is outstanding now.</p>{% endif %}
 {% for each in review.outstanding %}
 <article class="story">
-  <h3>Raised by the counterpart in round {{ each.raised_in_round }}{% if each.carried_on %} of an earlier review, and carried on{% endif %}{% if each.blocking %} · blocking{% endif %}</h3>
+  <h3>Finding <code>{{ each.finding }}</code>, raised by the counterpart in round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>, and carried on{% endif %}{% if each.blocking %} · blocking{% endif %}</h3>
   <p>{{ each.claim }}</p>
   <p class="note">Evidence given: {{ each.evidence }}</p>
   <p class="note">Proposed: {{ each.proposed }}</p>
@@ -39,9 +46,9 @@
 {% if not review.information_missing %}<p>None.</p>{% endif %}
 {% for each in review.information_missing %}
 <article class="story">
-  <h3>Asked by the counterpart in round {{ each.raised_in_round }}{% if each.carried_on %} of an earlier review, and carried on{% endif %} <span class="state">{{ "answered, awaiting the counterpart's review" if each.state == "answered" else each.state }}</span></h3>
+  <h3>Request <code>{{ each.request }}</code>, asked by the counterpart in round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>, and carried on{% endif %} <span class="state">{{ "answered, awaiting the counterpart's review" if each.state == "answered" else each.state }}</span></h3>
   <p>{{ each.asked }}</p>
-  {% if each.answer %}<p>The Analyst answered{% if each.answered_in_round is not none %} in round {{ each.answered_in_round }}{% endif %}: {{ each.answer }}</p>{% endif %}
+  {% if each.answer %}<p>The Analyst answered{% if each.answered_in_round is not none %} in round {{ each.answered_in_round }}{% if each.answered_in_review and each.answered_in_review != review.this_review %} of review <code>{{ each.answered_in_review }}</code>{% endif %}{% endif %}: {{ each.answer }}</p>{% endif %}
   {% for earlier in each.history %}<p class="note">An earlier answer, asked again after it: {{ said(earlier) }}</p>{% endfor %}
 </article>
 {% endfor %}
@@ -53,6 +60,7 @@
   <h3>Round {{ each.round }}: {{ each.disposition or "no disposition" }}, {{ each.arrived }}</h3>
   <p>It was kept as evidence and applied to nothing.</p>
   {% if each.findings %}<p class="note">What it raised, which is nowhere else:</p>{{ said(each.findings) }}{% endif %}
+  {% if each.asks %}<p class="note">What it asked for, which is nowhere else:</p>{{ said(each.asks) }}{% endif %}
 </article>
 {% endfor %}
 
@@ -64,13 +72,15 @@
   <h4>What was reviewed</h4>
   {% if not each.reviewed %}<p>Not shown.</p>{% endif %}
   {% for story in each.reviewed %}<p><strong>{{ story.story }}</strong> {{ story.title }}: {{ story.outcome }}</p>{{ said(story.criteria) }}{% endfor %}
+  {% if each.decisions_reviewed %}<p class="note">With these decisions in force:</p>{{ said(each.decisions_reviewed) }}{% endif %}
   <h4>Replies retained</h4>
   {% if not each.replies %}<p>None.</p>{% endif %}
   {% for reply in each.replies %}
   <p>{{ reply.disposition or "no disposition" }} ({{ "took effect" if reply.took_effect else "took no effect" }}; {{ reply.arrived }})</p>
   {% if reply.verdicts %}<p class="note">On earlier findings:</p>{{ said(reply.verdicts) }}{% endif %}
   {% if reply.findings %}<p class="note">Raised:</p>{{ said(reply.findings) }}{% endif %}
-  {% if reply.requests %}<p class="note">Asked for:</p>{{ said(reply.requests) }}{% endif %}
+  {% if reply.asks %}<p class="note">Asked for:</p>{{ said(reply.asks) }}{% endif %}
+  {% if reply.repeats %}<p class="note">Asked again, by request:</p>{{ said(reply.repeats) }}{% endif %}
   {% endfor %}
   <h4>The Analyst's response</h4>
   {% if each.the_analyst_responded %}{{ said(each.the_analyst_responded) }}{% else %}<p>None.</p>{% endif %}
@@ -79,14 +89,14 @@
 
 <h2>Findings settled, and reservations</h2>
 {% if not review.other_findings %}<p>None.</p>{% endif %}
-<ul>{% for each in review.other_findings %}<li>Round {{ each.raised_in_round }}{% if each.carried_on %} of an earlier review{% endif %}, {{ each.state }}{% if each.resolved_in_round is not none %} in round {{ each.resolved_in_round }}{% endif %}: {{ each.claim }}</li>{% endfor %}</ul>
+<ul>{% for each in review.other_findings %}<li>Finding <code>{{ each.finding }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it" if each.state == "disposed" else each.state }}{% if each.resolved_in_round is not none %} in round {{ each.resolved_in_round }}{% endif %}: {{ each.claim }}</li>{% endfor %}</ul>
 
 <h2>Requests closed</h2>
 {% if not review.requests_closed %}<p>None.</p>{% endif %}
 {% for each in review.requests_closed %}
 <article class="story">
-  <p>Round {{ each.raised_in_round }}{% if each.carried_on %} of an earlier review{% endif %}, {{ each.state }}: {{ each.asked }}</p>
-  {% if each.answer %}<p>Answered: {{ each.answer }}</p>{% endif %}
+  <p>Request <code>{{ each.request }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it, unanswered or not reviewed" if each.state == "disposed" else each.state }}{% if each.closed_in_round is not none %} by the counterpart in round {{ each.closed_in_round }}{% if each.closed_in_review != review.this_review %} of review <code>{{ each.closed_in_review }}</code>{% endif %}{% endif %}: {{ each.asked }}</p>
+  {% if each.answer %}<p>Answered{% if each.answered_in_round is not none %} in round {{ each.answered_in_round }}{% if each.answered_in_review and each.answered_in_review != review.this_review %} of review <code>{{ each.answered_in_review }}</code>{% endif %}{% endif %}: {{ each.answer }}</p>{% endif %}
   {% for earlier in each.history %}<p class="note">An earlier answer, asked again after it: {{ said(earlier) }}</p>{% endfor %}
 </article>
 {% endfor %}

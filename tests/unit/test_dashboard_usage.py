@@ -150,3 +150,52 @@ def test_a_charge_not_divided_is_shown_against_its_call_and_each_part_is_labelle
     for part in (shown["whole"], feature["whole"], *feature["stories"], *providers.values()):
         assert "as known now" not in part["as_relay_costs_says_it"]
         assert part["as_relay_costs_says_it"].lstrip().startswith("calls made")
+
+
+def test_a_charge_the_providers_own_breakdown_divided_is_not_said_to_be_undivided() -> None:
+    """S7-S2-2.6: an older call record, with no charge on its usage lines and the
+    provider's breakdown by model kept beside them."""
+    older = {
+        **TWO_MODELS,
+        "call": "old",
+        "billed_by_model": {
+            "claude-sonnet-5-5": {"costUSD": 0.03},
+            "claude-haiku-5-5": {"costUSD": 0.02},
+        },
+    }
+    assert usage_of("vat", [older], [])["charges_not_divided_between_models"] == []
+    assert (
+        len(
+            usage_of("vat", [{**TWO_MODELS, "call": "new"}], [])[
+                "charges_not_divided_between_models"
+            ]
+        )
+        == 1
+    )
+
+
+def test_every_call_can_be_traced_from_the_usage_page() -> None:
+    """S7-S2-2.7: two calls that asked the same model are two rows, each with what it
+    was for, what it was billed under and what is known of its cost."""
+    from relay.dashboard.reads import _reply_shown
+
+    shown = usage_of(
+        "vat",
+        [{**each, "call": f"call-{number}"} for number, each in enumerate(CALLS)],
+        [{**TURN, "call": "turn-1"}],
+    )
+    by_call = {each["call"]: each for each in shown["calls"]}
+    assert len(by_call) == 5
+    assert by_call["call-1"] == {
+        "call": "call-1", "role": "builder", "feature": "F1", "story": "S1", "state": "applied",
+        "asked_for": "claude / claude-sonnet-5-5", "billed_under": ["claude-sonnet-5-5"],
+        "charged_usd": "0.02", "estimated_usd": "0.019",
+    }  # fmt: skip
+    assert by_call["call-3"]["charged_usd"] == "unknown" and by_call["call-3"]["story"] == "S2"
+    assert (by_call["turn-1"]["feature"], by_call["turn-1"]["story"]) == (None, None)
+    # A counterpart's questions are read by the names its reply gives them (S7-S2-2.1).
+    asked = _reply_shown(
+        {"took_effect": False, "disposition": "REQUEST_INFORMATION", "arrived": "time not recorded",
+         "said": {"asks": ["which rate for exports?"], "repeats": ["r-1"]}}
+    )  # fmt: skip
+    assert asked["asks"] == ["which rate for exports?"] and asked["repeats"] == ["r-1"]
