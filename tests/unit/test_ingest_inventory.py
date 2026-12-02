@@ -541,11 +541,10 @@ def test_a_repository_inside_an_untracked_directory_is_named_and_not_entered(
             assert [each.path for each in taken.dirty] == ["vendor"]
 
 
-def test_a_filter_inspection_that_fails_stops_the_status(
+def test_a_question_git_cannot_answer_stops_the_status(
     repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """I-1-B2.5: a failure is not "no filters"; and a filter named while status ran."""
-    assert git._filters(repository) == []
+    """I-1-B2.5: a failure to read a setting is not "it is not set"."""
     real = git._run
 
     def failing(root: Path, *asked: str, **more: object) -> bytes:
@@ -555,9 +554,4 @@ def test_a_filter_inspection_that_fails_stops_the_status(
 
     monkeypatch.setattr(git, "_run", failing)
     with pytest.raises(git.GitFailed, match="timed out"):
-        git.changed(repository)
-    answers = [[], ["spy"]]
-    monkeypatch.setattr(git, "_run", real)
-    monkeypatch.setattr(git, "_filters", lambda root: answers.pop(0) if answers else ["spy"])
-    with pytest.raises(git.GitFailed, match="filter configuration changed"):
         git.changed(repository)

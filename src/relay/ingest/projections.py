@@ -9,9 +9,11 @@ person's: it is left, and said to have been (I-2.5)."""
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
+import sys
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -303,8 +305,8 @@ def existing(held: int, name: str) -> bytes | None | bool:
         return False
 
 
-def _temporary(held: int, name: str, data: bytes) -> str:
-    temporary = f".{name}.{uuid.uuid4().hex}.tmp"
+def _temporary(held: int, name: str, data: bytes, ending: str = "tmp") -> str:
+    temporary = f".{name}.{uuid.uuid4().hex}.{ending}"
     file = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=held
     )
@@ -357,17 +359,35 @@ def write_own(held: int, name: str, data: bytes) -> str | None:
     )
 
 
+def exchange(held: int, one: str, other: str) -> None:
+    """Exchange two files of a directory in one step: at no instant is either name
+    without a file. The system's own call for it, on macOS and on Linux."""
+    library = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        swap, flag = library.renameatx_np, 0x2  # RENAME_SWAP
+    else:
+        swap, flag = library.renameat2, 0x2  # RENAME_EXCHANGE
+    swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if swap(held, os.fsencode(one), held, os.fsencode(other), flag) != 0:
+        failed = ctypes.get_errno()
+        raise OSError(failed, os.strerror(failed))
+
+
 def advance(held: int, name: str, data: bytes, ours: set[str]) -> str | None:
     """Put a file Relay shares between runs in place of the one there, if the one there
     is one Relay wrote: `ours` is the digests of everything Relay has published at this
-    name. A person's edit is never written over, even one made while this runs: the
-    file there is first moved aside, in one rename, and what was moved is what is
-    judged (I-1-B1.7). Returns what to tell the person if it was left, else None."""
+    name.
+
+    The new file is exchanged with the old in one step, so a reader finds a whole file
+    at the name at every instant (I-1-B3.5). What came out of the exchange is then what
+    is judged: if it is not Relay's, a person saved it just before, and it is exchanged
+    back, so their edit is never written over (I-1-B1.7). Returns what to tell the
+    person if the file was left, else None."""
     left = (
         f"{name} is not as Relay wrote it: it has been edited, or is not Relay's. It is "
         "left as it is, and does not show this run"
     )
-    # What an interrupted advance moved aside and never dealt with.
+    # What an interrupted advance took out and never dealt with.
     for each in sorted(os.listdir(held)):
         if each.startswith(f".{name}.") and each.endswith(".aside"):
             _settle(held, name, each, ours)
@@ -380,26 +400,31 @@ def advance(held: int, name: str, data: bytes, ours: set[str]) -> str | None:
         return None
     if not isinstance(there, bytes) or digest(there) not in ours:
         return left
-    aside = f".{name}.{uuid.uuid4().hex}.aside"
+    aside = _temporary(held, name, data, ending="aside")
     try:
-        os.rename(name, aside, src_dir_fd=held, dst_dir_fd=held)
+        exchange(held, aside, name)
     except FileNotFoundError:
+        # Nothing at the name any more: taken away since it was read.
+        os.unlink(aside, dir_fd=held)
         return None if create(held, name, data) else left
-    if not _settle(held, name, aside, ours):
-        return left
-    return None if create(held, name, data) else left
+    except BaseException:
+        os.unlink(aside, dir_fd=held)
+        raise
+    # `aside` now holds what was at the name at that instant.
+    was = existing(held, aside)
+    if isinstance(was, bytes) and digest(was) in ours:
+        os.unlink(aside, dir_fd=held)
+        return None
+    exchange(held, aside, name)  # theirs back at the name; ours out again
+    os.unlink(aside, dir_fd=held)
+    return left
 
 
-def _settle(held: int, name: str, aside: str, ours: set[str]) -> bool:
-    """Deal with a file moved aside: removed if Relay wrote it; if a person did, put back
-    at its name, or kept beside it under a name that says so. True if it was Relay's."""
-    moved = existing(held, aside)
-    if isinstance(moved, bytes) and digest(moved) in ours:
+def _settle(held: int, name: str, aside: str, ours: set[str]) -> None:
+    """Deal with a file an interrupted advance left out: removed if Relay wrote it. A
+    person's is kept beside the name, under one that says what it is."""
+    was = existing(held, aside)
+    if isinstance(was, bytes) and digest(was) in ours:
         os.unlink(aside, dir_fd=held)
-        return True
-    try:
-        os.link(aside, name, src_dir_fd=held, dst_dir_fd=held, follow_symlinks=False)
-        os.unlink(aside, dir_fd=held)
-    except FileExistsError:
-        os.rename(aside, f"{name}.edited-{uuid.uuid4().hex[:8]}", src_dir_fd=held, dst_dir_fd=held)
-    return False
+        return
+    os.rename(aside, f"{name}.edited-{uuid.uuid4().hex[:8]}", src_dir_fd=held, dst_dir_fd=held)

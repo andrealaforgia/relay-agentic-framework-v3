@@ -147,12 +147,28 @@ def test_a_filter_the_checkout_configures_is_not_run(repository: Path, tmp_path:
 
     assert not marker.exists()
     assert [each.path for each in differs] == ["billing/vat.py"]
-    # A long-running filter process is taken away with the rest.
-    run(repository, "config", "filter.other.process", str(helper))
-    without = git._no_filters(repository)
-    assert "filter.other.process=" in without and "filter.spy.required=false" in without
-    git.changed(repository)
+    # Whatever the checkout's configuration becomes while it is asked, none of it is
+    # used: a filter named after anything could have been inspected does not run either
+    # (I-1-B3.1).
+    real = git._run
+
+    def configured_meanwhile(root: Path, *asked: str, **more: object) -> bytes:
+        if asked[:1] == ("status",):
+            run(repository, "config", "filter.late.clean", str(helper))
+            (repository / ".gitattributes").write_text("*.py filter=late\n*.ts filter=late\n")
+            (repository / "web" / "app.ts").write_text("export const app = 9;\n")
+        return real(root, *asked, **more)  # type: ignore[arg-type]
+
+    git._run = configured_meanwhile  # type: ignore[assignment]
+    try:
+        late = git.changed(repository)
+    finally:
+        git._run = real  # type: ignore[assignment]
     assert not marker.exists()
+    assert {"billing/vat.py", "web/app.ts"} <= {each.path for each in late}
+    # The settings that decide what a difference is are carried, and nothing else.
+    run(repository, "config", "core.autocrlf", "input")
+    assert git.changed(repository) and not marker.exists()
 
 
 def test_a_file_is_classified_by_its_name_its_place_and_its_first_bytes() -> None:

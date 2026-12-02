@@ -6,7 +6,9 @@ there, and without writing to the index. Nothing of the repository is executed."
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -208,53 +210,79 @@ def blob(root: Path, oid: str, at_most: int) -> bytes:
         raise Unavailable(f"{oid}: {failed}") from None
 
 
-def _filters(root: Path) -> list[str]:
-    """The filters the checkout's configuration names. That there are none is Git's
-    answer, exit 1 and nothing said; any other failure is a failure, and is not taken
-    for none (I-1-B2.5)."""
-    pattern = r"^filter\..*\.(clean|smudge|process|required)$"
+# Settings of the checkout that change what counts as a difference and run nothing.
+# They are carried into the status call by name; nothing else of its configuration is.
+_CARRIED = (
+    "core.autocrlf", "core.eol", "core.filemode", "core.ignorecase", "core.symlinks",
+    "core.precomposeunicode", "core.trustctime", "core.checkstat",
+)  # fmt: skip
+
+
+def _told(root: Path, *asked: str) -> str | None:
+    """One line Git says, or None where its answer is that there is nothing: exit 1 and
+    no complaint. Any other failure is a failure, and is not taken for nothing."""
     try:
-        said = _run(root, "config", "--name-only", "--get-regexp", pattern)
+        return os.fsdecode(_run(root, *asked).rstrip(b"\n"))
     except GitFailed as failed:
         if failed.code == 1 and str(failed) == "git exited 1":
-            return []
+            return None
         raise
-    return sorted({line[len("filter.") :].rsplit(".", 1)[0] for line in said.decode().splitlines()})
 
 
-def _no_filters(root: Path) -> tuple[str, ...]:
-    """Settings that take away each filter program the checkout's configuration names."""
-    without: list[str] = []
-    for name in _filters(root):
-        for what, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
-            without += ["-c", f"filter.{name}.{what}={value}"]
-    return tuple(without)
-
-
-def changed(root: Path) -> list[Changed]:
+def changed(root: Path, commit: str | None = None) -> list[Changed]:
     """The tracked paths that differ from the commit, in the index or the working tree,
-    by path. Git decides what differs, and may read a working file to do so; nothing is
-    written, the index included (I-2.2). Bounded by the index, not by the working tree.
+    by path. Git decides what differs, and may read a working file to do so. Bounded by
+    the index, not by the working tree.
 
-    A checkout's own configuration can name a program to pass a file through before it
-    is compared. None is run: every such filter is asked for as no filter at all, so a
-    file that only a filter would make equal is reported as changed (I-1-B1.4)."""
-    named = _filters(root)
-    said = _run(
-        root,
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--untracked-files=no",
-        "--no-renames",
-        before=_no_filters(root),
-    )
-    if _filters(root) != named:
-        # A filter named while status ran was not taken away for it. What it did cannot
-        # be undone; what status said is not used.
-        raise GitFailed(
-            "the checkout's filter configuration changed while its status was asked: "
-            "nothing was recorded"
+    Status is not asked of the checkout's own repository. A checkout's configuration can
+    name a program to pass a file through before it is compared, and no reading of that
+    configuration beforehand can hold it still. So status is asked of a repository made
+    for the purpose: the commit as its `HEAD`, a copy of the index, the checkout's
+    objects by reference, and none of its configuration but the few settings named
+    above. No filter is defined there, so none can run, whatever the checkout's
+    configuration becomes meanwhile; a file that only a filter would make equal is
+    reported as changed. The checkout's index is not written, being not the one used;
+    and no submodule is entered (I-2.2, I-1-B1.4, I-1-B3.1)."""
+    commit = commit or head(root).commit
+
+    def place(what: str) -> Path:
+        said = _told(root, "rev-parse", "--git-path", what)
+        assert said is not None
+        return Path(said) if Path(said).is_absolute() else root / said
+
+    index, objects = place("index"), place("objects")
+    sha256 = _told(root, "rev-parse", "--show-object-format") == "sha256"
+    carried: list[str] = []
+    for name in _CARRIED:
+        value = _told(root, "config", "--get", name)
+        if value is not None:
+            carried += ["-c", f"{name}={value}"]
+    with tempfile.TemporaryDirectory(prefix="relay-ingest-") as made:
+        shadow = Path(made)
+        (shadow / "refs").mkdir()
+        (shadow / "objects" / "info").mkdir(parents=True)
+        (shadow / "HEAD").write_text(f"{commit}\n")
+        (shadow / "objects" / "info" / "alternates").write_bytes(os.fsencode(objects) + b"\n")
+        (shadow / "config").write_text(
+            f"[core]\n\trepositoryformatversion = {1 if sha256 else 0}\n\tbare = false\n"
+            + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else "")
+        )
+        try:
+            if index.exists():
+                shutil.copyfile(index, shadow / "index")
+                for shared in index.parent.glob("sharedindex.*"):
+                    shutil.copyfile(shared, shadow / shared.name)
+        except OSError as cannot:
+            raise GitFailed(f"the index could not be read: {cannot.strerror}") from None
+        said = _run(
+            root,
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+            "--ignore-submodules=all",
+            before=("--git-dir", str(shadow), "--work-tree", str(root), *carried),
         )
     found = []
     for record in said.split(b"\0"):

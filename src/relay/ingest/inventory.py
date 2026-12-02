@@ -9,6 +9,7 @@ open and without following a link, and the bytes read are returned to be kept.""
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import os
@@ -195,6 +196,21 @@ def _may_hold(scopes: tuple[str, ...], directory: str) -> bool:
 
 # A directory is looked into for untracked files up to this many entries, at least.
 WIDEST = 1000
+
+
+def _is_text(path: str) -> bool:
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _shown(path: str) -> str:
+    """A name that is not UTF-8, in a form that is."""
+    return os.fsencode(path).decode("utf-8", "backslashreplace")
+
+
 NOT_READ = "content hash not obtained: the working file was not read"
 
 
@@ -219,6 +235,8 @@ def take(
             each = walk.changed[path]
             if not _selects(scopes, path) or path == OURS or path.startswith(OURS + "/"):
                 continue
+            if not _is_text(path):
+                continue  # said where its directory was listed, or not in the commit at all
             how = (
                 "staged and unstaged"
                 if each.staged != "." and each.unstaged != "."
@@ -228,7 +246,11 @@ def take(
             )
             working = walk.working.get(
                 path,
-                "not read: a limit was reached before it" if include_dirty else NOT_READ,
+                NOT_READ
+                if not include_dirty
+                else "not read: inside a nested repository"
+                if walk._inside_nested(path)
+                else "not read: a limit was reached before it",
             )
             taken.dirty.append(
                 Dirty(
@@ -260,7 +282,9 @@ class _Walk:
         self.limits, self.include_dirty, self.sensitive = limits, include_dirty, sensitive
         self.taken = Taken()
         self.full = False
-        self.changed = {each.path: each for each in git.changed(root)}
+        self.changed = {each.path: each for each in git.changed(root, commit)}
+        # Directories of the working tree that are repositories of their own.
+        self.nested: set[str] = set()
         # What was done about the working version of a changed path.
         self.working: dict[str, str] = {}
         # Tracked paths the commit does not have (added in the index), by the directory
@@ -298,7 +322,9 @@ class _Walk:
             items.setdefault(path, ("added", None))
         for path in self.added_below.get(directory, ()):
             items.setdefault(path, ("added directory", None))
-        files, directories = self._unknown(directory, set(items))
+        files, directories = (
+            ([], []) if self._inside_nested(directory) else self._unknown(directory, set(items))
+        )
         for path in files:
             items[path] = ("untracked", None)
         for path in directories:
@@ -310,6 +336,14 @@ class _Walk:
             what, at = items[path]
             if path == OURS or path.rpartition("/")[2] == ".git":
                 continue  # Relay's own output is never inventoried (I-1.4)
+            if not _is_text(path):
+                # A name that is not UTF-8 cannot be recorded as text. It is said to
+                # be there, and is not inventoried (I-1-B3.6).
+                taken.gaps.append(
+                    Gap(directory or ".", "unexamined",
+                        f"a name here is not UTF-8, and is not inventoried: {_shown(path)}")
+                )  # fmt: skip
+                continue
             if what in below:
                 if not _may_hold(self.scopes, path):
                     continue
@@ -323,24 +357,40 @@ class _Walk:
                     # The commit's directory is a file in the working tree: that file
                     # is read at its place, and what the commit had below it is absent.
                     return
-                if what == "untracked directory":
-                    if self._now(f"{path}/.git") is not None:
-                        # A repository of its own: named once, and not entered (I-1-B2.4).
-                        why = "a nested repository: recorded, and not entered"
-                        taken.dirty.append(Dirty(path, "nested repository", "??", working=why))
+                if self._now(f"{path}/.git") in ("file", "directory"):
+                    # A repository of its own in the working tree, whatever the commit
+                    # has there: named once, and nothing of its working tree is looked
+                    # at, opened or kept. What the outer commit holds at the path is
+                    # still the commit's, and is inventoried as that (I-1-B2.4, B3.2).
+                    self.nested.add(path)
+                    why = "a nested repository: recorded, and its working tree not entered"
+                    taken.dirty.append(Dirty(path, "nested repository", "??", working=why))
+                    if what != "directory":
                         continue
-                    if not self.include_dirty:
-                        taken.dirty.append(
-                            Dirty(path, "untracked directory", "??",
-                                  working="not entered: nothing in it is tracked, and no "
-                                  "working file is read")
-                        )  # fmt: skip
-                        continue
+                if what == "untracked directory" and not self.include_dirty:
+                    taken.dirty.append(
+                        Dirty(path, "untracked directory", "??",
+                              working="not entered: nothing in it is tracked, and no "
+                              "working file is read")
+                    )  # fmt: skip
+                    continue
                 self.directory(path, in_tree=what == "directory")
                 if self.full:
                     return
                 continue
             if not _selects(self.scopes, path):
+                if (
+                    what == "tree"
+                    and self.include_dirty
+                    and path in self.changed
+                    and _may_hold(self.scopes, path)
+                    and self._now(path) == "directory"
+                ):
+                    # Not selected itself, and a directory now that may hold what is
+                    # (I-1-B3.3).
+                    self.directory(path, in_tree=False)
+                    if self.full:
+                        return
                 continue
             from_working = self.include_dirty and (path in self.changed or what == "untracked")
             if not from_working and what != "tree":
@@ -356,7 +406,12 @@ class _Walk:
                 continue
             if not self._working_row(path, directory, untracked=what == "untracked"):
                 return
-            if what == "tree" and self._now(path) == "directory" and _may_hold(self.scopes, path):
+            if (
+                what == "tree"
+                and self._now(path) == "directory"
+                and _may_hold(self.scopes, path)
+                and self._now(f"{path}/.git") not in ("file", "directory")
+            ):
                 # The commit's file is a directory in the working tree (I-1-B2.1).
                 self.directory(path, in_tree=False)
                 if self.full:
@@ -378,20 +433,29 @@ class _Walk:
         return False
 
     def _now(self, path: str) -> str | None:
-        """What is at a path of the working tree now: a file, a directory, or nothing.
-        A link is a file: it is never followed."""
+        """What is at a path of the working tree now: a `file`, a `directory`, None for
+        nothing, or `unreachable` where Relay could not look, which is not absence
+        (I-1-B3.4). A link is a file: it is never followed."""
         directory, _, name = path.rpartition("/")
         try:
             at = _open_directory(self.held, directory)
-        except OSError:
+        except FileNotFoundError, NotADirectoryError:
             return None
+        except OSError as cannot:
+            # A link where a directory was is something there, and not a directory.
+            return None if cannot.errno == errno.ELOOP else "unreachable"
         try:
             mode = os.stat(name, dir_fd=at, follow_symlinks=False).st_mode
-        except OSError:
+        except FileNotFoundError, NotADirectoryError:
             return None
+        except OSError:
+            return "unreachable"
         finally:
             os.close(at)
         return "directory" if stat.S_ISDIR(mode) else "file"
+
+    def _inside_nested(self, path: str) -> bool:
+        return any(path == each or path.startswith(each + "/") for each in self.nested)
 
     def _working_row(self, path: str, directory: str, *, untracked: bool = False) -> bool:
         """The row of a path's working version, and what Git's entry for it is told.
@@ -407,7 +471,13 @@ class _Walk:
             "language": named.language,
             "decided_by": named.by,
         }
-        if now == "directory":
+        if self._inside_nested(path):
+            row = Row(path, WORKING, OMITTED,
+                      "inside a nested repository: not opened, and not kept", **about)  # fmt: skip
+        elif now == "unreachable":
+            row = Row(path, WORKING, OMITTED,
+                      "it could not be looked at: whether it is there is not known", **about)  # fmt: skip
+        elif now == "directory":
             row = Row(path, WORKING, ABSENT, "a directory is at its path now", **about)
         elif now is None:
             row = Row(path, WORKING, ABSENT, "deleted in the working tree", **about)
@@ -440,8 +510,16 @@ class _Walk:
         ignored: nothing below the directory is looked at (I-1-B1.3)."""
         try:
             here = _open_directory(self.held, directory)
-        except OSError:
+        except FileNotFoundError, NotADirectoryError:
             return [], []  # not in the working tree, or not a directory there
+        except OSError as cannot:
+            if cannot.errno != errno.ELOOP:
+                # Not looked into is not the same as holding nothing (I-1-B3.4).
+                self.taken.gaps.append(
+                    Gap(directory or ".", "untracked files not looked for",
+                        f"it could not be opened: {cannot.strerror or cannot}")
+                )  # fmt: skip
+            return [], []
         found: list[tuple[str, bool]] = []
         try:
             with os.scandir(here) as listing:

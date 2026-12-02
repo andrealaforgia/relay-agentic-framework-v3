@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,7 @@ from relay.git.checkout import canonical_repository
 from relay.ingest import git, inventory, projections, runs
 from relay.ingest.inventory import Limits
 from relay.persistence.ledger import read_events
-from tests.ingest_repository import make_repository, run
+from tests.ingest_repository import ENVIRONMENT, make_repository, run
 from tests.integration.person import at_a_terminal, with_no_terminal
 
 PASSPHRASE = "a passphrase for the ingest tests"
@@ -595,16 +597,19 @@ async def test_a_manifest_written_and_not_recorded_is_still_known_for_relays(
     assert third.notes == [] and f'run: "{third.run}"' in manifest.read_text()
 
     # A person saves an edit between Relay's look at the file and its replacement.
-    rename = os.rename
+    exchange = projections.exchange
+    seen = []
 
-    def edited_meanwhile(source: Any, target: Any, **more: Any) -> None:
-        if str(source) == "manifest.yaml":
+    def edited_meanwhile(held: int, one: str, other: str) -> None:
+        if not seen:
             manifest.write_text("my own manifest\n")
-        rename(source, target, **more)
+        seen.append(manifest.exists())
+        exchange(held, one, other)
+        seen.append(manifest.exists())
 
-    monkeypatch.setattr(projections.os, "rename", edited_meanwhile)
+    monkeypatch.setattr(projections, "exchange", edited_meanwhile)
     fourth = await runs.start(database, runs.Asked(shop))
-    monkeypatch.setattr(projections.os, "rename", rename)
+    monkeypatch.setattr(projections, "exchange", exchange)
 
     assert manifest.read_text() == "my own manifest\n"
     assert [note for note in fourth.notes if "does not show this run" in note]
@@ -615,17 +620,54 @@ async def test_a_manifest_written_and_not_recorded_is_still_known_for_relays(
     async with database.connection() as connection:
         row = await (await connection.execute("SELECT run_id FROM ingest_latest")).fetchone()
     assert row is not None and str(row["run_id"]) == third.run
+    assert seen == [True, True, True, True]  # there before and after each exchange
 
-    # A file Relay moved aside and never dealt with: removed if Relay's, kept if not.
-    manifest.unlink()
+    # A reader finds a whole manifest at every step of an ordinary replacement, and
+    # after an interruption at the step where the old one comes out (I-1-B3.5).
+    manifest.write_bytes((shop / f".relay/ingest/runs/{third.run}/manifest.yaml").read_bytes())
+    unlink, read = os.unlink, []
+
+    def watched_unlink(path: Any, **more: Any) -> None:
+        read.append(manifest.read_bytes())
+        unlink(path, **more)
+        read.append(manifest.read_bytes())
+
+    def interrupted(held: int, one: str, other: str) -> None:
+        exchange(held, one, other)
+        read.append(manifest.read_bytes())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(projections, "exchange", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        await runs.start(database, runs.Asked(shop))
+    monkeypatch.setattr(projections, "exchange", exchange)
+    killed = await runs.latest_of(database, "shop")
+    assert f'run: "{killed}"' in manifest.read_text()
+    monkeypatch.setattr(projections.os, "unlink", watched_unlink)
+    fifth = await runs.start(database, runs.Asked(shop))
+    monkeypatch.setattr(projections.os, "unlink", unlink)
+    assert fifth.notes == [] and f'run: "{fifth.run}"' in manifest.read_text()
+    assert read and all(each.startswith(b"# Written by Relay Ingest") for each in read)
+    assert sorted(each.name for each in (shop / ".relay/ingest").iterdir()) == [
+        "manifest.yaml",
+        "runs",
+    ]
+
+    # What an interrupted advance left out: removed if Relay's; a person's is kept
+    # beside the name.
     aside = shop / ".relay/ingest/.manifest.yaml.abc.aside"
     aside.write_bytes((shop / f".relay/ingest/runs/{third.run}/manifest.yaml").read_bytes())
     edited = shop / ".relay/ingest/.manifest.yaml.def.aside"
-    edited.write_text("an edit that was moved aside\n")
-    fifth = await runs.start(database, runs.Asked(shop))
+    edited.write_text("an edit that was taken out\n")
+    sixth = await runs.start(database, runs.Asked(shop))
     assert not aside.exists() and not edited.exists()
-    # The person's file went back to its name, and so the run's manifest was not put there.
-    assert manifest.read_text() == "an edit that was moved aside\n" and fifth.notes
+    assert f'run: "{sixth.run}"' in manifest.read_text()
+    kept = [
+        each
+        for each in (shop / ".relay/ingest").iterdir()
+        if each.name.startswith("manifest.yaml.edited-")
+    ]
+    assert len(kept) == 1 and kept[0].read_text() == "an edit that was taken out\n"
 
 
 async def test_the_report_names_what_an_operator_looks_for(
@@ -825,3 +867,73 @@ async def test_rules_that_cannot_be_read_stop_the_run_and_what_is_deleted_is_not
     assert "`Makefile`: absent" in report and "`billing/tests/test_vat.py`: absent" in report
     assert await runs.report(database, done["run"]) == report
     assert await count(database, "ingest_kept") == 0  # the customers file was kept out
+
+
+async def test_what_relay_could_not_look_at_is_not_said_to_be_gone(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-1-B3.2, B3.3, B3.4 and B3.6, at the command."""
+    # A checkout made inside a directory the commit has.
+    inner = shop / "web"
+    run(inner, "init", "-q", "-b", "main")
+    (inner / "theirs.py").write_text("THEIRS = 'of the inner repository'\n")
+    (inner / "app.ts").write_text("export const app = 'changed inside';\n")
+    # A directory that cannot be entered, with a changed file in it.
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.7\n")
+    run(shop, "add", "billing/vat.py")
+    os.chmod(shop / "billing", 0)
+    try:
+        ran = with_no_terminal(["ingest", ".", "--include-dirty", "--json"], shell, shop)
+    finally:
+        os.chmod(shop / "billing", 0o755)
+    done = json.loads(ran.out)
+    assert ran.code == 0, ran.printed
+    found = await runs.read(database, done["run"])
+    assert found is not None
+    rows = {each["path"]: each for each in found["rows"]}
+    assert rows["billing/vat.py"]["state"] == "omitted"
+    assert "could not be looked at" in rows["billing/vat.py"]["reason"]
+    assert [each["directory"] for each in found["gaps"]] == ["billing", "billing/tests"]
+    assert "could not be opened" in found["gaps"][0]["reason"]
+    assert (
+        rows["web/app.ts"]["state"] == "omitted"
+        and "nested repository" in rows["web/app.ts"]["reason"]
+    )
+    assert "web/theirs.py" not in rows
+    assert [each["path"] for each in found["dirty"] if each["change"] == "nested repository"] == [
+        "web"
+    ]
+    assert await count(database, "ingest_kept") == 0
+    shutil.rmtree(inner / ".git")
+    run(shop, "reset", "-q", "--hard")
+    (inner / "theirs.py").unlink()
+
+    # A child of what was a file, asked for by scope.
+    (shop / "run").unlink()
+    (shop / "run").mkdir()
+    (shop / "run" / "main.py").write_text("MAIN = 1\n")
+    for scope in ("run/main.py", "run/*"):
+        scoped = with_no_terminal(
+            ["ingest", ".", "--include-dirty", "--scope", scope, "--json"], shell, shop
+        )
+        said = json.loads(scoped.out)["summary"]
+        assert (scoped.code, said["paths"], said["coverage"]) == (0, 1, {"classified": 1}), scope
+        assert said["bytes_kept"] == len(b"MAIN = 1\n")
+    shutil.rmtree(shop / "run")
+    run(shop, "checkout", "-q", "--", "run")
+
+    # A name that is not UTF-8, in the commit, beside ordinary files.
+    blob = run(shop, "hash-object", "-w", "pyproject.toml")
+    subprocess.run(  # noqa: ASYNC221
+        [b"git", b"-C", os.fsencode(shop), b"update-index", b"--add", b"--cacheinfo",
+         b"100644," + blob.encode() + b",caf\xe9.py"],
+        env=ENVIRONMENT, check=True,
+    )  # fmt: skip
+    run(shop, "commit", "-q", "-m", "a name that is not UTF-8")
+    odd = with_no_terminal(["ingest", ".", "--json"], shell, shop)
+    said = json.loads(odd.out)
+    assert (odd.code, said["status"]) == (0, "completed"), odd.printed
+    assert said["summary"]["not_listed"] == 1
+    report = await runs.report(database, said["run"])
+    assert "a name here is not UTF-8, and is not inventoried: caf\\xe9.py" in report
+    assert "`pyproject.toml`" in report

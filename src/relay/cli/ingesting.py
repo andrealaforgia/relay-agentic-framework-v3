@@ -266,3 +266,5 @@ async def run(
         )  # fmt: skip
     except OSError as failed:
         return ended(4, "failed", f"the projection could not be written: {failed}")
+    except Exception as failed:  # noqa: BLE001 - whatever it is, it is answered as asked
+        return ended(4, "failed", f"relay ingest failed: {type(failed).__name__}: {failed}")
