@@ -76,4 +76,4 @@ All 82 findings were answered. Each fix is recorded with its test in the reply t
 
 ## The gate
 
-The full gate's result on the slice's last commit is recorded in the commit that follows this record.
+`make check` on `b867870`, the slice's last commit of code, in a separate checkout on 2026-12-02: lint, types and 1927 tests passed, 7 skipped, in 49 minutes 52 seconds.
