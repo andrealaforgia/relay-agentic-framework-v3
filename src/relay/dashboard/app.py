@@ -5,6 +5,7 @@ that can write nothing, and of the one project the dashboard was started for."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -47,6 +48,8 @@ HEADERS = {
 # How long the stream waits before it looks again, in seconds.
 EVERY = 1.0
 OPEN_TO_ALL = ("/login", "/static/style.css")
+# A token, every byte of it percent-encoded, and its field's name.
+LONGEST_FORM = 3 * rules.LONGEST_TOKEN + 64
 
 
 class Guard:
@@ -55,6 +58,8 @@ class Guard:
 
     def __init__(self, app: ASGIApp, access: Access) -> None:
         self._app, self._access = app, access
+        # Set when the dashboard is told to stop: its streams end on it.
+        self.stopping = asyncio.Event()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -91,8 +96,9 @@ class Guard:
         await (reply or self._app)(scope, receive, with_headers)
 
 
-def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) -> ASGIApp:
+def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) -> Guard:
     """The dashboard of one project, over a pool it reads from."""
+    stopping = asyncio.Event()
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     # Everything shown is text somebody else wrote: escaped where it is rendered, always.
     templates.env.autoescape = True
@@ -114,6 +120,13 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
         async with reading() as connection:
             facts = await reads.roadmap(connection, project_id)
         return page(request, "roadmap.html", roadmap=facts)
+
+    async def gate(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.gate(connection, project_id, request.path_params["gate"])
+        if facts is None:
+            return PlainTextResponse("relay dashboard: this project has no such gate\n", 404)
+        return page(request, "gate.html", gate=facts)
 
     async def ledger(request: Request) -> Response:
         filters = reads.Filters.of(request.query_params)
@@ -150,7 +163,9 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
         async def events() -> AsyncIterator[str]:
             cursor = after
             yield "retry: 2000\n\n"
-            while not await request.is_disconnected():
+            # Until the reader goes, or the dashboard is told to stop: an open tab does
+            # not keep it running (S7-S1-1.10).
+            while not stopping.is_set() and not await request.is_disconnected():
                 async with reading() as connection:
                     found, cursor = await reads.ledger_after(
                         connection, project_id, filters, cursor
@@ -160,7 +175,8 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
                 if len(found) < reads.WINDOW:
                     # No connection is held while waiting for more.
                     yield f": through {cursor}\n\n"
-                    await asyncio.sleep(every)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stopping.wait(), every)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -172,8 +188,14 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
     async def login(request: Request) -> Response:
         # The one field of the one form, read as what a browser's form sends: no library
         # for forms is needed for it, and nothing larger than a token is read.
-        body = (await request.body())[:4096].decode("utf-8", "replace")
-        offered = (parse_qs(body).get("token") or [""])[0]
+        # Bounded as it is read, by what the longest token could be once encoded: more
+        # than that is no login, and is not read (S7-S1-1.9).
+        body = b""
+        async for part in request.stream():
+            body += part
+            if len(body) > LONGEST_FORM:
+                return PlainTextResponse("relay dashboard: that is not a login\n", 413)
+        offered = (parse_qs(body.decode("utf-8", "replace")).get("token") or [""])[0]
         headers = {name.lower(): value for name, value in request.headers.items()}
         if not rules.login(access, headers, offered):
             reply = page(request, "login.html", refused=True)
@@ -188,13 +210,22 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
 
     routes = [
         Route("/", roadmap),
+        Route("/gate/{gate}", gate),
         Route("/ledger", ledger),
         Route("/ledger/stream", stream),
         Route("/login", login_form, methods=["GET"]),
         Route("/login", login, methods=["POST"]),
         Mount("/static", StaticFiles(directory=str(HERE / "static")), name="static"),
     ]
-    return Guard(Starlette(routes=routes), access)
+
+    @asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+        yield
+        stopping.set()
+
+    guarded = Guard(Starlette(routes=routes, lifespan=lifespan), access)
+    guarded.stopping = stopping
+    return guarded
 
 
 def _whole(said: str | None) -> int | None:

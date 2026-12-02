@@ -16,6 +16,9 @@
     <dt>Its stories are approved by</dt>
     <dd>{{ feature.approver.who }}: {{ feature.approver.said }}</dd>
   </dl>
+  {% for each in feature.waiting %}
+  <p class="gate">Waiting for you since {{ each.opened_at }}: a <a href="/gate/{{ each.gate }}">{{ each.kind }} gate</a>.</p>
+  {% endfor %}
   {% for story in feature.stories %}
   <article class="story">
     <h3>{{ story.story }} · {{ story.title }} <span class="state">{{ story.state }}</span></h3>
@@ -26,8 +29,7 @@
       {% for name, text in story.criteria.items() %}<li><strong>{{ name }}</strong> {{ text }}</li>{% endfor %}
     </ul>
     {% if story.gate %}
-    <p class="gate">Gate <code>{{ story.gate.gate }}</code>, opened {{ story.gate.opened_at }}: {{ story.gate.whose }}{% if story.gate.outcome %} ({{ story.gate.outcome }}){% endif %}.
-      Read it with <code>relay show {{ story.gate.gate }} --project {{ project }}</code>.</p>
+    <p class="gate"><a href="/gate/{{ story.gate.gate }}">Gate</a> opened {{ story.gate.opened_at }}: {{ story.gate.whose }}{% if story.gate.outcome %} ({{ story.gate.outcome }}){% endif %}.</p>
     {% endif %}
     <h4>Behaviours</h4>
     {% if not story.behaviours %}<p>None yet.</p>{% endif %}
@@ -39,9 +41,14 @@
         <td>{{ each.state }}</td>
         <td>{{ each.demonstrates | join(", ") }}</td>
         <td>
-          {% if each.evidence.red_execution %}red run <code>{{ each.evidence.red_execution }}</code>{% else %}no red run yet{% endif %};
-          {% if each.evidence.candidate %}candidate <code>{{ each.evidence.candidate }}</code>{% else %}no candidate yet{% endif %};
-          {{ each.evidence.findings }} finding(s), {{ each.evidence.findings_open }} open
+          <ul class="evidence">
+            <li>{% if each.evidence.red_execution %}red run <code>{{ each.evidence.red_execution }}</code>{% else %}no red run yet{% endif %}</li>
+            <li>{% if each.evidence.green_execution %}green run <code>{{ each.evidence.green_execution }}</code>{% else %}no green run yet{% endif %}</li>
+            <li>{% if each.evidence.candidate %}candidate <code>{{ each.evidence.candidate }}</code>{% else %}no candidate yet{% endif %}</li>
+            <li>{% if each.evidence.review %}review {{ each.evidence.review.state }}, required of {{ each.evidence.review.required | join(", ") }}{% for by in each.evidence.review.reviewed %}; {{ by.role }} reviewed it, {{ by.findings }} finding(s){% endfor %}{% else %}not reviewed yet{% endif %}</li>
+            {% for finding in each.evidence.findings %}<li>finding by {{ finding.role }}, severity {{ finding.severity }}, {{ finding.status }}: {{ finding.claim }}</li>{% endfor %}
+            <li>{% if each.evidence.integrated_revision %}on the trunk as <code>{{ each.evidence.integrated_revision }}</code>{% else %}not on the trunk yet{% endif %}</li>
+          </ul>
         </td>
       </tr>
       {% endfor %}

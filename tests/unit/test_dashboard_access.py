@@ -28,7 +28,12 @@ def test_a_local_dashboard_is_read_from_its_own_machine_at_its_own_address() -> 
     local = serving()
     assert "Anyone who can reach this address from this machine" in local.said_at_start()
     assert reached(local, "127.0.0.1", LOCAL) is None
-    assert reached(local, "127.0.0.1", {"host": "localhost:8787"}) is None
+    # One address only, the one its login is taken from (S7-S1-1.7).
+    alias = reached(local, "127.0.0.1", {"host": "localhost:8787"})
+    assert alias is not None and "http://127.0.0.1:8787" in alias.why
+    six = serving(bind="::1")
+    assert six.origin == "http://[::1]:8787"
+    assert reached(six, "::1", {"host": "[::1]:8787"}) is None
     assert admitted(local, LOCAL, {})
     for peer, headers in (
         ("10.0.0.9", LOCAL),
@@ -36,6 +41,7 @@ def test_a_local_dashboard_is_read_from_its_own_machine_at_its_own_address() -> 
         ("127.0.0.1", {"host": "evil.example"}),  # rebinding
         ("127.0.0.1", {**LOCAL, "x-forwarded-for": "10.0.0.9"}),
         ("127.0.0.1", {**LOCAL, "forwarded": "for=10.0.0.9"}),
+        ("127.0.0.1", {**LOCAL, "x-forwarded-port": "443"}),  # any of the family
     ):
         assert reached(local, peer, headers) is not None, (peer, headers)
 
@@ -50,6 +56,7 @@ def test_a_local_dashboard_is_read_from_its_own_machine_at_its_own_address() -> 
         {"public_origin": "https://relay.example"},  # no token
         {"public_origin": "https://relay.example", "token": "short"},
         {"require_token": True},
+        {"require_token": True, "token": "t" * 513},
         {"trusted_proxies": ("10.0.0.2",)},
     ],
 )
@@ -70,6 +77,8 @@ def test_a_published_dashboard_takes_requests_from_its_proxy_over_https_with_the
         ("127.0.0.1", {**THROUGH_THE_PROXY, "x-forwarded-proto": "http"}),
         ("127.0.0.1", {"host": "relay.example"}),  # no account of the scheme
         ("127.0.0.1", {**THROUGH_THE_PROXY, "host": "other.example"}),
+        # The `Host` the proxy passes on is what is compared, and no other account of it.
+        ("127.0.0.1", {**THROUGH_THE_PROXY, "host": "x", "x-forwarded-host": "relay.example"}),
     ):
         assert reached(public, peer, headers) is not None, (peer, headers)
     session = public.session

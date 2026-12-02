@@ -38,6 +38,10 @@ async def test_a_grant_lost_before_any_call_is_still_found_under_the_worker_who_
     await calling.waited()
     two = await calling.admitted(second)
 
+    async with calling.world.database.connection() as connection:
+        choices = await reads.ledger_choices(connection, PROJECT)
+    # It made no call, and can still be chosen (S7-S1-1.4).
+    assert {str(first.worker_id), str(second.worker_id)} <= set(choices["worker"])
     of_the_first = await found(calling, worker=str(first.worker_id))
     of_the_second = await found(calling, worker=str(second.worker_id))
 
@@ -86,4 +90,6 @@ async def test_a_persons_retry_concerns_the_workers_call_and_is_shown_as_the_per
     assert retry["actor"] == "product-owner"
     assert retry["concerns"]["worker"] == str(worker.worker_id)
     [intended] = await found(calling, invocation=str(invocation), event="invocation.intended")
-    assert intended["actor"] == f"builder@{worker.worker_id}"
+    # Nothing in that event says who wrote it: the worker is what it concerns.
+    assert intended["actor"] == "not recorded"
+    assert intended["concerns"]["worker"] == str(worker.worker_id)

@@ -909,19 +909,35 @@ async def _dashboard(asked: argparse.Namespace) -> int:
             print(f"relay: {none}", file=sys.stderr)
             return 1
         print(f"{how.said_at_start()}\nproject: {project}", flush=True)
+        app = create(pool, project, how)
         server = uvicorn.Server(
             uvicorn.Config(
-                create(pool, project, how),
+                app,
                 host=how.host,
                 port=how.port,
                 log_level="warning",
                 # The peer is who is connected to the socket, and nobody a header names.
                 proxy_headers=False,
                 server_header=False,
+                # A page left open on the ledger does not keep it from stopping.
+                timeout_graceful_shutdown=3,
             )
         )
-        await server.serve()
+        app.stopping.clear()
+        stopped = asyncio.create_task(_stop_streams_when(server, app))
+        try:
+            await server.serve()
+        finally:
+            stopped.cancel()
     return 0
+
+
+async def _stop_streams_when(server: Any, app: Any) -> None:
+    """End the dashboard's open streams as soon as it is told to stop: the server waits
+    for its replies to finish, and a stream never would."""
+    while not server.should_exit:
+        await asyncio.sleep(0.2)
+    app.stopping.set()
 
 
 async def _autonomy(asked: argparse.Namespace) -> int:

@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 
 COOKIE = "relay_dashboard"
 SHORTEST_TOKEN = 32
-_FORWARDED = ("forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host")
+# The longest token taken: what the login form's bound is set by (S7-S1-1.9).
+LONGEST_TOKEN = 512
 
 
 class CannotServe(ValueError):
@@ -47,9 +48,18 @@ class Access:
         return self.published or self.require_token
 
     @property
+    def authority(self) -> str:
+        """The one address this dashboard is served at, as a browser writes it: the
+        public origin's, or the listener's, an IPv6 address in its brackets (S7-S1-1.7)."""
+        if self.public_origin is not None:
+            return urlsplit(self.public_origin).netloc.lower()
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{host}:{self.port}"
+
+    @property
     def origin(self) -> str:
         """The one origin a person's browser is on when it uses this dashboard."""
-        return self.public_origin or f"http://{self.host}:{self.port}"
+        return self.public_origin or f"http://{self.authority}"
 
     @property
     def session(self) -> str:
@@ -65,7 +75,7 @@ class Access:
                 "listener is plaintext: it must be reachable by the proxy and by nothing else."
             )
         return (
-            f"relay dashboard: http://{self.host}:{self.port} (local). Anyone who can reach "
+            f"relay dashboard: {self.origin} (local). Anyone who can reach "
             "this address from this machine, any local process and anything it forwards for, "
             "can read this project's dashboard."
             + (" A token is required." if self.require_token else "")
@@ -115,11 +125,11 @@ def settle(
             raise CannotServe("--public-origin is an origin: a scheme, a host and maybe a port")
         public_origin = f"https://{parts.netloc}"
     if (public_origin is not None or require_token) and (
-        token is None or len(token) < SHORTEST_TOKEN
+        token is None or not SHORTEST_TOKEN <= len(token) <= LONGEST_TOKEN
     ):
         raise CannotServe(
-            f"a token is required: set RELAY_DASHBOARD_TOKEN to at least {SHORTEST_TOKEN} "
-            "characters that nobody could guess"
+            f"a token is required: set RELAY_DASHBOARD_TOKEN to between {SHORTEST_TOKEN} and "
+            f"{LONGEST_TOKEN} characters that nobody could guess"
         )
     return Access(host, port, public_origin, token, require_token, tuple(trusted_proxies))
 
@@ -135,26 +145,29 @@ def reached(access: Access, peer: str | None, headers: Mapping[str, str]) -> Ref
     peer first, before any header is taken as an account of the request."""
     if peer is None:
         return Refused(403, "who is connecting is not known")
+    said = headers.get("host", "").lower()
     if access.published:
         if not (_is_loopback(peer) or peer in access.trusted_proxies):
             return Refused(403, "this listener is for its TLS proxy alone")
         if headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() != "https":
             return Refused(403, "this dashboard is reached over https, through its proxy")
-        host = headers.get("x-forwarded-host", headers.get("host", "")).split(",")[0].strip()
-        if host.lower() != urlsplit(access.origin).netloc.lower():
+        # The proxy passes on the `Host` it was asked for: that, and no other header's
+        # account of it, is what is compared (S7-S1-1.8).
+        if said != access.authority:
             return Refused(421, "this is not the address this dashboard is published at")
         return None
     if not _is_loopback(peer):
         return Refused(403, "a local dashboard is read from its own machine")
-    if any(each in headers for each in _FORWARDED):
+    if any(each == "forwarded" or each.startswith("x-forwarded-") for each in headers):
         return Refused(
             403,
             "this request was forwarded: a local dashboard is not served through a proxy "
             "(publish it with --public-origin, or require a token)",
         )
-    served = {f"{access.host}:{access.port}", f"localhost:{access.port}"}
-    if headers.get("host", "").lower() not in served:
-        return Refused(421, "this is not the address this dashboard is served at")
+    if said != access.authority:
+        # One address only, the one its login is taken from: another name for this
+        # machine is told where to go, and is not served (S7-S1-1.7).
+        return Refused(421, f"this dashboard is served at {access.origin}")
     return None
 
 

@@ -13,28 +13,48 @@ from relay.application import autonomy
 # How many ledger events a page, or one read of the stream, holds at most.
 WINDOW = 200
 
-# The fields of a ledger event's payload that are shown: identities, counts and states,
-# which say what happened to what. What somebody wrote (a problem, a reason, an answer, a
-# finding's claim) is not shown in the ledger: it is in the page of the conversation it
-# belongs to. A field not named here is not published, whatever an event carries.
-SHOWN_OF_A_PAYLOAD = (
-    "gate_id", "kind", "manifest_digest", "request_id", "invocation_id", "assignment_id",
-    "attempt", "grant_id", "limit", "count", "reached_by", "revision", "policy_revision",
-    "to", "state", "outcome", "verdict", "list_revision", "exchange_id", "decision_id",
-    "question_id", "scope", "scope_id", "reached", "occasion_id", "stories_approved", "of",
-    "candidate_revision", "integrated_revision", "cycle_id", "role",
-)  # fmt: skip
+# What is shown of a ledger event's payload, by the family of its type: identities,
+# counts and states, which say what happened to what. What somebody wrote (a problem, a
+# reason, an answer, a finding's claim) is not shown in the ledger: it is in the page of
+# the conversation it belongs to. A field not named for its family is not published,
+# whatever an event carries; and an event of a family not named here shows no details at
+# all (S7-1.3, S7-S1-1.5).
+_IDENTITY = ("request_id",)
+SHOWN_BY_FAMILY: dict[str, tuple[str, ...]] = {
+    "gate": ("gate_id", "kind", "manifest_digest", "policy_revision", *_IDENTITY),
+    "roadmap": ("gate_id", "manifest_digest", "revision"),
+    "story": ("gate_id", "manifest_digest", "list_revision", "verdict", "revision"),
+    "feature": ("state", *_IDENTITY),
+    "behaviour": ("candidate_revision", "integrated_revision", "cycle_id", "state"),
+    "review": ("cycle_id", "role", "candidate_revision", "decision", "task_id"),
+    "integration": ("candidate_revision", "cycle_id", "intent_id", "state"),
+    "build": ("candidate_revision", "attempt"),
+    "red": ("attempt",),
+    "assignment": ("assignment_id", "grant_id", "kind", "role"),
+    "invocation": ("invocation_id", "assignment_id", "attempt", "state", *_IDENTITY),
+    "exchange": ("exchange_id", "round", "disposition", "policy", "outcome", "calls"),
+    "question": ("question_id", *_IDENTITY),
+    "decision": ("decision_id", "question_id", *_IDENTITY),
+    "budget": ("scope", "scope_id", "revision", "occasion_id", "reached", "exhausted"),
+    "autonomy": (
+        "to", "revision", "state", "limit", "count", "reached_by", "gate_id",
+        "policy_revision", "stories_approved", "of", "manifest_digest",
+    ),
+    "completion": ("gate_id", "state"),
+    "transport": ("state",),
+    "worker": ("role",),
+}  # fmt: skip
 _LONGEST = 200
 
 
-def shown_of(payload: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The named fields of a payload, each a plain value of bounded length."""
+def shown_of(event_type: str, payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The fields of a payload named for its event's family, each a plain value of
+    bounded length."""
     shown: dict[str, Any] = {}
-    for name in SHOWN_OF_A_PAYLOAD:
+    for name in SHOWN_BY_FAMILY.get(event_type.partition(".")[0], ()):
         value = (payload or {}).get(name)
-        if isinstance(value, bool | int) or value is None:
-            if value is not None:
-                shown[name] = value
+        if isinstance(value, bool | int):
+            shown[name] = value
         elif isinstance(value, str):
             shown[name] = value if len(value) <= _LONGEST else value[:_LONGEST] + "…"
         elif isinstance(value, list) and all(isinstance(each, str) for each in value):
@@ -71,38 +91,48 @@ class Filters:
 
 
 # Each event with what it concerns, from what was recorded at the time: the call it
-# names, and through that or by itself the work; never who holds the work today
-# (S7-2.3). A grant's worker is as the event recorded it.
+# names, and through that or by itself the work; the gate or the review it names; never
+# who holds the work today (S7-2.3). Where none of those says, the subject is read as
+# what its event's family is about, a story for `story.*` and so on: one name is never
+# looked up as a feature, a story and a behaviour at once, since a feature and another
+# feature's story may share one (S7-S1-1.2). A grant's worker is as the event recorded it.
 _ATTRIBUTED = """
 SELECT e.sequence, e.event_type, e.subject_id, e.recorded_at, e.payload,
        coalesce(v.worker_id::text,
                 nullif(split_part(e.payload->>'worker', '@', 2), ''),
                 e.payload->>'worker', e.payload->>'worker_id') AS worker,
-       coalesce(v.role, a.role, e.payload->>'role') AS role,
+       coalesce(v.role, a.role) AS role,
        v.provider, v.model AS requested_model, v.agent_name AS agent,
        coalesce(e.payload->>'invocation_id', v.invocation_id::text) AS invocation,
-       coalesce(a.behaviour_id,
-                (SELECT b.behaviour_id FROM behaviours b WHERE b.project_id = e.project_id
-                  AND b.behaviour_id = e.subject_id)) AS behaviour,
-       coalesce(a.story_id,
-                (SELECT s.story_id FROM stories s WHERE s.project_id = e.project_id
-                  AND s.story_id = e.subject_id),
-                (SELECT b.story_id FROM behaviours b WHERE b.project_id = e.project_id
-                  AND b.behaviour_id = e.subject_id)) AS story,
-       coalesce(a.feature_id,
-                (SELECT f.feature_id FROM features f WHERE f.project_id = e.project_id
-                  AND f.feature_id = e.subject_id),
-                (SELECT s.feature_id FROM stories s WHERE s.project_id = e.project_id
-                  AND s.story_id = e.subject_id),
-                (SELECT s.feature_id FROM behaviours b JOIN stories s
-                    ON s.project_id = b.project_id AND s.story_id = b.story_id
-                  WHERE b.project_id = e.project_id AND b.behaviour_id = e.subject_id)) AS feature
-  FROM events e
+       coalesce(a.behaviour_id, b.behaviour_id) AS behaviour,
+       coalesce(a.story_id, g.story_id, b.story_id, s.story_id) AS story,
+       coalesce(a.feature_id, g.feature_id, x.feature_id, sb.feature_id, s.feature_id,
+                f.feature_id) AS feature
+  FROM (SELECT *, CASE split_part(event_type, '.', 1)
+                    WHEN 'story' THEN 'story'
+                    WHEN 'feature' THEN 'feature' WHEN 'roadmap' THEN 'feature'
+                    WHEN 'autonomy' THEN 'feature' WHEN 'completion' THEN 'feature'
+                    WHEN 'correction' THEN 'feature' WHEN 'delivery' THEN 'feature'
+                    WHEN 'behaviour' THEN 'behaviour' WHEN 'review' THEN 'behaviour'
+                    WHEN 'integration' THEN 'behaviour' WHEN 'build' THEN 'behaviour'
+                    WHEN 'red' THEN 'behaviour' WHEN 'obligation' THEN 'behaviour'
+                  END AS about
+          FROM events WHERE project_id = %(project)s) e
   LEFT JOIN invocations v ON v.project_id = e.project_id
        AND v.invocation_id::text = e.payload->>'invocation_id'
   LEFT JOIN assignments a ON a.project_id = e.project_id
        AND a.assignment_id::text = coalesce(e.payload->>'assignment_id', v.assignment_id::text)
- WHERE e.project_id = %(project)s
+  LEFT JOIN gates g ON g.project_id = e.project_id AND g.gate_id::text = e.payload->>'gate_id'
+  LEFT JOIN exchanges x ON x.project_id = e.project_id
+       AND x.exchange_id::text = coalesce(e.payload->>'exchange_id',
+            CASE WHEN e.event_type LIKE 'exchange.%%' THEN e.subject_id END)
+  LEFT JOIN behaviours b ON e.about = 'behaviour' AND b.project_id = e.project_id
+       AND b.behaviour_id = e.subject_id
+  LEFT JOIN stories sb ON sb.project_id = b.project_id AND sb.story_id = b.story_id
+  LEFT JOIN stories s ON e.about = 'story' AND s.project_id = e.project_id
+       AND s.story_id = e.subject_id
+  LEFT JOIN features f ON e.about = 'feature' AND f.project_id = e.project_id
+       AND f.feature_id = e.subject_id
 """
 
 _MATCHING = (
@@ -122,17 +152,23 @@ _MATCHING = (
 def _event(row: Mapping[str, Any]) -> dict[str, Any]:
     """One ledger event as it is shown, in a page and in the stream alike."""
     payload = row["payload"] or {}
-    by = payload.get("by")
+    # Who acted, where the event itself says: a person, a role, the control plane. An
+    # event that does not say is shown as that, and is never given the worker whose
+    # work it concerns: recovery writes of a worker that has gone (S7-S1-1.3).
+    by = next(
+        (
+            payload[name]
+            for name in ("by", "asked_by", "set_by")
+            if isinstance(payload.get(name), str)
+        ),
+        None,
+    )
     return {
         "sequence": row["sequence"],
         "event": row["event_type"],
         "subject": row["subject_id"],
         "at": row["recorded_at"].isoformat(timespec="seconds"),
-        # Who acted, as the event itself recorded it: a person's retry of a worker's call
-        # concerns that worker's work, and is the person's act (S7-3.2).
-        "actor": by
-        if isinstance(by, str)
-        else (f"{row['role']}@{row['worker']}" if row["worker"] and row["role"] else "relay"),
+        "actor": by or "not recorded",
         "concerns": {
             name: row[name]
             for name in (
@@ -148,7 +184,7 @@ def _event(row: Mapping[str, Any]) -> dict[str, Any]:
             )
             if row[name] is not None
         },
-        "details": shown_of(payload),
+        "details": shown_of(row["event_type"], payload),
     }
 
 
@@ -221,6 +257,11 @@ async def ledger_choices(connection: Any, project_id: str) -> dict[str, list[str
             "UNION SELECT 'role', role FROM invocations WHERE project_id = %(p)s "
             "UNION SELECT 'role', role FROM assignments WHERE project_id = %(p)s "
             "UNION SELECT 'worker', worker_id::text FROM invocations WHERE project_id = %(p)s "
+            # And every worker an event names: one that lost its grant before any call
+            # made none, and is still to be found (S7-S1-1.4).
+            "UNION SELECT 'worker', coalesce(nullif(split_part(payload->>'worker', '@', 2), ''), "
+            "payload->>'worker', payload->>'worker_id') FROM events WHERE project_id = %(p)s "
+            "AND (payload ? 'worker' OR payload ? 'worker_id') "
             "UNION SELECT 'provider', provider FROM invocations WHERE project_id = %(p)s "
             "UNION SELECT 'agent', agent_name FROM invocations WHERE project_id = %(p)s "
             "ORDER BY 1, 2",
@@ -276,6 +317,39 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
         "WHERE g.project_id = %s AND g.kind = 'story' ORDER BY g.story_id, g.opened_at DESC",
         project_id,
     )
+    cycles = await _all(
+        connection,
+        # Each behaviour's latest review: what was run green, what was reviewed, by whom
+        # and with what result.
+        "SELECT DISTINCT ON (c.behaviour_id) c.behaviour_id, c.cycle_id, c.state, "
+        "c.green_execution_id, c.candidate_revision, c.required_roles, "
+        "(SELECT coalesce(json_agg(json_build_object('role', t.role, 'received_at', "
+        "u.received_at, 'findings', cardinality(u.finding_ids)) ORDER BY t.role), '[]') "
+        "FROM review_tasks t JOIN review_submissions u ON u.task_id = t.task_id "
+        "AND u.disposition = 'effective' WHERE t.cycle_id = c.cycle_id) AS reviewed "
+        "FROM review_cycles c WHERE c.project_id = %s ORDER BY c.behaviour_id, c.created_at DESC",
+        project_id,
+    )
+    raised = await _all(
+        connection,
+        "SELECT behaviour_id, finding_id, role, severity, claim, status FROM findings "
+        "WHERE project_id = %s ORDER BY behaviour_id, finding_id",
+        project_id,
+    )
+    landed = await _all(
+        connection,
+        "SELECT behaviour_id, candidate_revision FROM integration_intents "
+        "WHERE project_id = %s AND state = 'integrated'",
+        project_id,
+    )
+    proposals = await _all(
+        connection,
+        "SELECT feature_id, gate_id, kind, opened_at FROM gates WHERE project_id = %s "
+        "AND state = 'open' AND kind <> 'story' ORDER BY opened_at",
+        project_id,
+    )
+    cycle_of = {each["behaviour_id"]: each for each in cycles}
+    on_trunk = {each["behaviour_id"]: each["candidate_revision"] for each in landed}
     policies = {
         each["feature_id"]: each
         for each in await _all(
@@ -312,6 +386,17 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
                 ),
                 "stopped_by": feature["stopped"],
                 "approver": _approver(policies.get(feature["feature_id"])),
+                # What waits for the person about the feature itself: a roadmap
+                # proposed, a final check that failed, a replacement proposed.
+                "waiting": [
+                    {
+                        "gate": str(each["gate_id"]),
+                        "kind": each["kind"],
+                        "opened_at": each["opened_at"].isoformat(timespec="seconds"),
+                    }
+                    for each in proposals
+                    if each["feature_id"] == feature["feature_id"]
+                ],
                 "stories": [
                     {
                         "story": story["story_id"],
@@ -331,12 +416,16 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
                                 "state": each["state"],
                                 "demonstrates": list(each["demonstrates"] or []),
                                 "replaced_by": each["superseded_by"],
-                                "evidence": {
-                                    "red_execution": _text(each["red_execution_id"]),
-                                    "candidate": each["candidate_revision"],
-                                    "findings": each["findings"],
-                                    "findings_open": each["findings_open"],
-                                },
+                                "evidence": _evidence(
+                                    each,
+                                    cycle_of.get(each["behaviour_id"]),
+                                    [
+                                        f
+                                        for f in raised
+                                        if f["behaviour_id"] == each["behaviour_id"]
+                                    ],
+                                    on_trunk.get(each["behaviour_id"]),
+                                ),
                             }
                             for each in behaviours
                             if each["story_id"] == story["story_id"]
@@ -348,6 +437,130 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
             }
             for feature in features
         ],
+    }
+
+
+def _evidence(
+    behaviour: Mapping[str, Any],
+    cycle: Mapping[str, Any] | None,
+    findings: list[dict[str, Any]],
+    integrated: str | None,
+) -> dict[str, Any]:
+    """What shows a behaviour was built as Relay requires: the red run, the green run and
+    the candidate of its latest review, who reviewed it and what they found, and the
+    revision that reached the trunk. Each absent where it has not happened yet."""
+    return {
+        "red_execution": _text(behaviour["red_execution_id"]),
+        "green_execution": _text(cycle["green_execution_id"]) if cycle else None,
+        "candidate": (cycle["candidate_revision"] if cycle else None)
+        or behaviour["candidate_revision"],
+        "review": (
+            {
+                "state": cycle["state"],
+                "required": list(cycle["required_roles"]),
+                "reviewed": [
+                    {"role": each["role"], "findings": each["findings"]}
+                    for each in cycle["reviewed"]
+                ],
+            }
+            if cycle
+            else None
+        ),
+        "findings": [
+            {
+                "finding": each["finding_id"],
+                "role": each["role"],
+                "severity": each["severity"],
+                "status": each["status"],
+                # What the reviewer wrote, as written.
+                "claim": each["claim"],
+            }
+            for each in findings
+        ],
+        "integrated_revision": integrated,
+    }
+
+
+# What a story gate's frozen manifest is shown as: named fields, and of each behaviour
+# in it named fields. Anything else a manifest holds is not published.
+_OF_A_GATE_BEHAVIOUR = (
+    "behaviour_id", "summary", "demonstrates", "integrated_revision", "red_execution_id",
+    "green_execution_id", "state",
+)  # fmt: skip
+
+
+async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any] | None:
+    """A gate of this project as it was frozen when it opened, and whose it is; None for
+    any other identity, another project's included (S7-1.2)."""
+    import uuid
+
+    try:
+        uuid.UUID(gate_id)
+    except ValueError:
+        return None
+    row = await (
+        await connection.execute(
+            "SELECT g.gate_id, g.kind, g.feature_id, g.story_id, g.state, g.outcome, "
+            "g.opened_at, g.decided_by, g.decided_at, g.manifest, g.manifest_digest, "
+            "p.revision AS policy_revision, g.manifest->'autonomy'->>'why_not' AS why_not, "
+            "g.manifest->'autonomy' IS NOT NULL AS a_policy_was_asked, "
+            "(SELECT e.payload->>'by' FROM events e WHERE e.project_id = g.project_id "
+            "AND e.event_type LIKE 'gate.%%' AND e.payload->>'gate_id' = g.gate_id::text "
+            "ORDER BY e.sequence DESC LIMIT 1) AS decided_on_the_ledger_by "
+            "FROM gates g LEFT JOIN autonomy_policies p ON p.policy_id = g.decided_under "
+            "WHERE g.project_id = %s AND g.gate_id = %s::uuid",
+            (project_id, gate_id),
+        )
+    ).fetchone()
+    if row is None:
+        return None
+    manifest = row["manifest"] or {}
+    assessment = manifest.get("assessment") or {}
+    costs = manifest.get("costs") or {}
+    shown = _gate(row, None)
+    assert shown is not None
+    return {
+        **shown,
+        "kind": row["kind"],
+        "feature": row["feature_id"],
+        "story": row["story_id"],
+        "digest": row["manifest_digest"],
+        "decided_at": (
+            row["decided_at"].isoformat(timespec="seconds") if row["decided_at"] else None
+        ),
+        # Of a story's gate: what it showed. Of any other kind, its identity and the
+        # command that reads it in full.
+        "showed": (
+            {
+                "title": manifest.get("title"),
+                "outcome": manifest.get("outcome"),
+                "criteria": dict(manifest.get("criteria") or {}),
+                "behaviours": [
+                    {name: each.get(name) for name in _OF_A_GATE_BEHAVIOUR if name in each}
+                    for each in manifest.get("behaviours") or []
+                    if isinstance(each, Mapping)
+                ],
+                "assessment": {
+                    "statement": assessment.get("statement"),
+                    "verdict": assessment.get("verdict"),
+                },
+                "costs": (
+                    {
+                        "calls": costs.get("calls"),
+                        "known": (costs.get("cost_by_the_budgets_rule") or {}).get(
+                            "cost_usd_known"
+                        ),
+                        "calls_of_unknown_cost": (costs.get("cost_by_the_budgets_rule") or {}).get(
+                            "calls_of_unknown_cost"
+                        ),
+                    }
+                    if costs
+                    else None
+                ),
+            }
+            if row["kind"] == "story"
+            else None
+        ),
     }
 
 
