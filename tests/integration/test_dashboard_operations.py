@@ -226,3 +226,60 @@ def test_each_thing_that_can_be_done_has_the_command_the_command_line_takes() ->
         "relay budget raise i --cost X --tokens N --project P"
     )
     assert of("P", "i", "new_kind", ("unheard-of",))[0].startswith("(unheard-of: see `relay show i")
+    # A review with no call left is allowed more first, and then retried (S7-S3-2.5).
+    assert of("P", "i", "counterpart_needed", ("retry", "waive"), (), "F1") == [
+        "relay extend F1 N --project P",
+        "then: relay retry i --project P",
+        "relay waive i --project P",
+        "relay show i --project P",
+    ]
+
+
+async def test_owed_work_is_said_in_relays_words_whatever_stops_it_or_holds_it(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """S7-S3-2.1, S7-S3-2.2, S7-S3-2.3, S7-S3-2.6."""
+    from relay.domain.story import HumanAction
+    from tests.integration.fixtures import PRODUCT_OWNER
+
+    marker = "session 11111111-1111-7111-8111-111111111111 said slow down"
+    async with calling.world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE assignments SET not_before = clock_timestamp() + interval '1 hour', "
+            "waiting_because = %s",
+            (marker,),
+        )
+    [waiting] = (await recorded(calling))["owed"]
+    assert waiting["state"].startswith("waiting until ") and "gave nothing" in waiting["state"]
+    async with local(calling.world.database) as reading:
+        page = (await reading.get("/operations")).text
+    # When, and never what a provider said of it; and no command without its project.
+    assert "11111111-1111-7111-8111-111111111111" not in page and "slow down" not in page
+    assert "relay inbox`" not in page and "relay budget show`" not in page
+
+    # Paused, and unclaimed: it is stopped, not waiting for a worker.
+    await calling.world.features.close(
+        PROJECT, HumanAction(PRODUCT_OWNER, "p-1", "F1", "pause", {"reason": "wait"})
+    )
+    facts = await recorded(calling)
+    assert [each["state"] for each in facts["owed"]] == ["stopped: paused"]
+    [feature] = facts["features"]
+    assert feature["commands"][0] == f"relay resume F1 --project {PROJECT}"
+    await calling.world.features.close(
+        PROJECT, HumanAction(PRODUCT_OWNER, "p-2", "F1", "resume", {})
+    )
+    async with calling.world.database.connection() as connection:
+        await connection.execute("UPDATE assignments SET not_before = NULL")
+
+    # Held by a worker that has gone, before recovery: said as that, on the work and
+    # on its call.
+    worker = await calling.worker()
+    await calling.admitted(worker)
+    await worker.stop()
+    facts = await recorded(calling)
+    [held] = facts["owed"]
+    assert "a worker that has since gone" in held["state"] and held["held_by"] == str(
+        worker.worker_id
+    )
+    [flying] = facts["calls_in_flight"]
+    assert flying["worker_gone"] is True

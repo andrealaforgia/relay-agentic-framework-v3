@@ -11,7 +11,9 @@
   <p class="note">Since {{ each.since }}. What can be done, at a terminal:</p>
   <ul>{% for command in each.commands %}<li><code>{{ command }}</code></li>{% endfor %}</ul>
   {% for run in each.checks or [] %}
-  <p>Check <strong>{{ run.check }}</strong>: {{ "satisfied" if run.satisfied else "not satisfied" }}. Expected {{ run.expected }}; its run ended with exit code {{ "none" if run.exit_code is none else run.exit_code }}{% if run.why_the_run_does_not_count %}, and does not count: {{ run.why_the_run_does_not_count }}{% endif %}. What it printed is not shown here: <code>relay show {{ each.item }} --project {{ project }}</code>.</p>
+  <p>Check <strong>{{ run.check }}</strong>, run as execution <code>{{ run.execution }}</code>: {{ "satisfied" if run.satisfied else "not satisfied" }}. Its run ended with exit code {{ "none" if run.exit_code is none else run.exit_code }}{% if run.why_the_run_does_not_count %}, and does not count: {{ run.why_the_run_does_not_count }}{% endif %}. Its contract expects exit code {{ run.expected_exit_code }}{% if run.expected_output is not none %} and exactly this output:{% endif %}</p>
+  {% if run.expected_output is not none %}<pre>{{ run.expected_output }}</pre>{% endif %}
+  <p class="note">What the run printed is not shown here: <code>relay show {{ each.item }} --project {{ project }}</code>.</p>
   {% endfor %}
 </article>
 {% endfor %}
@@ -46,7 +48,7 @@
 <table>
   {% if operating.calls_in_flight %}<tr><th>Call</th><th>By</th><th>Of</th><th>Asked for</th><th>Worker</th><th>For</th></tr>{% endif %}
   {% for each in operating.calls_in_flight %}
-  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.of }}</td><td>{{ each.asked_for }}</td><td>{% if each.worker %}<code>{{ each.worker }}</code>{% else %}a session{% endif %}</td><td>{{ each.for_seconds }} s</td></tr>
+  <tr><td><code>{{ each.call }}</code></td><td>{{ each.role }}</td><td>{{ each.of }}</td><td>{{ each.asked_for }}</td><td>{% if each.worker %}<code>{{ each.worker }}</code>{% if each.worker_gone %} (gone: the call may still answer){% endif %}{% else %}a session{% endif %}</td><td>{{ each.for_seconds }} s</td></tr>
   {% endfor %}
 </table>
 

@@ -14,10 +14,15 @@ import asyncio
 from typing import Any
 
 from relay.application import autonomy, budgets
-from relay.application.inbox import FINAL_CHECK, REFUSED_PUSH, items_in
+from relay.application.inbox import (
+    COUNTERPART_NEEDED,
+    FINAL_CHECK,
+    PARKED_CALL,
+    REFUSED_PUSH,
+    items_in,
+)
 from relay.application.leadership import installation_of
 from relay.application.workers import is_alive
-from relay.cli.reading import status_in
 from relay.runtime import WORKER_ROLES
 
 # How long Redis is waited for before its health is said to be unknown, in seconds.
@@ -45,13 +50,19 @@ def commands_for(
     kind: str,
     actions: tuple[str, ...],
     reached: tuple[str, ...] = (),
+    more_calls_for: str | None = None,
 ) -> list[str]:
     """The command for each thing that can be done to an item, as the command line takes
     it for an item of this kind (S7-S3-1.1, S7-S3-1.2). An action with no command here is
     said to have none, and is not passed over in silence."""
     commands = []
     for action in actions:
-        if action == "retry" and kind == REFUSED_PUSH:
+        if action == "retry" and more_calls_for is not None:
+            # Its review has no call left: a retry alone would be refused. More are
+            # allowed first, of the feature, and then it is retried (S7-S3-2.5).
+            commands.append(f"relay extend {more_calls_for} N --project {project_id}")
+            commands.append(f"then: relay retry {item_id} --project {project_id}")
+        elif action == "retry" and kind == REFUSED_PUSH:
             # A refused push is retried with a reason; a parked call with none.
             commands.append(f'relay retry {item_id} --reason "..." --project {project_id}')
         elif action == "raise":
@@ -67,34 +78,52 @@ def commands_for(
     return [*commands, f"relay show {item_id} --project {project_id}"]
 
 
-def _shown_of(item: Any) -> dict[str, Any]:
-    """What an item's page of operations shows of its evidence: for a final check that
-    failed, each check with what was expected, whether it was satisfied and how its run
-    ended, and never what the run printed (S7-1.3, S7-S3-1.5)."""
-    if item.kind != FINAL_CHECK:
-        return {}
-    return {
-        "checks": [
-            {
-                "check": run.get("check"),
-                "expected": _plain_expectation(run.get("expected")),
-                "satisfied": run.get("satisfied"),
-                "exit_code": run.get("exit_code"),
-                "why_the_run_does_not_count": run.get("why_the_run_does_not_count"),
-            }
-            for run in item.evidence.get("observed") or []
-            if isinstance(run, dict)
-        ]
-    }
+async def _checks(connection: Any, project_id: str, gate_id: str) -> list[dict[str, Any]]:
+    """The checks of a final check that failed, from the gate's own batch: each with the
+    execution that ran it, what its contract expects in full, whether it was satisfied
+    and how its run ended. What the run printed is not read (S7-1.3, S7-S3-2.4)."""
+    runs = await (
+        await connection.execute(
+            "SELECT o.name, o.contract->'expect' AS expected, r.satisfied, e.exit_code, "
+            "e.execution_id, e.ineligibility FROM gates g JOIN completion_receipts r "
+            "ON r.batch_id::text = g.manifest->>'batch_id' JOIN obligations o "
+            "USING (obligation_id) JOIN executions e USING (execution_id) "
+            "WHERE g.project_id = %s AND g.gate_id::text = %s ORDER BY o.name",
+            (project_id, gate_id),
+        )
+    ).fetchall()
+    return [
+        {
+            "check": run["name"],
+            "execution": str(run["execution_id"]),
+            # The contract's own expectation, whole: the oracle compares all of it.
+            "expected_exit_code": (run["expected"] or {}).get("exit_code"),
+            "expected_output": (run["expected"] or {}).get("stdout"),
+            "satisfied": run["satisfied"],
+            "exit_code": run["exit_code"],
+            "why_the_run_does_not_count": run["ineligibility"],
+        }
+        for run in runs
+    ]
 
 
-def _plain_expectation(expected: Any) -> str:
-    if not isinstance(expected, dict):
-        return "not said"
-    said = [f"exit code {expected['exit_code']}"] if "exit_code" in expected else []
-    if "stdout" in expected:
-        said.append(f"printing {str(expected['stdout'])[:200]!r}")
-    return ", ".join(said) or "not said"
+async def _more_calls_for(connection: Any, project_id: str, item: Any) -> str | None:
+    """The feature whose review must be allowed more calls before this item can be
+    retried, if a retry would otherwise be refused for want of one."""
+    if item.kind == COUNTERPART_NEEDED:
+        return item.evidence.get("feature") if item.evidence.get("to_allow_more_calls") else None
+    if item.kind != PARKED_CALL:
+        return None
+    row = await (
+        await connection.execute(
+            "SELECT x.feature_id FROM invocations v JOIN assignments a USING (assignment_id) "
+            "JOIN exchanges x ON x.exchange_id::text = a.issued_on->>'exchange_id' "
+            "WHERE v.project_id = %s AND v.invocation_id::text = %s AND a.kind = 'counterpart' "
+            "AND x.used >= x.allowance",
+            (project_id, item.item_id),
+        )
+    ).fetchone()
+    return None if row is None else str(row["feature_id"])
 
 
 async def record(connection: Any, project_id: str) -> dict[str, Any]:
@@ -112,11 +141,29 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
             (project_id,),
         )
     ).fetchall()
-    # As `relay status` and the board have it, by the same read: work whose question was
-    # answered or whose call was set aside is not said to wait for anyone, and what only
-    # the control plane can take up is said to be the control plane's (S7-S3-1.3,
-    # S7-S3-1.4).
-    standing_now = await status_in(connection, project_id, for_the_board=True)
+    # The facts `relay status` reads of each piece of work, and Relay's own words for
+    # them: nothing a provider said, and no command without its project (S7-S3-2.1,
+    # S7-S3-2.3).
+    owed = await (
+        await connection.execute(
+            "SELECT a.kind, a.role, a.state, a.parked, a.granted_worker, "
+            "coalesce(a.behaviour_id, a.story_id, a.feature_id) AS of, "
+            "a.grant_id IS NOT NULL AS taken, "
+            # What stops its scope: a pause, a question another piece of work asked, a
+            # budget used up (S7-S3-2.2).
+            "standing(a.project_id, a.feature_id, a.story_id) AS stopped, "
+            "a.not_before > clock_timestamp() AS waits, a.not_before, "
+            "EXISTS (SELECT 1 FROM questions q WHERE q.asked_for = a.assignment_id "
+            "AND q.state = 'open') AS asking, "
+            "EXISTS (SELECT 1 FROM inbox_items i JOIN invocations v USING (invocation_id) "
+            "WHERE v.assignment_id = a.assignment_id AND i.state = 'open') AS asked_about, "
+            "extract(epoch FROM clock_timestamp() - a.created_at)::int AS owed_for, "
+            "extract(epoch FROM clock_timestamp() - a.held_since)::int AS held_for "
+            "FROM assignments a WHERE a.project_id = %s "
+            "AND a.state IN ('wanted', 'granted', 'asked') ORDER BY a.created_at",
+            (project_id,),
+        )
+    ).fetchall()
     flying = await (
         await connection.execute(
             "SELECT v.invocation_id, v.role, v.provider, v.model, v.worker_id, "
@@ -194,18 +241,11 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
             if not any(each["role"] == role and alive[each["worker_id"]] for each in workers)
         ],
         "owed": [
-            {
-                "work": each["work"],
-                "of": each["of"],
-                "to": each["to"],
-                "state": each["state"],
-                "owed_for_seconds": each["owed_for_seconds"],
-                "held_by": (
-                    "the control plane" if each["holder"] == "control plane" else each["held_by"]
-                ),
-                "held_for_seconds": each["held_for_seconds"],
-            }
-            for each in standing_now["owed"]
+            _owed(each, alive)
+            for each in owed
+            # Work that asked, and whose question was answered, is done with: what the
+            # answer left owed is another piece of work, in this list itself.
+            if each["state"] != "asked" or each["asking"]
         ],
         "calls_in_flight": [
             {
@@ -214,6 +254,10 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
                 "of": each["of"],
                 "asked_for": f"{each['provider']} / {each['model']}",
                 "worker": None if each["worker_id"] is None else str(each["worker_id"]),
+                # Its worker has gone, and nothing has yet settled the call: the
+                # provider may still answer, and nobody is there to hear (S7-S3-2.6).
+                "worker_gone": each["worker_id"] is not None
+                and not alive.get(each["worker_id"], False),
                 "for_seconds": each["for_seconds"],
             }
             for each in flying
@@ -230,8 +274,13 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
                     each.kind,
                     tuple(each.actions),
                     tuple(each.evidence.get("reached") or ()),
+                    await _more_calls_for(connection, project_id, each),
                 ),
-                **_shown_of(each),
+                "checks": (
+                    await _checks(connection, project_id, each.item_id)
+                    if each.kind == FINAL_CHECK
+                    else []
+                ),
             }
             for each in waiting
         ],
@@ -267,6 +316,46 @@ async def record(connection: Any, project_id: str) -> dict[str, Any]:
         "dead_letters": counts["dead_letters"],
         "installation": await installation_of(connection),
         "term": await _term(connection),
+    }
+
+
+def _owed(each: Any, alive: dict[Any, bool]) -> dict[str, Any]:
+    """A piece of work owed, and how it stands, in Relay's own words."""
+    taken, held_by = each["state"] == "granted", each["granted_worker"]
+    gone = taken and held_by is not None and not alive.get(held_by, False)
+    state = (
+        "stopped, waiting for you"
+        if each["parked"] and each["asked_about"]
+        else "stopped, and set aside by you"
+        if each["parked"]
+        else "waiting on a question to you"
+        if each["state"] == "asked"
+        else "taken up by a worker that has since gone: its call may still answer, and "
+        "recovery will give the work to another"
+        if gone
+        else "taken up"
+        if taken
+        else f"stopped: {each['stopped']}"
+        if each["stopped"]
+        # Its calls gave nothing, and it waits before another: when, and not what a
+        # provider said of it.
+        else f"waiting until {each['not_before']:%Y-%m-%d %H:%M:%S %Z} to be tried again, "
+        "after calls that gave nothing"
+        if each["waits"]
+        else "waiting for the control plane (`relay up`)"
+        if each["kind"] in ("red", "integrate", "complete")
+        else "waiting for a worker"
+    )
+    return {
+        "work": each["kind"],
+        "of": each["of"],
+        "to": each["role"],
+        "state": state,
+        "owed_for_seconds": each["owed_for"],
+        "held_by": (
+            None if not taken else "the control plane" if held_by is None else str(held_by)
+        ),
+        "held_for_seconds": each["held_for"] if taken else None,
     }
 
 
