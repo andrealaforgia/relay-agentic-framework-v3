@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from relay.application.redaction import Unclassifiable, redact, visible
+from relay.application.redaction import Unclassifiable, redact, redact_text, visible
 from relay.persistence.database import Connection
 from relay.persistence.ledger import append_event
 from relay.providers.stream import Limit, Said, Started, ToolCall, ToolOutcome
@@ -279,7 +279,7 @@ def _within(value: Any, limit: int) -> int | None:
         if isinstance(each, str):
             if len(each) > limit - seen:
                 return None
-            seen += len(each.encode("utf-8", "replace"))
+            seen += len(each.encode("utf-8", "replace")) + 4
         elif isinstance(each, Mapping):
             if 2 * len(each) > limit - seen:
                 return None
@@ -292,13 +292,16 @@ def _within(value: Any, limit: int) -> int | None:
             seen += len(each)
             pending.extend(each)
         else:
-            seen += 8
+            # As it would be written: a number by its digits, with what separates it.
+            seen += len(str(each)) + 2
         if seen > limit:
             return None
     return seen
 
 
-def lines_of(value: Any, secrets: tuple[str, ...]) -> tuple[list[str], str | None]:
+def lines_of(
+    value: Any, secrets: tuple[str, ...], room: int | None = None
+) -> tuple[list[str], str | None]:
     """A value's text as lines, redacted whole and then split and cut; or no lines and why
     its text is omitted. Run off the loop a provider's deadline runs on."""
     if isinstance(value, str) and value[:1] in "[{":
@@ -312,6 +315,9 @@ def lines_of(value: Any, secrets: tuple[str, ...]) -> tuple[list[str], str | Non
     except Unclassifiable as cannot:
         return [], f"text omitted: it could not be classified ({cannot})"
     text = visible(shown if isinstance(shown, str) else json.dumps(shown, ensure_ascii=False))
+    if room is not None and len(text.encode("utf-8", "replace")) > room:
+        # More than was reserved for it: not kept, and not split into lines to be held.
+        return [], "text omitted: the tail was holding too much"
     lines = [_cut(each) for each in text.split("\n")]
     if len(lines) > MOST_LINES:
         return lines[:MOST_LINES] + [f"… {len(lines) - MOST_LINES} more line(s) not shown"], None
@@ -413,9 +419,22 @@ class Capture:
             view = self._view(project_id)
             if view is not None:
                 who = {"role": role, "worker": worker, "call": call}
-                self._hand_off(project_id, view, who, kind, said, None)
+                # What the worker says of a call is published by the same rules as
+                # anything else: a configured name is text somebody chose (S8-S1-2.5).
+                self._hand_off(
+                    project_id, view, who, kind,
+                    {name: self._plain(each) for name, each in said.items()}, None,
+                )  # fmt: skip
         except Exception:  # noqa: BLE001
             self.failures += 1
+
+    def _plain(self, said: Any) -> Any:
+        if not isinstance(said, str):
+            return said
+        try:
+            return _cut(visible(redact_text(said, self._secrets)))[:200]
+        except Unclassifiable:
+            return "omitted"
 
     def _hand_off(
         self,
@@ -509,14 +528,14 @@ class Capture:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.refresh(), patience)
 
-    async def _append(self, project_id: str, revision: int, line: dict[str, Any]) -> bool:
+    async def _append(self, project_id: str, revision: int, line: dict[str, Any]) -> int:
         """One line, if this worker's permission still stands at this moment: asked again
         before each, since a value of many lines outlives the check made before it was
         redacted (S8-S1-1.5). Fenced in Redis by the session's closed marker and by the
         installation's term."""
         view = self._view(project_id)
         if view is None or view.revision != revision:
-            return False
+            return 0
         done = await asyncio.wait_for(
             self._broker.eval(
                 _APPEND, 3,
@@ -527,7 +546,10 @@ class Capture:
             ),
             2.0,
         )  # fmt: skip
-        return int(done) == 1
+        # 1: appended. 0: the session is closed, and the line is nobody's. -1: this Redis
+        # is not the installation's at the term this worker knows: lost, under a session
+        # that may well be on, and counted for it (S8-S1-2.6).
+        return int(done)
 
     async def publish_one(self) -> None:
         """Take one handed-off line and publish it. Redaction is done in a thread; a
@@ -540,14 +562,20 @@ class Capture:
                 return
             lines = [base]
             if value is not None:
-                texts, omitted = await asyncio.to_thread(lines_of, value, self._secrets)
-                # What redaction made of it is retained too, until it is published: it
-                # is charged to the same budget, and not kept if that would pass it
-                # (S8-S1-1.4).
-                more = sum(len(each.encode("utf-8", "replace")) + 256 for each in texts)
+                # Room for what redaction makes of it is reserved before it is made: twice
+                # what was handed off, and the per-line overhead of the most lines a
+                # value becomes. Without that room its text is not made at all
+                # (S8-S1-1.4, S8-S1-2.4).
+                more = 2 * size + 256 * (MOST_LINES + 1)
+                texts: list[str] = []
+                omitted: str | None = "text omitted: the tail was holding too much"
                 if self._held + more > BUDGET:
-                    more, texts, omitted = 0, [], "text omitted: the tail was holding too much"
-                self._held += more
+                    more = 0
+                else:
+                    self._held += more
+                    texts, omitted = await asyncio.to_thread(
+                        lines_of, value, self._secrets, 2 * size
+                    )
                 if omitted:
                     base["note"] = omitted
                 lines = [base] + [
@@ -555,14 +583,17 @@ class Capture:
                 ]
             lost = self._dropped.get(key, 0)
             # Said first, and forgotten only once Redis has it (S8-S1-1.10).
-            if lost and await self._append(
+            if lost and 1 == await self._append(
                 project_id, revision, {**base, "kind": "lines.dropped", "count": lost}
             ):
                 self._dropped[key] = self._dropped.get(key, 0) - lost
                 if self._dropped[key] <= 0:
                     del self._dropped[key]
             for line in lines:
-                if not await self._append(project_id, revision, line):
+                done = await self._append(project_id, revision, line)
+                if done == -1:
+                    self._dropped[key] = self._dropped.get(key, 0) + 1
+                if done != 1:
                     break
         except Exception:  # noqa: BLE001
             self.failures += 1
@@ -649,30 +680,26 @@ async def read(
         after = "-"
         if cursor is not None:
             if cursor.startswith(mine):
-                after = "(" + cursor[len(mine) :]
+                # No entry yet after the stream's identity: it has examined none, which
+                # is not the same as having examined one that is gone (S8-S1-2.7).
+                after = "(" + cursor[len(mine) :] if cursor[len(mine) :] else "-"
             else:
                 # Of another session, or of another broker: what it pointed into is gone.
                 said["replaced"] = True
         stream = stream_of(installation, project_id, session["revision"])
-        if after != "-":
+        if after not in ("-", "("):
             # Whether the entry this reader had got to is still there. If the oldest kept
             # is later, the stream was trimmed past it: part of the tail is not to be
             # had, and reading starts from what there is (S8-1.8).
             oldest = await asyncio.wait_for(broker.xrange(stream, count=1), WAIT)
             if oldest and _later(oldest[0][0], after[1:]):
                 said["replaced"], after = True, "-"
-        # All that is kept after the cursor, a page at a time, to its end: a search or
-        # an export is of the whole of it, and not of its first page (S8-S1-1.3). The
-        # stream keeps at most KEPT lines.
-        entries: list[Any] = []
-        while len(entries) < KEPT + 1000:
-            page = await asyncio.wait_for(
-                broker.xrange(stream, min=after, max="+", count=1000), WAIT
-            )
-            entries.extend(page)
-            if len(page) < 1000:
-                break
-            after = "(" + page[-1][0]
+        # All that is kept after the cursor, in one read: the stream keeps at most KEPT
+        # lines, so one range is the whole of it as it stood at one moment, and a search
+        # or an export is of that and of no mixture of moments (S8-S1-1.3, S8-S1-2.3).
+        entries = await asyncio.wait_for(
+            broker.xrange(stream, min=after, max="+", count=KEPT), 3 * WAIT
+        )
         kept = await asyncio.wait_for(broker.xlen(stream), WAIT)
         # Asked again after Redis was read: this is when the batch is authorised. If the
         # session or the installation's term changed meanwhile, what was read may be of
@@ -714,7 +741,7 @@ async def read(
         # when the session under it changes (S8-S1-1.8).
         "cursor": mine + entries[-1][0]
         if entries
-        else (cursor if cursor is not None and not said["replaced"] else mine + "0-0"),
+        else (cursor if cursor is not None and not said["replaced"] else mine),
         "kept": kept,
     }
 

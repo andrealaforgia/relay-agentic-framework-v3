@@ -460,14 +460,19 @@ async def test_a_search_is_of_all_that_is_kept_and_a_quiet_follower_learns_of_a_
     await tailing.on("l-1", "activity")
     await tailing.settle()
     quiet = await tailing.read()
-    assert quiet["lines"] == [] and quiet["cursor"] == f"1:{tailing.term}:0-0"
+    assert quiet["lines"] == [] and quiet["cursor"] == f"1:{tailing.term}:"
+    # Its first ordinary line is a line, and no loss (S8-S1-2.7).
+    tailing.capture.note(PROJECT, "builder", "w-1", "call-first", "call.launched")
+    await tailing.settle()
+    first = await tailing.read(cursor=quiet["cursor"])
+    assert first["replaced"] is False and len(first["lines"]) == 1
 
     for number in range(1500):
         tailing.capture.note(PROJECT, "builder", "w-1", f"call-{number}", "call.launched")
     await tailing.settle()
     found = await tailing.read(search="call-1499")
-    assert found["kept"] == 1500 and [each["call"] for each in found["lines"]] == ["call-1499"]
-    assert len((await tailing.read())["lines"]) == 1500
+    assert found["kept"] == 1501 and [each["call"] for each in found["lines"]] == ["call-1499"]
+    assert len((await tailing.read())["lines"]) == 1501
 
     # The level changes under a follower that had seen nothing: it is told.
     await tailing.on("l-2", "text")
@@ -503,3 +508,17 @@ async def test_what_was_lost_is_said_once_redis_can_be_told_and_a_first_call_is_
     await tailing.capture.publish_one()
     assert kinds(await tailing.read()) == ["lines.dropped", "model.said"]
     assert tailing.capture._dropped == {}
+    # Refused because this Redis is not the installation's at the term the worker knows,
+    # with the session still on: lost, and counted for it (S8-S1-2.6).
+    await tailing.broker.set(f"{tailing.installation}:control", str(tailing.term + 5))
+    tailing.see(Said("refused by a Redis of another term"))
+    await tailing.capture.publish_one()
+    assert tailing.capture._dropped == {(PROJECT, 1): 1}
+    await tailing.broker.set(f"{tailing.installation}:control", str(tailing.term))
+    # What the worker says of a call goes by the same rules as anything else (S8-S1-2.5).
+    tailing.capture.note(
+        PROJECT, "builder", "w-1", "call-x", "call.launched", asked_for=f"model {SECRET}\x1b[2J"
+    )
+    await tailing.capture.publish_one()
+    stored = str(await tailing.broker.xrange(tail.stream_of(tailing.installation, PROJECT, 1)))
+    assert "known" not in stored and "\\x1b" in stored and "\x1b" not in stored

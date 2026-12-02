@@ -447,10 +447,9 @@ async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision
         level, minutes = typed[1], typed[2]
         if level not in tail.LEVELS:
             raise CannotDecide(f"a tail's level is one of {', '.join(tail.LEVELS)}")
-        try:
-            lasting = int(minutes)
-        except ValueError:
-            raise CannotDecide("--minutes is a whole number") from None
+        lasting = _minutes(minutes)
+        if lasting is None:
+            raise CannotDecide("--minutes is a whole number")
         if not 0 < lasting <= tail.LONGEST:
             raise CannotDecide(f"a tail is enabled for between 1 and {tail.LONGEST} minutes")
         shown = (
@@ -497,6 +496,14 @@ async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision
         "logs", shown, f"{project_id}:logs:{asked}", f"logs:{shown_as}", carry_out, "logs",
         f"turn the log tail {'on' if turning_on else 'off'} in {project_id}",
     )  # fmt: skip
+
+
+def _minutes(typed: str) -> int | None:
+    """How many minutes were typed, however: `30`, `030`, `+30`."""
+    try:
+        return int(typed.strip())
+    except ValueError:
+        return None
 
 
 async def _close_tails(relay: Relay) -> None:
@@ -1024,9 +1031,10 @@ async def receipt_on_record(
         same_words = action == "logs_off" or (
             len(typed_as) == 3
             and typed_as[1] == said.get("level")
-            and typed_as[2].strip().isdigit()
-            and str(said.get("minutes", "")).isdigit()
-            and int(typed_as[2]) == int(said["minutes"])
+            # Read as it was when it was first resolved, by the one reader of minutes
+            # (S8-S1-2.8).
+            and _minutes(typed_as[2]) is not None
+            and _minutes(typed_as[2]) == _minutes(str(said.get("minutes", "")))
         )
     if row["action"] != action or not same_target or not same_words:
         raise CannotDecide(

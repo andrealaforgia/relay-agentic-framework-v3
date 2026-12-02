@@ -706,6 +706,23 @@ class Worker:
         Returns the state the call was recorded in."""
         heard: list[ProviderResult] = []
         launched: list[int] = []
+        if self._capture is not None:
+            # Learned before the stop is asked about, and not after: nothing waits
+            # between that check and the launch (S8-S1-2.1). Cut short here, the call
+            # was never launched, and is recorded as that.
+            try:
+                await self._capture.ready(str(assignment["project_id"]))
+            except BaseException as cut_short:
+                await self._recorded(
+                    invocation_id,
+                    task,
+                    assignment,
+                    call,
+                    ProviderResult(
+                        Outcome.NOT_STARTED, reason=f"{CUT_SHORT_BEFORE_THE_CALL}: {cut_short!r}"
+                    ),
+                )
+                raise
         if self._stopping is not None and self._stopping():
             # Admitted, and then told to stop before anything was launched. Nothing was
             # spent, and that is what is recorded: the work is free for the next worker.
@@ -736,7 +753,6 @@ class Worker:
                 self._capture.note(*about, "call.launched", asked_for=str(call.prepared.model))
 
         if self._capture is not None:
-            await self._capture.ready(about[0])
             watched["on_event"] = self._capture.observer(*about)
         try:
             result = await self._provider.invoke(

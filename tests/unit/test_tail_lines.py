@@ -86,7 +86,15 @@ def test_a_value_is_redacted_whole_and_then_split_and_cut() -> None:
     assert tail._within({"a": ["x" * 10]}, 100) is not None
     assert tail._within({"a": ["x" * 1000]}, 100) is None
     # In bytes, as it would be written: three bytes a character here (S8-S1-1.4).
-    assert tail._within("\u20ac" * 40, 100) is None and tail._within("\u20ac" * 30, 100) == 90
+    assert tail._within("\u20ac" * 40, 100) is None and tail._within("\u20ac" * 30, 100) == 94
+    # Numbers are counted as they are written, with what separates them (S8-S1-2.4).
+    numbers = [123456789] * 1000
+    assert tail._within(numbers, 5000) is None
+    assert tail._within(numbers, 64 * 1024) >= len(json.dumps(numbers)) - 2
+    # More than the room reserved for it: its text is not made into lines at all.
+    assert tail.lines_of("x" * 500, (), room=100) == (
+        [], "text omitted: the tail was holding too much",
+    )  # fmt: skip
     assert tail._within([0] * 10_000, 100) is None  # too wide to walk
     # A structure an adapter already wrote out is redacted as the structure it is.
     written = json.dumps({"api_key": {"id": 1, "value": "anything"}, "ok": "yes"})

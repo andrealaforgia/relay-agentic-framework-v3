@@ -277,9 +277,10 @@ relay logs off
   - `text` also shows what the model said and each tool's input and output. That can include source code, file contents and command output.
 - **Secrets are masked in the worker, before a line leaves it.** Relay masks values it knows are secret and text shaped like a secret. This is best effort: a secret of no known shape, written out by a model or a tool, will be shown. That is why `text` is not the default.
 - **Who can read it while it is on:** anyone who can run `relay logs` against this installation, and anyone who can open the project's dashboard.
-- **Turning it off:** workers stop capturing within ten seconds, and from then no command returns its lines. Lines already shown or exported stay with whoever has them.
+- **Turning it off:** a read that begins after `off` is given none of its lines, and workers stop capturing within ten seconds. Lines already shown or exported stay with whoever has them.
+- **If the control plane has moved to another Redis:** the Redis it left keeps a tail's lines until the tail's original end, and for up to ten seconds a worker may still write a line there. Relay does not read from it.
 - **Never in it:** a provider's error output, and a worker's own diagnostics. Those stay on the worker's terminal.
-- **It is not a record.** Lines live in Redis and are deleted when the tail ends. The ledger records only that a tail was turned on or off, by whom and until when.
+- **It is not a record.** Lines live in Redis, and are deleted from the Redis Relay uses when the tail ends. The ledger records only that a tail was turned on or off, by whom and until when.
 - `--export` writes to a new file that only you can read, and refuses to overwrite one.
 
 ## Talking to Relay

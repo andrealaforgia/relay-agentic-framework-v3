@@ -925,6 +925,12 @@ async def _logs(asked: argparse.Namespace) -> int:
             found = await tail.read(
                 pool, broker, installation, project, cursor=found["cursor"], **narrowed
             )
+            if found["state"] == "unreadable":
+                # Not to be read just now: a change under way, or Redis away. A
+                # follower says so and goes on asking, from where it was (S8-S1-2.7).
+                print(f"relay: {_tail_text(found)}", file=sys.stderr)
+                found["cursor"] = found["cursor"] or None
+                continue
             if found["state"] != "on":
                 print(f"relay: {_tail_text(found)}", file=sys.stderr)
                 return 0
