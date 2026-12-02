@@ -400,7 +400,14 @@ async def _bound(
     Refused before any write otherwise (I-2.1, I-2-R2.6)."""
     from relay.ingest import runs
 
-    if named_run is not None and named_run != said["run"]:
+    def canonical(written: str) -> str:
+        # A run is one however its identity is spelled (I-2-B3.5).
+        try:
+            return str(uuid.UUID(written))
+        except ValueError:
+            return written
+
+    if named_run is not None and canonical(named_run) != canonical(said["run"]):
         raise Refused(f"--run names {named_run}, and the proposal names {said['run']}")
     found = await runs.read(pool, said["run"])
     if found is None:
@@ -426,6 +433,8 @@ async def propose(
     announced twice (I-2.7)."""
     said = parse(data)
     found = await _bound(pool, said, run, project)
+    # The run as it is stored, whatever spelling the document used.
+    said = {**said, "run": str(found["run_id"])}
     rows = {each["path"]: each for each in found["rows"]}
     digest = hashlib.sha256(data).hexdigest()
     decisions = {
@@ -691,12 +700,31 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
     return found
 
 
+def quoted(path: str) -> str:
+    """A path between quotes, exactly: every space as it is, and anything that is not
+    printable, or would end the quotes or a code span, written as its code. Two names
+    are shown alike only if they are the same name, and what is shown is one line that
+    needs nothing more done to it (I-2-B2.1, I-2-B3.3)."""
+    return (
+        '"'
+        + "".join(
+            each
+            if each.isprintable() and each not in '"\\`'
+            else f"\\u{ord(each):04x}"
+            if ord(each) <= 0xFFFF
+            else f"\\U{ord(each):08x}"
+            for each in path
+        )
+        + '"'
+    )
+
+
 def citation(run: dict[str, Any], evidence: dict[str, Any]) -> str:
     """Which bytes Relay checked, in full (I-2.1). The path is quoted as JSON quotes it,
     and the lines stand outside the quotes: a file named `notes:1-2` cited whole and
     lines 1 to 2 of `notes` are told apart, and so is any character a name may hold
     (I-2-B2.1)."""
-    where = json.dumps(evidence["path"], ensure_ascii=False) + (
+    where = quoted(evidence["path"]) + (
         ""
         if evidence["first_line"] is None
         else f":{evidence['first_line']}-{evidence['last_line']}"
@@ -724,7 +752,7 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
             for each in by_claim.get(identity, [])
             if each["relationship"] == "contradicts"
         ] + [
-            f"claim {each['source_claim']} ({keys[each['source_claim']]})"
+            f"claim {each['source_claim']} ({_plain(keys[each['source_claim']])})"
             for each in found["relations"]
             if each["target_claim"] == identity and each["type"] == "contradicts"
         ]
@@ -828,11 +856,11 @@ def render(found: dict[str, Any]) -> bytes:
                 f"- Confidence, as asserted: {claim['confidence']} ({_plain(claim['confidence_rationale'])})",
             ]
             if claim["disputed"]:
-                text.append("- **Disputed** by " + _plain("; ".join(claim["disputed_by"])))
+                text.append("- **Disputed** by " + "; ".join(claim["disputed_by"]))
             for cited in claim["citations"]:
                 text.append(
                     f"- Relay checked the citation ({cited['relationship']}): "
-                    f"`{_plain(cited['citation'])}`, at {cited['citations_checked_at']}. "
+                    f"`{cited['citation']}`, at {cited['citations_checked_at']}. "
                     f"Its bytes: {cited['bytes']}"
                     + (f". {_plain(cited['rationale'])}" if cited["rationale"] else "")
                 )
@@ -895,6 +923,7 @@ async def published(
     before: the revision, whether the file there is now that revision, and what to tell
     the person where it is not (I-2-B2.5)."""
     found = await read(pool, run)
+    run = str(found["run_id"])  # its directory is named by its identity as stored
     if found["claims_revision"] == 0:
         return {"claims_revision": 0, "in_place": False, "note": None}
     try:

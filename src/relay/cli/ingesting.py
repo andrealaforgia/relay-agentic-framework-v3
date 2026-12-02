@@ -142,14 +142,12 @@ def _claim_text(claim: dict[str, Any]) -> str:
         ),
     ]
     if claim["disputed"]:
-        said.append(_line("  ", "disputed by: " + "; ".join(claim["disputed_by"])))
+        said.append("  disputed by: " + "; ".join(claim["disputed_by"]))
     for cited in claim["citations"]:
+        # A citation is already one exact line: its path is quoted with every space kept.
         said.append(
-            _line(
-                "  ",
-                f"Relay checked the citation ({cited['relationship']}) at "
-                f"{cited['citations_checked_at']}: {cited['citation']}. Its bytes: {cited['bytes']}",
-            )
+            f"  Relay checked the citation ({cited['relationship']}) at "
+            f"{cited['citations_checked_at']}: {cited['citation']}. Its bytes: {cited['bytes']}"
         )
     for relation in claim["relations"]:
         said.append(
@@ -167,6 +165,8 @@ async def _claims(
 ) -> int:  # fmt: skip
     """`relay ingest claims …` and `relay ingest proposals`."""
     what = words[0] if doing == "claims" and words else "list"
+    if (asked.status is not None or asked.disputed) and (doing != "claims" or what != "list"):
+        return ended(2, "refused", "--status and --disputed are for `relay ingest claims`")
     if doing == "claims" and what == "propose":
         if len(words) != 2:
             return ended(2, "refused", "`relay ingest claims propose FILE` takes one file")
@@ -182,7 +182,15 @@ async def _claims(
         found = await runs.read(pool, receipt["run"])
         note = None
         if found is not None:
-            note = (await _write_claims(pool, found))["note"]
+            # The proposal is judged and recorded. Whatever becomes of its file, the
+            # receipt is what is answered, and the file is said of apart (I-2-B3.1).
+            try:
+                note = (await _write_claims(pool, found))["note"]
+            except (runs.Refused, OSError) as cannot:
+                note = (
+                    f"claims.md was not written: {cannot}. The claims are recorded; `relay "
+                    "ingest claims publish` writes them"
+                )
         if not asked.json:
             again = (
                 " (handed in before: this is the receipt it had then)"
@@ -317,6 +325,14 @@ async def _write_claims(pool: Pool, run: dict[str, Any]) -> dict[str, Any]:
             "claims publish` writes them once the checkout is there"
         )
         return {"claims_revision": run["claims_revision"], "in_place": False, "note": note}
+    if str(source.root) != run["root"]:
+        # Git found a checkout, and not the one the run is of: an enclosing one, where
+        # the run's own is no longer a checkout. Nothing is written there (I-2-B3.2).
+        note = (
+            f"claims.md was not written: run {run['run_id']} is of the checkout at "
+            f"{run['root']}, and what is there now is inside the checkout at {source.root}"
+        )
+        return {"claims_revision": run["claims_revision"], "in_place": False, "note": note}
     return await claims.published(pool, str(run["run_id"]), source.root, source.identity)
 
 
@@ -355,7 +371,7 @@ async def run(
         "--disputed": asked.disputed,
     }  # fmt: skip
     taken = {
-        "ingest": set(given) - {"--run"},
+        "ingest": set(given) - {"--run", "--status", "--disputed"},
         "status": {"--run", "--project"},
         "report": {"--run", "--project"},
         "resume": set(),
@@ -431,7 +447,7 @@ async def run(
                         here = runs.Asked(Path.cwd(), at_this_commit=True)
                         project = (await runs.source_of(pool, here)).project
                     except runs.Refused:
-                        if asked.run is None or doing == "claims":
+                        if asked.run is None or doing in ("claims", "proposals"):
                             return ended(2, "refused", str(none))
                 identity = asked.run
                 if identity is None and project is not None:

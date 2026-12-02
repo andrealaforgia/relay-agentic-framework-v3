@@ -768,11 +768,11 @@ async def test_what_the_first_review_of_the_slice_found(
         and "refused a key refused spoof" in proposed.printed
     )
     listed = with_no_terminal(["ingest", "claims"], shell, shop).printed
-    assert '"billing/odd\\nname.py":1-1' in listed and "odd\nname" not in listed
+    assert '"billing/odd\\u000aname.py":1-1' in listed and "odd\nname" not in listed
     assert "confidence as asserted: low (a test)" in listed and "+00:00" in listed
     assert "\nrefused spoof" not in with_no_terminal(["ingest", "proposals"], shell, shop).printed
     markdown = (shop / f".relay/ingest/runs/{identity}/claims.md").read_text()
-    assert "odd\nname" not in markdown and '"billing/odd\\nname.py":1-1' in markdown
+    assert "odd\nname" not in markdown and '"billing/odd\\u000aname.py":1-1' in markdown
     assert (
         json.loads(with_no_terminal(["ingest", "claims", "--json"], shell, shop).out)["claims"][-1][
             "citations"
@@ -924,3 +924,101 @@ async def test_a_run_recorded_before_projections_had_a_format_is_made_again_as_i
     assert fresh is not None and fresh["projection_format"] == 2
     elsewhere = fresh["generated_at"].astimezone(row["generated_at"].tzinfo)
     assert projections.render(fresh) == projections.render({**fresh, "generated_at": elsewhere})
+
+
+async def test_what_the_last_review_of_the_slice_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-2-B3.1 to B3.6."""
+    (shop / "a b").write_text("same\n")
+    (shop / "a  b").write_text("same\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "two names that differ by a space")
+    done = ingest(shell, shop)
+    identity, commit = done["run"], done["summary"]["commit"]
+    same = await content(database, identity, "a b")
+    file = tmp_path / "p.json"
+    file.write_bytes(proposal(
+        identity, commit,
+        claim("one", scope=".", status="supported", evidence=[cite("a b", same)]),
+        claim("two", scope=".", status="supported", evidence=[cite("a  b", same)]),
+    ))  # fmt: skip
+
+    # B3.1: the proposal is recorded, the file cannot be written, and the receipt is given.
+    target = shop / f".relay/ingest/runs/{identity}/claims.md"
+    os.symlink(tmp_path, target)
+    os.chmod(target.parent, 0o555)
+    try:
+        proposed = with_no_terminal(
+            ["ingest", "claims", "propose", str(file), "--json"], shell, shop
+        )
+    finally:
+        os.chmod(target.parent, 0o755)
+    said = json.loads(proposed.out)
+    assert (proposed.code, said["status"], len(said["receipt"]["recorded"])) == (0, "judged", 2)
+    assert said["warnings"] and "claims.md" in said["warnings"][0]
+    target.unlink()
+    again = json.loads(
+        with_no_terminal(["ingest", "claims", "propose", str(file), "--json"], shell, shop).out
+    )
+    assert (
+        again["receipt"]["replayed"] is True
+        and again["receipt"]["proposal"] == said["receipt"]["proposal"]
+    )
+    assert (
+        await count(database, "ingest_proposals") == 1 and again["receipt"]["claims_revision"] == 1
+    )
+
+    # B3.3: two names that differ by a space are two citations, in text and Markdown.
+    listed = with_no_terminal(["ingest", "claims"], shell, shop).printed
+    assert '"a b" @ commit' in listed and '"a  b" @ commit' in listed
+    assert '"a b" @ commit' in target.read_text() and '"a  b" @ commit' in target.read_text()
+    bidi = chr(0x202E)  # a character that reverses what follows it on a terminal
+    assert claims.quoted('q"uo`te\x1b' + bidi) == '"q\\u0022uo\\u0060te\\u001b\\u202e"'
+
+    # B3.4: a filter of claims starts no inventory.
+    before = await count(database, "ingestion_runs")
+    for flags in (["--status", "supported"], ["--disputed"]):
+        assert with_no_terminal(["ingest", *flags], shell, shop).code == 2
+        assert with_no_terminal(["ingest", "claims", "publish", *flags], shell, shop).code == 2
+    assert await count(database, "ingestion_runs") == before
+
+    # B3.5: a run is one however its identity is spelled, and has one directory.
+    spelled = identity.replace("-", "").upper()
+    file.write_bytes(proposal(spelled, commit, claim("three", scope=".")))
+    other = with_no_terminal(
+        ["ingest", "claims", "propose", str(file), "--run", identity, "--json"], shell, shop
+    )
+    assert other.code == 0 and json.loads(other.out)["receipt"]["run"] == identity
+    assert with_no_terminal(["ingest", "resume", spelled], shell, shop).code == 0
+    assert [each.name for each in (shop / ".relay/ingest/runs").iterdir()] == [identity]
+
+    # B3.6: no project to be told, and a run named: refused, and no failure of Relay's.
+    outside = with_no_terminal(
+        ["ingest", "proposals", "--run", identity, "--json"], shell, tmp_path
+    )
+    assert (outside.code, json.loads(outside.out)["status"]) == (2, "refused")
+
+    # B3.2: the run's checkout gone, and its place a plain directory inside another
+    # checkout of the same repository: nothing of the run is written there.
+    outer = tmp_path / "outer"
+    run(tmp_path, "clone", "-q", str(shop), str(outer))
+    await register(database, "outer-unused", outer, trunk="unused")
+    kept = tmp_path / "kept-aside"
+    os.rename(shop, kept)
+    os.rename(outer, shop)  # the path is now another clone: not the run's root's checkout
+    inner = shop / "billing"
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingestion_runs SET root = %s WHERE run_id = %s", (str(inner), identity)
+        )
+    published = json.loads(
+        with_no_terminal(
+            ["ingest", "claims", "publish", "--run", identity, "--json"], shell, shop
+        ).out
+    )
+    assert (published["status"], published["in_place"]) == ("not_written", False)
+    assert (
+        "is inside the checkout at" in published["warnings"][0]
+        and not (shop / ".relay/ingest").exists()
+    )

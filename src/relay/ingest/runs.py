@@ -397,6 +397,9 @@ async def publish(
     found = await read(pool, run)
     if found is None:
         raise Refused(f"there is no ingestion run {run}")
+    # A run's files are under its identity as it is stored, however it was written on
+    # the command line: one run, one directory (I-2-B3.5).
+    run = str(found["run_id"])
     texts = projections.render(found)
     notes = []
     try:
@@ -541,6 +544,7 @@ async def resume(pool: Pool, run: str, path: Path) -> Outcome:
     found = await read(pool, run)
     if found is None:
         raise Refused(f"there is no ingestion run {run}")
+    run = str(found["run_id"])
     try:
         root = (await asyncio.to_thread(git.root_of, path.resolve())).resolve()
         head = await asyncio.to_thread(git.head, root)
