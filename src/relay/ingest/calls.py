@@ -20,6 +20,7 @@ import posixpath
 import signal
 import socket
 import subprocess
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -283,17 +284,29 @@ def _key(call: uuid.UUID) -> str:
     return f"relay ingest call {call}"
 
 
-def _started_at(process: int) -> str | None:
-    """When the operating system says a process started, as it writes it: what tells a
-    process from another that has its number later."""
+def _observed(process: int) -> tuple[str, float | None]:
+    """What can be said of a process now. `gone`: the operating system has none of that
+    number. `there`, with when it started. `unknown`: it could not be asked, or its
+    answer could not be read. Not being able to look is not the process being gone
+    (I-3-B2.2)."""
     try:
         said = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(process)],
-            capture_output=True, text=True, timeout=10, check=False,
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(process)],
+            env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
+            capture_output=True, text=True, timeout=5, check=False,
         )  # fmt: skip
     except OSError, subprocess.TimeoutExpired:
-        return None
-    return said.stdout.strip() or None
+        return "unknown", None
+    words = said.stdout.split()
+    if not words:
+        return ("gone", None) if said.returncode == 1 else ("unknown", None)
+    if words[0].startswith("Z"):
+        # Ended, and not yet collected by whoever started it: it runs nothing.
+        return "gone", None
+    try:
+        return "there", time.mktime(time.strptime(" ".join(words[1:]), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return "unknown", None
 
 
 async def _held(pool: Pool, call: uuid.UUID) -> bool:
@@ -327,23 +340,38 @@ def _process_record(packages: Path, call: uuid.UUID) -> dict[str, Any] | None:
 
 async def _end_what_outlived_it(call: Mapping[str, Any]) -> str:
     """End the provider of a call whose owner is gone, if it is still there and is that
-    very process: its group, and the start the operating system gave it. `gone` if it is
-    not there, or was ended and seen to go. `elsewhere` if it is on another host, where
-    this one cannot look. `alive` if it could not be seen to end. A group with another
-    start is someone else's now, and is left (I-3-R3.2, I-3-B1.3)."""
-    group, started = call["process_group"], call["process_started"]
-    if group is None or started is None:
-        return "gone"
-    if call.get("process_host") not in (None, HOST):
+    very process: of that group, on this host, and started no later than its launch was
+    written down. A process of that number that started after is someone else's, and is
+    left.
+
+    `gone`: it is not there, or was ended and seen to go. `alive`: it could not be seen
+    to end. `elsewhere`: it is on another host, where this one cannot look. `unknown`:
+    this host could not look, or the record does not say enough to know the process by.
+    Only `gone` settles what is owed (I-3-R3.2, I-3-B1.3, I-3-B2.2)."""
+    group, noted = call["process_group"], call["process_started"]
+    if group is None:
+        return "gone"  # no provider is known of
+    host = call.get("process_host")
+    if host is None:
+        return "unknown"
+    if host != HOST:
         return "elsewhere"
-    if await asyncio.to_thread(_started_at, group) != started:
-        return "gone"
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(group, signal.SIGKILL)
+    try:
+        written_down = float(noted)
+    except TypeError, ValueError:
+        return "unknown"
     waited = 0.0
-    while waited < GONE_WITHIN:
-        if await asyncio.to_thread(_started_at, group) != started:
+    ended = False
+    while waited <= GONE_WITHIN:
+        state, started = await asyncio.to_thread(_observed, group)
+        if state == "unknown":
+            return "unknown"
+        if state == "gone" or (started is not None and started > written_down + 2):
             return "gone"
+        if not ended:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+            ended = True
         await asyncio.sleep(0.2)
         waited += 0.2
     return "alive"
@@ -391,7 +419,8 @@ async def recover(
                 await connection.execute(
                     "UPDATE ingest_calls SET process_group = %s, process_started = %s, "
                     "process_host = %s, provider_ended_at = CASE WHEN %s THEN clock_timestamp() "
-                    "END WHERE call_id = %s",
+                    # A process was recorded for it: it was launched (I-3-B2.6).
+                    "END, launched_at = coalesce(launched_at, started_at) WHERE call_id = %s",
                     (about["process_group"], about["process_started"], about.get("process_host"),
                      how == "gone", identity),
                 )  # fmt: skip
@@ -413,6 +442,9 @@ async def recover(
                             "looked for again each time Relay is run for this project",
                             "elsewhere": ", and its provider is on another host, where "
                             "this one cannot look",
+                            "unknown": ", and whether its provider is still running could "
+                            "not be told: it is looked for again each time Relay is run "
+                            "for this project",
                         }[how],
                         identity,
                     ),
@@ -425,9 +457,11 @@ async def recover(
                              "state": "uncertain", "provider": how},
                 )  # fmt: skip
                 done["uncertain"].append(str(identity))
-    # Only this recovery's own calls are its to sweep: another run's are left as they are.
+    # Only the calls this recovery selected are its to sweep. Another run's, another
+    # project's, and anything it does not know, are left exactly as they are: a file
+    # beside a package may be the only record of a provider still running (I-3-B2.3).
     done["removed"] = await asyncio.to_thread(
-        package.sweep, packages, lambda each: each in live or (run is not None and each not in mine)
+        package.sweep, packages, lambda each: each in live or each not in mine
     )
     for call in ours:
         if call["state"] == "returned":
@@ -534,7 +568,13 @@ async def discover(
     # command about one run changes nothing of another (I-3-B1.7).
     recovered = None if dry_run else await recover(pool, project, means.packages, found["run_id"])
     if recovered is not None and (recovered["applied"] or recovered["unusable"]):
-        found = await _eligible_run(pool, project, run)
+        # A reply that was paid for and never applied has now been applied. That is what
+        # this command did: its result is that call's, and no other call is made
+        # (I-3-B2.4).
+        finished = uuid.UUID((recovered["applied"] or recovered["unusable"])[-1])
+        outcome = await apply(pool, finished)
+        return {**await account_of(pool, finished), **outcome, "call": str(finished),
+                "recovered": recovered, "resumed": True}  # fmt: skip
     run_id = str(found["run_id"])
     asked = tuple(sorted({_selector(each) for each in scopes} - {"."}))
     async with pool.connection() as connection:
@@ -609,13 +649,14 @@ async def discover(
                 await owning.execute(
                     "SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (_key(call),)
                 )
-    launched = bool(outcome.get("launched", True))
+    # What the caller itself knows: it launched, it did not, or it cannot say.
+    launched = outcome.get("launched")
     if outcome["state"] == "returned":
         await at("returned")
         outcome = await apply(pool, call)
     # What was admitted to be given is one thing; what a provider had is another.
     return {**plan, **outcome, "call": str(call), "recovered": recovered, "launched": launched,
-            "files_supplied": plan["files_given"] if launched else 0}  # fmt: skip
+            "files_supplied": supplied(plan["files_given"], launched), "resumed": False}  # fmt: skip
 
 
 async def _admit(
@@ -748,14 +789,19 @@ async def _end(
                 "envelope = %s, ended_at = clock_timestamp(), "
                 # The adapter ends what it launched before it returns: a result from it
                 # is its provider seen to be gone.
-                "provider_ended_at = CASE WHEN %s THEN clock_timestamp() END "
+                "provider_ended_at = CASE WHEN %s THEN clock_timestamp() END, "
+                # Launched, unless this is the record that it never was (I-3-B2.6).
+                "launched_at = CASE WHEN %s THEN coalesce(launched_at, clock_timestamp()) "
+                "ELSE launched_at END "
                 "WHERE call_id = %s AND state = 'intended' AND owner = %s RETURNING call_id",
                 (
                     state, _kept(reason), Jsonb(reply) if reply is not None else None,
-                    Jsonb(usage) if usage is not None else None, provider_cost, estimated,
+                    Jsonb(_kept(usage)) if usage is not None else None, provider_cost, estimated,
                     means.prices.version if estimated is not None else None,
                     Jsonb(_kept(terminal.envelope)) if terminal is not None else None,
-                    result is not None, call, token,
+                    result is not None,
+                    result is not None and state != "not_started",
+                    call, token,
                 ),
             )
         ).fetchone()  # fmt: skip
@@ -769,7 +815,7 @@ async def _end(
         await append_event(
             connection, whose["project_id"], "ingest.call_ended", subject_id=str(whose["run_id"]),
             payload={"call": str(call), "run": str(whose["run_id"]), "state": state,
-                     "reason": reason},
+                     "reason": _kept(reason)},
         )  # fmt: skip
     return True
 
@@ -788,6 +834,7 @@ async def _carry_out(
         if not await _mine(owning, pool, call, token):
             return {
                 "state": "uncertain",
+                "launched": False,
                 "reason": "ownership of the call was lost before it began",
             }
         try:
@@ -799,7 +846,11 @@ async def _carry_out(
             return {"state": "not_started", "reason": why, "launched": False}
         await at("written")
         if not await _mine(owning, pool, call, token):
-            return {"state": "uncertain", "reason": "ownership of the call was lost before launch"}
+            return {
+                "state": "uncertain",
+                "launched": False,
+                "reason": "ownership of the call was lost before launch",
+            }
         if means.runtime_now is not None:
             # The client that is about to be launched is asked again what it is: a pass
             # of the bounds was of one runtime, and no other is given anything (I-3-B1.4).
@@ -820,14 +871,14 @@ async def _carry_out(
 
         def launched(group: int) -> None:
             # Which process this is, written down in the instant there is one, beside
-            # the package, before anything is awaited: a caller that dies before its
-            # database hears still leaves what lets a later command end its provider
-            # (I-3-R3.2, I-3-B1.3). Then the database is told.
-            started = _started_at(group)
+            # the package, before anything is awaited or asked of the system: a caller
+            # that dies before its database hears still leaves what lets a later
+            # command end its provider (I-3-R3.2, I-3-B1.3). Then the database is told.
+            noted = repr(time.time())
             assert written is not None
-            written.note(json.dumps({"process_group": group, "process_started": started,
+            written.note(json.dumps({"process_group": group, "process_started": noted,
                                      "process_host": HOST}))  # fmt: skip
-            noting.append(asyncio.get_running_loop().create_task(note(group, started)))
+            noting.append(asyncio.get_running_loop().create_task(note(group, noted)))
 
         calling = asyncio.ensure_future(
             provider.invoke(
@@ -852,6 +903,7 @@ async def _carry_out(
                     await calling
                 return {
                     "state": "uncertain",
+                    "launched": True,
                     "reason": "ownership of the call was lost while it ran",
                 }
         try:
@@ -984,6 +1036,74 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             (uuid.UUID(receipt["proposal"]), call),
         )
     return {"state": "applied", "reason": None, "receipt": receipt}
+
+
+async def runs_of(pool: Pool, calls: list[str]) -> list[str]:
+    """The runs these calls are of."""
+    if not calls:
+        return []
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT DISTINCT run_id FROM ingest_calls WHERE call_id = ANY(%s)",
+                ([uuid.UUID(each) for each in calls],),
+            )
+        ).fetchall()
+    return [str(each["run_id"]) for each in rows]
+
+
+async def account_of(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
+    """What a call was admitted with and whether it was launched, from its record: what
+    a command reports of a call it did not itself make."""
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT run_id, provider, model, approval_revision, scopes, package_digest, "
+                "package_bytes, launched_at, state FROM ingest_calls WHERE call_id = %s",
+                (call,),
+            )
+        ).fetchone()
+        files = await (
+            await connection.execute(
+                "SELECT given, redacted, reason FROM ingest_call_files WHERE call_id = %s", (call,)
+            )
+        ).fetchall()
+    assert row is not None
+    given = [each for each in files if each["given"]]
+    left: dict[str, int] = {}
+    for each in files:
+        if not each["given"]:
+            left[each["reason"]] = left.get(each["reason"], 0) + 1
+    launched = launched_of(row)
+    return {
+        "run": str(row["run_id"]),
+        "provider": row["provider"],
+        "model": row["model"],
+        "approval_revision": row["approval_revision"],
+        "scopes": list(row["scopes"]),
+        "files_given": len(given),
+        "bytes_given": row["package_bytes"],
+        "files_redacted": sum(bool(each["redacted"]) for each in given),
+        "left_out": dict(sorted(left.items())),
+        "package": row["package_digest"],
+        "launched": launched,
+        "files_supplied": supplied(len(given), launched),
+    }
+
+
+def launched_of(call: Mapping[str, Any]) -> bool | None:
+    """Whether a call's provider was launched, from its record: yes where a launch was
+    recorded; no where the call is recorded as never started; not known otherwise
+    (I-3-B2.6)."""
+    if call.get("launched_at") is not None:
+        return True
+    return False if call["state"] == "not_started" else None
+
+
+def supplied(files: int, launched: bool | None) -> int | None:
+    """How many files a provider had: all that were admitted, if it was launched; none,
+    if it was not; and not known where that is not."""
+    return files if launched else 0 if launched is False else None
 
 
 async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:

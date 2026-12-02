@@ -257,7 +257,16 @@ def _architecture_text(view: dict[str, Any]) -> str:
             _line(
                 "  ",
                 f"call {call['call']} ({call['state']}), asked about {', '.join(call['asked'])}: "
-                f"{call['files_supplied']} file(s) were supplied to it. Left out: {left or 'nothing'}",
+                + (
+                    f"{call['files_supplied']} file(s) were supplied to it"
+                    if call["launched"]
+                    else f"no provider was launched: nothing was supplied, of the "
+                    f"{call['files_admitted']} file(s) it was admitted with"
+                    if call["launched"] is False
+                    else f"whether a provider was launched is not known: it was admitted "
+                    f"with {call['files_admitted']} file(s)"
+                )
+                + f". Left out: {left or 'nothing'}",
             )
         )
     if not view["calls"]:
@@ -459,11 +468,15 @@ async def _discover(
                 return ended(2, "refused", f"{project} has no ingestion run {asked.run}")
             only = found["run_id"]
         recovered = await calls.recover(pool, project, packages, only)
+        applied = await calls.runs_of(pool, recovered["applied"])
+        recovered["claims_file"] = await _publish_claims(pool, applied)
         if not asked.json:
             print(
                 f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['uncertain'])} "
                 f"call(s) found abandoned, {len(recovered['removed'])} package(s) removed"
             )
+            for note in recovered["claims_file"]:
+                print(f"relay: warning: {note}", file=sys.stderr)
             for each in recovered["still_running"]:
                 print(
                     f"relay: warning: a provider could not be seen to end: call {each}",
@@ -503,6 +516,10 @@ async def _discover(
     )  # fmt: skip
     # A call that gave nothing to record is not a success, whatever it cost (I-3-B1.8).
     code = exit_for(done["state"])
+    # A proposal that was recorded is published where the run's claims are. That is
+    # apart from the call's outcome, and is said apart (I-3-B2.8).
+    published = [] if asked.dry_run else await _publish_claims(pool, [done["run"]])
+    done["claims_file"] = published
     if not asked.json:
         left = "; ".join(f"{count} that {why}" for why, count in done["left_out"].items())
         package_was = (
@@ -519,13 +536,20 @@ async def _discover(
             receipt = done.get("receipt")
             said = f" ({done['reason']})" if done["reason"] else ""
             print(_line("", f"call {done['call']}: {done['state']}{said}"))
+            if done.get("resumed"):
+                print("This is a call made earlier, whose reply had been recorded and not applied.")
             if done["launched"]:
                 print(f"given to {done['provider']} ({done['model']}): {package_was}")
-            else:
+            elif done["launched"] is False:
                 print(
                     f"nothing was given to {done['provider']}: the call was admitted, and "
                     f"counted, and no provider was launched. Its package would have been: "
                     f"{package_was}"
+                )
+            else:
+                print(
+                    f"whether anything was given to {done['provider']} is not known. The "
+                    f"call was admitted with: {package_was}"
                 )
             if receipt:
                 print(
@@ -534,7 +558,27 @@ async def _discover(
                     "shows them. Relay checked that each citation exists, and not that it "
                     "supports its claim."
                 )
+            for note in published:
+                print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
+
+
+async def _publish_claims(pool: Pool, run_ids: list[str]) -> list[str]:
+    """Write `claims.md` for each run, by the publisher that keeps a person's edit. What
+    to tell the person of any that was not written; never a reason to fail the command,
+    whose claims are recorded whatever becomes of the file."""
+    notes = []
+    for identity in dict.fromkeys(run_ids):
+        whole = await runs.read(pool, identity)
+        if whole is None or whole["claims_revision"] == 0:
+            continue
+        try:
+            note = (await _write_claims(pool, whole))["note"]
+        except (runs.Refused, OSError) as cannot:
+            note = f"claims.md of run {identity} was not written: {cannot}"
+        if note:
+            notes.append(note)
+    return notes
 
 
 async def _write_claims(pool: Pool, run: dict[str, Any]) -> dict[str, Any]:
@@ -750,6 +794,12 @@ async def run(
             if doing in ("claims", "proposals"):
                 assert project is not None
                 return await _claims(asked, pool, doing, words, identity, project, ended)
+            if doing in ("status", "report") and project is not None:
+                # The run named must be of the project meant: one project's account is
+                # not read through another's name (I-3-B2.7).
+                whose = await runs.read(pool, identity)
+                if whose is None or whose["project_id"] != project:
+                    return ended(2, "refused", f"{project} has no ingestion run {identity}")
             if doing == "status":
                 found = await runs.status(pool, identity)
                 if not asked.json:

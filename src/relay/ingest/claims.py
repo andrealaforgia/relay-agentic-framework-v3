@@ -909,13 +909,24 @@ def architecture(found: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str
                 # Supplied only if a provider was launched with it: a package admitted
                 # and never launched was given to nobody (I-3-B1.8).
                 "files_admitted": each["files_given"],
-                "files_supplied": each["files_given"] if each.get("launched_at") else 0,
-                "launched": each.get("launched_at") is not None,
+                "launched": launched,
+                "files_supplied": each["files_given"]
+                if launched
+                else 0
+                if launched is False
+                else None,
                 "left_out": each.get("left_out", {}),
             }
-            for each in calls
+            for each, launched in ((each, _launched(each)) for each in calls)
         ],
     }
+
+
+def _launched(call: dict[str, Any]) -> bool | None:
+    """Yes where a launch was recorded; no where the call never started; else not known."""
+    if call.get("launched_at") is not None:
+        return True
+    return False if call["state"] == "not_started" else None
 
 
 LEGEND = (

@@ -511,3 +511,21 @@ async def test_a_cli_that_starts_and_never_says_its_version_is_not_waited_for_fo
 
     with pytest.raises(ProcessLookupError):
         os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+async def test_a_caller_that_fails_on_hearing_of_the_launch_leaves_nothing_running(
+    tmp_path: Path,
+) -> None:
+    """I-3-B2.1: the callback that is told of the process is inside what ends it."""
+    launched: list[int] = []
+
+    def fails(group: int) -> None:
+        launched.append(group)
+        raise OSError("the record of the launch could not be written")
+
+    with pytest.raises(OSError, match="could not be written"):
+        await adapter(tmp_path, "success.jsonl", STUB_HANG="1").invoke(
+            request(tmp_path, timeout=30.0), on_start=fails
+        )
+
+    await nobody_is_left_in(launched[0])

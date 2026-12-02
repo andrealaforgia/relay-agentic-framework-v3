@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -525,16 +526,17 @@ async def test_a_caller_that_is_gone_or_has_lost_its_call_cannot_act_for_it(
             "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
             "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
             "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, "
-            "process_group, process_started) VALUES (%s, %s, 'shop', 'architecture', "
-            "'archaeologist', %s, '[]', 'claude', 'm', '{}', 1, %s, 'd', 'p', 'b', 'k', 1, "
-            "clock_timestamp() + interval '1 hour', %s, %s)",
+            "process_group, process_started, process_host) VALUES (%s, %s, 'shop', "
+            "'architecture', 'archaeologist', %s, '[]', 'claude', 'm', '{}', 1, %s, 'd', 'p', "
+            "'b', 'k', 1, clock_timestamp() + interval '1 hour', %s, %s, %s)",
             (
                 orphan,
                 uuid.UUID(identity),
                 uuid.uuid7(),
                 uuid.uuid7(),
                 survivor.pid,
-                calls._started_at(survivor.pid),
+                repr(time.time()),
+                calls.HOST,
             ),
         )
     (means.packages / str(orphan) / "tree").mkdir(parents=True)
@@ -549,7 +551,11 @@ async def test_a_caller_that_is_gone_or_has_lost_its_call_cannot_act_for_it(
     assert (row["state"], row["owner"]) == ("uncertain", None)
     # A group that is alive and is not that process is someone else's now: left alone.
     bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)  # noqa: ASYNC220
-    someone_elses = {"process_group": bystander.pid, "process_started": "another time"}
+    someone_elses = {
+        "process_group": bystander.pid,
+        "process_started": repr(time.time() - 3600),
+        "process_host": calls.HOST,
+    }
     assert await calls._end_what_outlived_it(someone_elses) == "gone"
     assert bystander.poll() is None
     bystander.kill()
@@ -1193,3 +1199,219 @@ def test_a_call_that_gave_nothing_to_record_is_not_reported_as_a_success() -> No
     assert [ingesting.exit_for(each) for each in ("planned", "applied")] == [0, 0]
     failed = ("not_started", "gave_nothing", "uncertain", "unusable")
     assert {ingesting.exit_for(each) for each in failed} == {4}
+
+
+def orphaned(packages: Path, call: uuid.UUID, process: subprocess.Popen[bytes]) -> None:
+    """What a caller leaves that died after launching its provider and writing down
+    which process it was, and before its database heard: a package, and beside it the
+    record of the process."""
+    (packages / str(call) / "tree").mkdir(parents=True)
+    (packages / str(call) / "tree" / "left.py").write_text("source left behind\n")
+    (packages / f"{call}.lock").write_text(json.dumps(
+        {"process_group": process.pid, "process_started": repr(time.time()), "process_host": calls.HOST}
+    ))  # fmt: skip
+
+
+async def intended(database: AsyncConnectionPool, project: str, identity: str) -> uuid.UUID:
+    """A call admitted, with nobody owning it and nothing known of its provider."""
+    call = uuid.uuid7()
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
+            "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at) VALUES "
+            "(%s, %s, %s, 'architecture', 'archaeologist', %s, '[]', 'claude', 'm', '{}', 1, %s, "
+            "'d', 'p', 'b', 'k', 1, clock_timestamp() + interval '1 hour')",
+            (call, uuid.UUID(identity), project, uuid.uuid7(), uuid.uuid7()),
+        )
+    return call
+
+
+def gone(process: subprocess.Popen[bytes]) -> bool:
+    try:
+        return process.wait(timeout=15) == -signal.SIGKILL
+    except subprocess.TimeoutExpired:
+        return False
+
+
+async def test_a_provider_is_ended_only_on_what_is_known_and_only_by_its_own_project(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """I-3-B2.2, I-3-B2.3, I-3-B2.6: not being able to look is not the provider being
+    gone; one project's finish leaves another's record of a provider alone; and what a
+    recorded process says of a launch."""
+    identity = await a_run(database, shell, shop)
+    elsewhere = tmp_path / "second"
+    elsewhere.mkdir()
+    other_root = make_repository(elsewhere).resolve()
+    await register(database, "other", other_root)
+    theirs = await a_run(database, shell, other_root)
+
+    # Q's caller died after writing down its provider, before telling the database.
+    provider = subprocess.Popen(["sleep", "300"], start_new_session=True)  # noqa: ASYNC220
+    q_call = await intended(database, "other", theirs)
+    orphaned(means.packages, q_call, provider)
+
+    # Finishing P, for the whole project: Q's record of its provider is still there.
+    assert (await calls.recover(database, "shop", means.packages))["removed"] == []
+    assert (means.packages / f"{q_call}.lock").exists() and provider.poll() is None
+
+    # Q's own finish cannot look, the first time: nothing is settled, and it is owed.
+    monkeypatch.setattr(calls, "_observed", lambda process: ("unknown", None))
+    first = await calls.recover(database, "other", means.packages)
+    monkeypatch.undo()
+    assert first["uncertain"] == [str(q_call)] and first["still_running"] == [f"{q_call} (unknown)"]
+    row = next(each for each in await call_rows(database) if each["call_id"] == q_call)
+    assert (row["state"], row["provider_ended_at"], row["process_group"]) == (
+        "uncertain",
+        None,
+        provider.pid,
+    )
+    assert (
+        row["launched_at"] is not None and provider.poll() is None
+    )  # a process was recorded: it launched
+
+    # The next finish looks again, though the call has long been uncertain, and ends it.
+    second = await calls.recover(database, "other", means.packages)
+    assert second["still_running"] == [] and gone(provider)
+    row = next(each for each in await call_rows(database) if each["call_id"] == q_call)
+    assert row["provider_ended_at"] is not None
+
+    # A record that does not say enough to know the process by, or says another host.
+    for record, how in (
+        ({"process_group": 1, "process_started": repr(time.time()), "process_host": None}, "unknown"),
+        ({"process_group": 1, "process_started": "Wed Dec  2 21:31:06 2026", "process_host": calls.HOST}, "unknown"),
+        ({"process_group": 1, "process_started": repr(time.time()), "process_host": "another"}, "elsewhere"),
+        ({"process_group": None, "process_started": None, "process_host": None}, "gone"),
+    ):  # fmt: skip
+        assert await calls._end_what_outlived_it(record) == how
+    # A process of that number that started after the record was written is another's.
+    bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)  # noqa: ASYNC220
+    earlier = {
+        "process_group": bystander.pid,
+        "process_started": repr(time.time() - 3600),
+        "process_host": calls.HOST,
+    }
+    assert await calls._end_what_outlived_it(earlier) == "gone" and bystander.poll() is None
+    bystander.kill()
+
+    # Nothing known of a launch: the view says so, and does not say none was supplied.
+    lost = await intended(database, "shop", identity)
+    await calls.recover(database, "shop", means.packages)
+    view = claims.architecture(
+        await claims.read(database, identity), await calls.of_run(database, identity)
+    )
+    [shown] = [each for each in view["calls"] if each["call"] == str(lost)]
+    assert (shown["state"], shown["launched"], shown["files_supplied"]) == ("uncertain", None, None)
+
+    # One project's account is not read through another's name (I-3-B2.7).
+    foreign = with_no_terminal(
+        ["ingest", "status", "--project", "shop", "--run", theirs, "--json"], shell, shop
+    )
+    assert (foreign.code, json.loads(foreign.out)["status"]) == (2, "refused")
+    assert (
+        with_no_terminal(
+            ["ingest", "report", "--project", "shop", "--run", theirs], shell, shop
+        ).code
+        == 2
+    )
+    assert (
+        with_no_terminal(
+            ["ingest", "status", "--project", "other", "--run", theirs], shell, shop
+        ).code
+        == 0
+    )
+
+
+async def test_a_recovered_reply_is_the_commands_result_and_is_published(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-3-B2.4, I-3-B2.5, I-3-B2.8: a reply paid for and not applied is applied by the
+    next command, which then makes no call, with headroom and on the last slot; text of
+    a provider's that cannot be stored loses nothing; and `claims.md` follows."""
+    from relay.cli import ingesting
+
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity, calls_allowed=1)
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    paid = StandIn(replying(claim("paid")))
+    with pytest.raises(Killed):
+        await calls.discover(database, paid, means, project="shop", run=identity, hold=dies)
+
+    # The last slot is used. The ordinary command reports the call that was made.
+    again = StandIn(replying(claim("never asked")))
+    done = await calls.discover(database, again, means, project="shop", run=identity)
+    assert (done["state"], done["resumed"], done["launched"]) == ("applied", True, True)
+    assert [each["key"] for each in done["receipt"]["recorded"]] == ["paid"]
+    assert (
+        again.requests == [] and done["files_given"] == len(paid.saw[0]) == done["files_supplied"]
+    )
+    with pytest.raises(calls.NoAllowance):
+        await calls.discover(database, again, means, project="shop", run=identity)
+    # With headroom, the same: one launch, one charge, and nothing more is launched.
+    async with database.connection() as connection, connection.transaction():
+        await approvals.set_limit(connection, "shop", identity, "6", "keep", "product-owner")
+    with pytest.raises(Killed):
+        await calls.discover(
+            database,
+            StandIn(replying(claim("second"))),
+            means,
+            project="shop",
+            run=identity,
+            hold=dies,
+        )
+    resumed = await calls.discover(database, again, means, project="shop", run=identity)
+    assert resumed["resumed"] and again.requests == []
+    async with database.connection() as connection:
+        admitted = await (
+            await connection.execute("SELECT calls_admitted FROM ingestion_runs")
+        ).fetchone()
+    assert admitted is not None and admitted["calls_admitted"] == 2
+
+    # Nothing published them yet: the publisher does, and keeps a person's edit.
+    file = shop / f".relay/ingest/runs/{identity}/claims.md"
+    assert not file.exists()
+    assert await ingesting._publish_claims(database, [identity, identity]) == []
+    assert (
+        "A claim called paid." in file.read_text() and "A claim called second." in file.read_text()
+    )
+    file.write_text("mine\n")
+    await calls.discover(
+        database, StandIn(replying(claim("third"))), means, project="shop", run=identity
+    )
+    [note] = await ingesting._publish_claims(database, [identity])
+    assert "claims.md is not as Relay wrote it" in note and file.read_text() == "mine\n"
+
+    # A provider's own words and names, with a character that cannot be stored.
+    recorded = Path(__file__).resolve().parents[1] / "fixtures" / "claude" / "success.jsonl"
+    envelope = next(
+        each
+        for each in map(json.loads, recorded.read_text().splitlines())
+        if each.get("type") == "result"
+    )
+    envelope["modelUsage"] = {"claude\x00haiku": next(iter(envelope["modelUsage"].values()))}
+    envelope["structured_output"] = {"claims": [claim("named")]}
+    odd_model = ProviderResult(Outcome.RETURNED, Terminal(envelope))
+    failed = ProviderResult(
+        Outcome.ERRORED,
+        Terminal({"type": "result", "subtype": "error", "is_error": True, "total_cost_usd": 0.25}),
+        reason="it failed: \x00\ud800",
+    )
+    for result, state in ((odd_model, "applied"), (failed, "gave_nothing")):
+        ended = await calls.discover(database, StandIn(result), means, project="shop", run=identity)
+        assert ended["state"] == state, ended
+    rows = await call_rows(database)
+    assert str(rows[-1]["provider_cost_usd"]) == "0.25" and "\\0" in rows[-1]["reason"]
+    assert rows[-2]["usage"][0]["model"] == "claude\\0haiku"
+    async with database.connection() as connection:
+        unsettled = await (await connection.execute(
+            "SELECT count(*) AS n FROM budget_draws WHERE NOT settled")).fetchone()  # fmt: skip
+    assert unsettled is not None and unsettled["n"] == 0

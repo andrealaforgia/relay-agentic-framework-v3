@@ -265,14 +265,17 @@ class ClaudeAdapter:
                     Outcome.NOT_STARTED, reason=f"could not be launched: {failure}"
                 )
             group = process.pid
-            if on_start is not None:
-                on_start(group)
             started: Started | None = None
             terminal: Terminal | None = None
             result: ProviderResult | None = None
             reason = ""
             limits: list[dict[str, Any]] = []
             try:
+                # Told that there is a process inside what ends it: whatever the caller
+                # does on hearing, and however that fails, nothing of this run is left
+                # running (I-3-B2.1).
+                if on_start is not None:
+                    on_start(group)
                 try:
                     async with asyncio.timeout(request.timeout):
                         await _say(process, request.briefing)
