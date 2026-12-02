@@ -164,6 +164,11 @@ def test_a_charge_the_providers_own_breakdown_divided_is_not_said_to_be_undivide
         },
     }
     assert usage_of("vat", [older], [])["charges_not_divided_between_models"] == []
+    # A figure that cannot be an amount divides nothing: the charge stays with its call
+    # (S7-S2-3.3).
+    unusable = {**older, "billed_by_model": {"claude-sonnet-5-5": {"costUSD": "lots"}}}
+    [kept] = usage_of("vat", [unusable], [])["charges_not_divided_between_models"]
+    assert kept["charge_usd"] == "0.05"
     assert (
         len(
             usage_of("vat", [{**TWO_MODELS, "call": "new"}], [])[

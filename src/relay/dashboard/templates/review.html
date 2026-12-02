@@ -73,6 +73,7 @@
   {% if not each.reviewed %}<p>Not shown.</p>{% endif %}
   {% for story in each.reviewed %}<p><strong>{{ story.story }}</strong> {{ story.title }}: {{ story.outcome }}</p>{{ said(story.criteria) }}{% endfor %}
   {% if each.decisions_reviewed %}<p class="note">With these decisions in force:</p>{{ said(each.decisions_reviewed) }}{% endif %}
+  {% if each.changes_reviewed %}<p class="note">What the proposal changed:</p>{{ said(each.changes_reviewed) }}{% endif %}
   <h4>Replies retained</h4>
   {% if not each.replies %}<p>None.</p>{% endif %}
   {% for reply in each.replies %}
@@ -87,15 +88,15 @@
 </article>
 {% endfor %}
 
-<h2>Findings settled, and reservations</h2>
+<h2>Findings settled, carried on, and reservations</h2>
 {% if not review.other_findings %}<p>None.</p>{% endif %}
-<ul>{% for each in review.other_findings %}<li>Finding <code>{{ each.finding }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it" if each.state == "disposed" else each.state }}{% if each.resolved_in_round is not none %} in round {{ each.resolved_in_round }}{% endif %}: {{ each.claim }}</li>{% endfor %}</ul>
+<ul>{% for each in review.other_findings %}<li>Finding <code>{{ each.finding }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it" if each.state == "disposed" else "carried on to the review that took this one's place, where it may still be outstanding" if each.state == "superseded" else each.state }}{% if each.resolved_in_round is not none %} in round {{ each.resolved_in_round }}{% endif %}: {{ each.claim }}</li>{% endfor %}</ul>
 
-<h2>Requests closed</h2>
+<h2>Requests closed, disposed of or carried on</h2>
 {% if not review.requests_closed %}<p>None.</p>{% endif %}
 {% for each in review.requests_closed %}
 <article class="story">
-  <p>Request <code>{{ each.request }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it, unanswered or not reviewed" if each.state == "disposed" else each.state }}{% if each.closed_in_round is not none %} by the counterpart in round {{ each.closed_in_round }}{% if each.closed_in_review != review.this_review %} of review <code>{{ each.closed_in_review }}</code>{% endif %}{% endif %}: {{ each.asked }}</p>
+  <p>Request <code>{{ each.request }}</code>, round {{ each.raised_in_round }}{% if each.raised_in_review != review.this_review %} of review <code>{{ each.raised_in_review }}</code>{% endif %}, {{ "disposed of: the Product Owner decided past it, unanswered or not reviewed" if each.state == "disposed" else "not closed: carried on to the review that took this one's place" if each.state == "superseded" else each.state }}{% if each.closed_in_round is not none %} by the counterpart in round {{ each.closed_in_round }}{% if each.closed_in_review != review.this_review %} of review <code>{{ each.closed_in_review }}</code>{% endif %}{% endif %}: {{ each.asked }}</p>
   {% if each.answer %}<p>Answered{% if each.answered_in_round is not none %} in round {{ each.answered_in_round }}{% if each.answered_in_review and each.answered_in_review != review.this_review %} of review <code>{{ each.answered_in_review }}</code>{% endif %}{% endif %}: {{ each.answer }}</p>{% endif %}
   {% for earlier in each.history %}<p class="note">An earlier answer, asked again after it: {{ said(earlier) }}</p>{% endfor %}
 </article>

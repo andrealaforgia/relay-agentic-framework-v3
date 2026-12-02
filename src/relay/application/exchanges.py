@@ -1563,7 +1563,9 @@ async def in_full(
             "JOIN first f ON f.request_id = x.request_id AND f.inherited_of IS NULL "
             "JOIN exchange_requests o ON o.request_id = f.origin "
             "JOIN exchange_rounds r ON r.round_id = o.raised_in "
-            "LEFT JOIN exchange_rounds a ON a.round_id = x.answered_in "
+            # Where it was answered: by its own record, or, for one carried by a build
+            # that did not copy that, by the request it was carried from (S7-S2-3.5).
+            "LEFT JOIN exchange_rounds a ON a.round_id = coalesce(x.answered_in, o.answered_in) "
             "LEFT JOIN exchange_rounds c ON c.round_id = x.closed_in "
             "WHERE x.exchange_id = %s ORDER BY x.request_id",
             (exchange_id, exchange_id),

@@ -716,7 +716,7 @@ def _plain(said: Any, depth: int = 0) -> Any:
         return said if len(said) <= _LONGEST_SAID else said[:_LONGEST_SAID] + "…"
     if isinstance(said, bool | int | float) or said is None:
         return said
-    if depth >= 4:
+    if depth >= 10:
         return "…"
     if isinstance(said, Mapping):
         return {str(name): _plain(value, depth + 1) for name, value in said.items()}
@@ -849,6 +849,13 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
                 "issued_at": each["issued_at"].isoformat(timespec="seconds"),
                 "reviewed": _reviewed(each["material"]),
                 "decisions_reviewed": _decisions_reviewed(each["material"]),
+                # What the proposal changed, as the round's material recorded it: a
+                # story dropped is here and in no list of stories (S7-S2-3.2).
+                "changes_reviewed": _plain(
+                    each["material"].get("changes")
+                    if isinstance(each["material"], Mapping)
+                    else None
+                ),
                 "replies": [_reply_shown(reply) for reply in each["replies"]],
                 # The Analyst's answer in this round, as written.
                 "the_analyst_responded": _plain(each["response"]),
@@ -1081,14 +1088,19 @@ def _divided(call: Mapping[str, Any]) -> bool:
     """Whether the provider said what each model it billed a call under was charged: on
     the lines of its usage, or, for a call recorded before those kept it, in the
     provider's own breakdown by model. The rule the account itself goes by (S7-S2-2.6)."""
+    from relay.application.usage import _money
+
+    # An amount that can be one, as the account itself reads it: a figure that cannot be
+    # divides nothing, and the whole charge stays with the call (S7-S2-3.3).
     if any(
-        isinstance(line, Mapping) and line.get("provider_cost_usd") is not None
+        isinstance(line, Mapping) and _money(line.get("provider_cost_usd")) is not None
         for line in call["usage"] or ()
     ):
         return True
     breakdown = call.get("billed_by_model")
     return isinstance(breakdown, Mapping) and any(
-        isinstance(each, Mapping) and each.get("costUSD") is not None for each in breakdown.values()
+        isinstance(each, Mapping) and _money(each.get("costUSD")) is not None
+        for each in breakdown.values()
     )
 
 

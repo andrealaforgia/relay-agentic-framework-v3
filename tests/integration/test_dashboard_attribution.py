@@ -122,3 +122,8 @@ async def test_the_usage_page_has_a_real_calls_account_under_its_feature_and_sto
     assert feature["of_the_feature_and_no_story"]["calls"] == 0
     assert page.status_code == 200 and "By feature delivery" in page.text
     assert "Story S1" in page.text and "Neither is a bill" in page.text
+    # The page's title is its title, and each call is in its body once (S7-S2-3.4), said
+    # with the kind of thing it was for (S7-S2-3.7).
+    assert f"<title>Usage and cost · {PROJECT} · Relay</title>" in page.text
+    assert page.text.count("<h2>Each call</h2>") == 1
+    assert "Story S1 of feature F1" in page.text and "<td>The project</td>" in page.text
