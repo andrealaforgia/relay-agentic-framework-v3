@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Review{% endblock %}
+{% block main %}
+<h1>Review of the roadmap of {{ review.feature }}</h1>
+<dl>
+  <dt>Its outcome</dt><dd>{{ review.outcome }}</dd>
+  <dt>Where it stands</dt><dd>{{ review.state }}</dd>
+  <dt>Asked of</dt><dd>{{ review.asked_of.provider }}, {{ review.asked_of.model }}{% if review.asked_of.effort %}, effort {{ review.asked_of.effort }}{% endif %} ({{ review.policy | replace("_", " ") }})</dd>
+  <dt>Calls</dt><dd>{{ review.calls.used }} used of {{ review.calls.allowed }} allowed</dd>
+  {% if review.gate %}<dt>Its gate</dt><dd><a href="/gate/{{ review.gate }}">what it showed, and whose it is</a></dd>{% endif %}
+</dl>
+
+<h2>What people decided about it</h2>
+<p class="note">Apart from its outcome: a review can be waived, and its gate approved, whatever the counterpart said.</p>
+{% if not review.decisions %}<p>Nothing yet.</p>{% endif %}
+<ul>{% for each in review.decisions %}<li>{{ each.at }}: {{ each.what }}, by {{ each.by }}</li>{% endfor %}</ul>
+
+<h2>Unresolved disagreement</h2>
+{% if not review.outstanding %}<p>None: no finding is outstanding.</p>{% endif %}
+{% for each in review.outstanding %}
+<article class="story">
+  <h3>Raised by the counterpart in round {{ each.raised_in_round }}{% if each.carried_on %} (carried on from an earlier review){% endif %}{% if each.blocking %} · blocking{% endif %}</h3>
+  <p>{{ each.claim }}</p>
+  <p class="note">Evidence given: {{ each.evidence }}</p>
+  <p class="note">Proposed: {{ each.proposed }}</p>
+  <p>The Analyst answered: {{ each.the_analyst_answered or "nothing yet" }}</p>
+</article>
+{% endfor %}
+
+<h2>Information asked for and still missing</h2>
+{% if not review.information_missing %}<p>None.</p>{% endif %}
+{% for each in review.information_missing %}
+<article class="story">
+  <h3>Asked by the counterpart in round {{ each.raised_in_round }} <span class="state">{{ "answered, awaiting the counterpart's review" if each.state == "answered" else each.state }}</span></h3>
+  <p>{{ each.asked }}</p>
+  {% if each.answer %}<p>The Analyst answered in round {{ each.answered_in_round }}: {{ each.answer }}</p>{% endif %}
+  {% for earlier in each.history %}<p class="note">Asked again after this answer, seen in round {{ earlier.seen_in_round }}: {{ earlier.answer }}</p>{% endfor %}
+</article>
+{% endfor %}
+
+<h2>Replies kept that took no effect</h2>
+{% if not review.late_replies %}<p>None.</p>{% endif %}
+<ul>{% for each in review.late_replies %}<li>Round {{ each.round }}: {{ each.disposition or "no disposition" }}, {{ each.arrived }}. It was kept as evidence and applied to nothing.</li>{% endfor %}</ul>
+
+<h2>Rounds</h2>
+<table>
+  <tr><th>Round</th><th>Of roadmap revision</th><th>Digest reviewed</th><th>Issued</th><th>State</th><th>Replies retained</th><th>The Analyst</th></tr>
+  {% for each in review.rounds %}
+  <tr>
+    <td>{{ each.number }}</td><td>{{ each.roadmap_revision }}</td><td><code>{{ each.digest }}</code></td><td>{{ each.issued_at }}</td><td>{{ each.state }}</td>
+    <td>{% for reply in each.replies %}{{ reply.disposition or "no disposition" }} ({{ "took effect" if reply.took_effect else "took no effect" }}; {{ reply.findings_raised }} finding(s) raised; {{ reply.arrived }}){% if not loop.last %}; {% endif %}{% else %}none{% endfor %}</td>
+    <td>{{ "responded" if each.answered_by_the_analyst else "no response" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h2>Findings settled, and reservations</h2>
+{% if not review.other_findings %}<p>None.</p>{% endif %}
+<ul>{% for each in review.other_findings %}<li>Round {{ each.raised_in_round }}, {{ each.state }}{% if each.resolved_in_round is not none %} in round {{ each.resolved_in_round }}{% endif %}: {{ each.claim }}</li>{% endfor %}</ul>
+
+<h2>Requests closed</h2>
+{% if not review.requests_closed %}<p>None.</p>{% endif %}
+<ul>{% for each in review.requests_closed %}<li>Round {{ each.raised_in_round }}, {{ each.state }}: {{ each.asked }}{% if each.answer %} Answered: {{ each.answer }}{% endif %}</li>{% endfor %}</ul>
+{% endblock %}

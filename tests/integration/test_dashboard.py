@@ -506,7 +506,10 @@ async def test_a_published_dashboard_is_used_through_its_tls_proxy_and_not_aroun
         while not server.started:
             await asyncio.sleep(0.01)
         try:
-            async with httpx.AsyncClient(verify=str(certificate), timeout=20) as browser:
+            import ssl
+
+            trusting = ssl.create_default_context(cafile=str(certificate))
+            async with httpx.AsyncClient(verify=trusting, timeout=20) as browser:
                 assert (await browser.get(f"{origin}/ledger")).status_code == 401
                 taken = await browser.post(
                     f"{origin}/login", data={"token": TOKEN}, headers={"origin": origin}

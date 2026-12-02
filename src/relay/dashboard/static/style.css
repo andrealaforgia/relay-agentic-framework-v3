@@ -19,3 +19,4 @@ code { font-size: 0.9em; overflow-wrap: anywhere; }
 .filters label { display: inline-block; margin: 0 0.75rem 0.5rem 0; }
 main { overflow-x: auto; }
 .evidence { margin: 0; padding-left: 1rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9em; }

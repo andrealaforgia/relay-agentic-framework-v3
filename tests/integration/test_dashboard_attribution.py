@@ -93,3 +93,32 @@ async def test_a_persons_retry_concerns_the_workers_call_and_is_shown_as_the_per
     # Nothing in that event says who wrote it: the worker is what it concerns.
     assert intended["actor"] == "not recorded"
     assert intended["concerns"]["worker"] == str(worker.worker_id)
+
+
+async def test_the_usage_page_has_a_real_calls_account_under_its_feature_and_story(
+    calling: Calling,  # noqa: F811
+) -> None:
+    """Scenario 12 through the page: a priced call of a story, and a turn of the
+    project's that is of no feature."""
+    from relay.application import conversations
+    from tests.integration.test_dashboard import local
+    from tests.integration.test_invocations import KEPT
+
+    worker = await calling.worker()
+    await calling.invocations.record(await calling.admitted(worker), said(), retained=KEPT)
+    talk = await conversations.open_conversation(calling.world.database, PROJECT)
+    await conversations.begin_turn(calling.world.database, talk, "what waits?", "claude-haiku-5-5")
+
+    async with calling.world.database.connection() as connection:
+        shown = await reads.usage(connection, PROJECT)
+    async with local(calling.world.database) as browser:
+        page = await browser.get("/usage")
+
+    [feature] = shown["features"]
+    [story] = feature["stories"]
+    assert (shown["whole"]["calls"], shown["whole"]["calls_in_flight"]) == (1, 1)
+    assert (feature["feature"], story["story"], story["calls"]) == ("F1", "S1", 1)
+    assert shown["of_the_project_and_no_feature"]["calls_in_flight"] == 1
+    assert feature["of_the_feature_and_no_story"]["calls"] == 0
+    assert page.status_code == 200 and "By feature delivery" in page.text
+    assert "Story S1" in page.text and "Neither is a bill" in page.text

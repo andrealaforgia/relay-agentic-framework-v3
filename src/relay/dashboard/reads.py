@@ -699,3 +699,322 @@ def _gate(
 async def _all(connection: Any, query: str, project_id: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = await (await connection.execute(query, (project_id,))).fetchall()
     return rows
+
+
+# --- Conversations (S7-4) -----------------------------------------------------------
+
+
+# Of a counterpart's reply, or the Analyst's response: its disposition and how much it
+# said, and not the reply whole. What it raised is shown as the findings and requests
+# themselves, each with who said it.
+def _reply_shown(reply: Mapping[str, Any]) -> dict[str, Any]:
+    said = reply["said"] if isinstance(reply.get("said"), Mapping) else {}
+    return {
+        "took_effect": reply["took_effect"],
+        "disposition": reply["disposition"],
+        "arrived": reply["arrived"],
+        "findings_raised": len(said.get("findings") or []),
+        "verdicts_given": len(said.get("verdicts") or []),
+    }
+
+
+async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str, Any] | None:
+    """A roadmap review of this project's, for its page: its outcome as stored, what a
+    person decided about it, and each round's retained replies, kept apart (S7-2.6)."""
+    import uuid
+
+    from relay.application import exchanges
+
+    try:
+        identity = uuid.UUID(exchange_id)
+    except ValueError:
+        return None
+    whole = await exchanges.in_full(connection, project_id, identity)
+    if whole is None:
+        return None
+    decided = await (
+        await connection.execute(
+            # What people decided about this review, in order: a waiver, a retry, more
+            # calls allowed, and the decision on its gate.
+            "SELECT e.sequence, e.event_type, e.payload, e.recorded_at FROM events e "
+            "WHERE e.project_id = %s AND (e.payload->>'exchange_id' = %s "
+            "OR (e.event_type LIKE 'gate.%%' AND e.payload->>'gate_id' = %s)) "
+            "AND (e.payload ? 'by') ORDER BY e.sequence",
+            (project_id, str(identity), whole["gate_id"] or ""),
+        )
+    ).fetchall()
+    return {
+        "exchange": whole["exchange_id"],
+        "feature": whole["feature"],
+        "state": whole["state"],
+        "outcome": {
+            "agreed": "agreed: a counterpart reviewed it and accepted what was shown",
+            "not_agreed": "not agreed: a counterpart reviewed it, and what is outstanding is below",
+            "not_reviewed": "not reviewed: no review by a counterpart was received",
+            None: "none yet: its gate has not opened",
+        }[whole["outcome"]],
+        "policy": whole["policy"],
+        "asked_of": whole["asked_of"],
+        "calls": whole["calls"],
+        "gate": whole["gate_id"],
+        "decisions": [
+            {
+                "sequence": each["sequence"],
+                "what": each["event_type"],
+                "by": _actor(each["event_type"], each["payload"] or {}),
+                "at": each["recorded_at"].isoformat(timespec="seconds"),
+            }
+            for each in decided
+        ],
+        "rounds": [
+            {
+                "number": each["number"],
+                "roadmap_revision": each["roadmap_revision"],
+                "digest": each["digest"],
+                "state": each["state"],
+                "issued_at": each["issued_at"].isoformat(timespec="seconds"),
+                "replies": [_reply_shown(reply) for reply in each["replies"]],
+                "answered_by_the_analyst": each["response"] is not None,
+            }
+            for each in whole["rounds"]
+        ],
+        # Unresolved disagreement: what blocks agreement and is still outstanding.
+        "outstanding": [each for each in whole["findings"] if each["state"] == "outstanding"],
+        "other_findings": [each for each in whole["findings"] if each["state"] != "outstanding"],
+        # Missing information: asked, and not yet answered or not yet reviewed.
+        "information_missing": [
+            each for each in whole["requests"] if each["state"] in ("unanswered", "answered")
+        ],
+        "requests_closed": [
+            each for each in whole["requests"] if each["state"] not in ("unanswered", "answered")
+        ],
+        # Late: retained, and applied to nothing.
+        "late_replies": [
+            {"round": each["number"], **_reply_shown(reply)}
+            for each in whole["rounds"]
+            for reply in each["replies"]
+            if not reply["took_effect"]
+        ],
+    }
+
+
+async def conversations(connection: Any, project_id: str) -> dict[str, Any]:
+    """What was said in this project, by kind: reviews of roadmaps, the Interpreter's
+    analyses by version, questions and how each was answered, decisions in force, and
+    sessions. Each with who said it; nothing is a model's private reasoning."""
+    return {
+        "reviews": [
+            {
+                "exchange": str(each["exchange_id"]),
+                "feature": each["feature_id"],
+                "state": each["state"],
+                "outcome": each["outcome"],
+                "rounds": each["rounds"],
+                "outstanding": each["outstanding"],
+                "started_at": each["started_at"].isoformat(timespec="seconds"),
+            }
+            for each in await _all(
+                connection,
+                "SELECT x.exchange_id, x.feature_id, x.state, x.outcome, x.started_at, "
+                "(SELECT count(*) FROM exchange_rounds r WHERE r.exchange_id = x.exchange_id "
+                "AND r.number > 0) AS rounds, (SELECT count(*) FROM exchange_findings f "
+                "WHERE f.exchange_id = x.exchange_id AND f.state = 'outstanding') AS outstanding "
+                "FROM exchanges x WHERE x.project_id = %s ORDER BY x.started_at",
+                project_id,
+            )
+        ],
+        "analyses": [
+            {
+                "version": each["version"],
+                "feature": each["feature_id"],
+                "written_by": each["written_by"],
+                "at": each["recorded_at"].isoformat(timespec="seconds"),
+                "text": each["text"],
+            }
+            for each in await _all(
+                connection,
+                "SELECT version, feature_id, written_by, recorded_at, text FROM analyses "
+                "WHERE project_id = %s ORDER BY version",
+                project_id,
+            )
+        ],
+        "questions": [
+            {
+                "question": str(each["question_id"]),
+                "feature": each["feature_id"],
+                "story": each["scope_story"],
+                "asked_by": each["asked_by"],
+                "state": each["state"],
+                "at": each["asked_at"].isoformat(timespec="seconds"),
+                "text": each["text"],
+                "why": each["why"],
+            }
+            for each in await _all(
+                connection,
+                "SELECT question_id, feature_id, scope_story, asked_by, state, asked_at, text, "
+                "why FROM questions WHERE project_id = %s ORDER BY asked_at",
+                project_id,
+            )
+        ],
+        "decisions": [
+            {
+                "decision": f"{each['feature_id']}/D{each['number']}",
+                "story": each["scope_story"],
+                # A person's answer, or what a model assumed: told apart.
+                "source": each["source"],
+                "replaced": each["replaced"],
+                "at": each["decided_at"].isoformat(timespec="seconds"),
+                "text": each["text"],
+            }
+            for each in await _all(
+                connection,
+                "SELECT d.feature_id, d.number, d.scope_story, d.source, d.decided_at, d.text, "
+                "EXISTS (SELECT 1 FROM decisions n WHERE n.replaces = d.decision_id) AS replaced "
+                "FROM decisions d WHERE d.project_id = %s ORDER BY d.feature_id, d.number",
+                project_id,
+            )
+        ],
+        "sessions": [
+            {
+                "conversation": str(each["conversation_id"]),
+                "opened_at": each["opened_at"].isoformat(timespec="seconds"),
+                "turns": each["turns"],
+            }
+            for each in await _all(
+                connection,
+                "SELECT c.conversation_id, c.opened_at, (SELECT count(*) FROM conversation_turns "
+                "t WHERE t.conversation_id = c.conversation_id) AS turns FROM conversations c "
+                "WHERE c.project_id = %s ORDER BY c.opened_at",
+                project_id,
+            )
+        ],
+    }
+
+
+async def session(connection: Any, project_id: str, conversation_id: str) -> dict[str, Any] | None:
+    """A session of this project's: what the person said and what the Interpreter
+    replied, turn by turn. The provider's session identifier and its raw report are not
+    read (S7-1.3)."""
+    import uuid
+
+    try:
+        identity = uuid.UUID(conversation_id)
+    except ValueError:
+        return None
+    turns = await (
+        await connection.execute(
+            "SELECT t.number, t.said, t.reply, t.state, t.reason, t.model, t.started_at "
+            "FROM conversation_turns t JOIN conversations c USING (conversation_id) "
+            "WHERE c.project_id = %s AND c.conversation_id = %s ORDER BY t.number",
+            (project_id, identity),
+        )
+    ).fetchall()
+    there = await (
+        await connection.execute(
+            "SELECT 1 FROM conversations WHERE project_id = %s AND conversation_id = %s",
+            (project_id, identity),
+        )
+    ).fetchone()
+    if there is None:
+        return None
+    return {
+        "conversation": str(identity),
+        "turns": [
+            {
+                "number": each["number"],
+                "at": each["started_at"].isoformat(timespec="seconds"),
+                "you_said": each["said"],
+                "the_interpreter_replied": each["reply"],
+                "state": each["state"],
+                "why": each["reason"],
+                "model_asked_for": each["model"],
+            }
+            for each in turns
+        ],
+    }
+
+
+# --- Usage and cost (S7-5, scenario 12) ---------------------------------------------
+
+
+async def usage(connection: Any, project_id: str) -> dict[str, Any]:
+    """The project's account and its parts, from one read: by feature, and within a
+    feature by story with the feature's own work apart; the project's own, which is the
+    Interpreter's turns and of no feature; by role and by provider as the account gives
+    them; and by the model each call asked for. Every call is in the project's total
+    once, in one feature or in none, and in one story or in none: the parts add up to
+    the whole by calls, and a roadmap's cost is not counted once per story (S7-1.8)."""
+    from relay.application.conversations import STATE_NOW
+
+    calls = await (
+        await connection.execute(
+            "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
+            "v.price_table, v.provider, v.model, v.envelope->'modelUsage' AS billed_by_model, "
+            "a.feature_id, a.story_id FROM invocations v JOIN assignments a USING (assignment_id) "
+            "WHERE a.project_id = %s ORDER BY v.started_at",
+            (project_id,),
+        )
+    ).fetchall()
+    turns = await (
+        await connection.execute(
+            f"SELECT role, {STATE_NOW} AS state, usage, provider_cost_usd, estimated_cost_usd, "
+            "price_table, 'claude' AS provider, model, envelope->'modelUsage' AS billed_by_model, "
+            "NULL AS feature_id, NULL AS story_id FROM conversation_turns WHERE project_id = %s "
+            "ORDER BY started_at",
+            (project_id,),
+        )
+    ).fetchall()
+    return usage_of(project_id, list(calls), list(turns))
+
+
+def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, Any]:
+    """The account of a project's calls and its Interpreter's turns, and its parts."""
+    from relay.application.usage import _by_the_budgets_rule, account_of, account_text, cost_text
+
+    everything = [*calls, *turns]
+
+    def part(of: list[Any]) -> dict[str, Any]:
+        account = {**account_of(of), "cost_call_by_call": _by_the_budgets_rule(of)}
+        # As `relay costs` words it: every figure said to be observed, estimated or
+        # unknown, in the same words in both places.
+        account["as_relay_costs_says_it"] = "\n".join(
+            [
+                account_text({**account, "project": project_id, "feature": None}),
+                *cost_text(account["cost_call_by_call"]),
+            ]
+        )
+        return account
+
+    features: dict[str, list[Any]] = {}
+    for call in calls:
+        features.setdefault(call["feature_id"], []).append(call)
+    requested: dict[str, list[Any]] = {}
+    for call in everything:
+        requested.setdefault(f"{call['provider']} / {call['model']}", []).append(call)
+    return {
+        "project": project_id,
+        "said": (
+            "Tokens are what a provider reported. A charge is what the provider reported, at "
+            "API prices. An estimate is Relay's, from a dated table of list prices. Neither is "
+            "a bill: what a subscription actually charges is not something Relay can know. "
+            "What is not known is said to be unknown, and is never shown as nought."
+        ),
+        "whole": part(everything),
+        "of_the_project_and_no_feature": part(turns),
+        "features": [
+            {
+                "feature": feature,
+                "whole": part(of),
+                "of_the_feature_and_no_story": part(
+                    [each for each in of if each["story_id"] is None]
+                ),
+                "stories": [
+                    {"story": story, **part([each for each in of if each["story_id"] == story])}
+                    for story in sorted({each["story_id"] for each in of if each["story_id"]})
+                ],
+            }
+            for feature, of in sorted(features.items())
+        ],
+        # Every call asked one model of one provider: these add up to the whole.
+        "by_model_asked_for": {name: part(of) for name, of in sorted(requested.items())},
+    }

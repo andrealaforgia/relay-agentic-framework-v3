@@ -1498,3 +1498,130 @@ async def _settled_findings(
             }
         )
     return settled
+
+
+async def in_full(
+    connection: Connection, project_id: str, exchange_id: uuid.UUID
+) -> dict[str, Any] | None:
+    """A review of this project's, whole, for display: its rounds with the replies each
+    retained, its findings, its requests for information with their history, and how it
+    stood when its gate opened. None for any other identity, another project's included.
+    Three things are kept apart and never folded into one: the review's outcome, what a
+    person decided about it, and what arrived too late to take effect (S7-2.6, S7-3.4,
+    S7-3.5)."""
+    exchange = await (
+        await connection.execute(
+            "SELECT * FROM exchanges WHERE exchange_id = %s AND project_id = %s",
+            (exchange_id, project_id),
+        )
+    ).fetchone()
+    if exchange is None:
+        return None
+    rounds = await _rounds(connection, exchange_id)
+    number_of = {each["round_id"]: each["number"] for each in rounds}
+    findings = await (
+        await connection.execute(
+            "SELECT * FROM exchange_findings WHERE exchange_id = %s ORDER BY raised_at, finding_id",
+            (exchange_id,),
+        )
+    ).fetchall()
+    requests = await (
+        await connection.execute(
+            "SELECT * FROM exchange_requests WHERE exchange_id = %s ORDER BY request_id",
+            (exchange_id,),
+        )
+    ).fetchall()
+    return {
+        "exchange_id": str(exchange_id),
+        "feature": exchange["feature_id"],
+        "state": exchange["state"],
+        # As stored: agreed, not_agreed or not_reviewed; none until its gate opens. A
+        # waiver is a person's decision, and is not an outcome.
+        "outcome": exchange["outcome"],
+        "policy": exchange["policy"],
+        "asked_of": {
+            "provider": exchange["provider"],
+            "model": exchange["model"],
+            "effort": exchange.get("effort"),
+        },
+        "calls": {"used": exchange["used"], "allowed": exchange["allowance"]},
+        "gate_id": None if exchange["gate_id"] is None else str(exchange["gate_id"]),
+        "started_at": exchange["started_at"],
+        "carries_on": (
+            None if exchange["inherits_from"] is None else str(exchange["inherits_from"])
+        ),
+        "rounds": [
+            {
+                "number": each["number"],
+                "roadmap_revision": each["roadmap_revision"],
+                "digest": each["digest"],
+                "state": each["state"],
+                "issued_at": each["issued_at"],
+                "replies": _retained(each),
+                "response": each["response"],
+            }
+            for each in rounds
+        ],
+        "findings": [
+            {
+                "finding": str(each["finding_id"]),
+                "raised_in_round": number_of.get(each["raised_in"]),
+                "carried_on": each["inherited_of"] is not None,
+                "blocking": each["blocking"],
+                "state": each["state"],
+                "claim": each["claim"],
+                "evidence": each["evidence"],
+                "proposed": each["resolution"],
+                "the_analyst_answered": each["answer"],
+                "resolved_in_round": number_of.get(each["resolved_in"]),
+            }
+            for each in findings
+        ],
+        "requests": [
+            {
+                "request": str(each["request_id"]),
+                "raised_in_round": number_of.get(each["raised_in"]),
+                "carried_on": each["inherited_of"] is not None,
+                "asked": each["asked"],
+                # unanswered; answered, and awaiting the counterpart's review; or closed.
+                "state": each["state"],
+                "answer": each["answer"],
+                "answered_in_round": number_of.get(each["answered_in"]),
+                "history": list(each["history"] or []),
+            }
+            for each in requests
+        ],
+    }
+
+
+def _retained(turn: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The replies a round retains, as its record has them: the one that took effect, if
+    one did, and one kept as late. A single reply stored as both, an acceptance of
+    material that had moved on, is one reply, and took no effect. When a reply arrived is
+    said only where a record gives it, and a round keeps none (S7-3.5)."""
+    reply, late = turn["reply"], turn["late_reply"]
+    kept: list[dict[str, Any]] = []
+    if reply is not None:
+        kept.append(
+            {
+                "took_effect": reply != late,
+                "disposition": turn["disposition"] or _disposition(reply),
+                "arrived": "time not recorded",
+                "said": reply,
+            }
+        )
+    if late is not None and late != reply:
+        kept.append(
+            {
+                "took_effect": False,
+                "disposition": _disposition(late),
+                "arrived": "time not recorded",
+                "said": late,
+            }
+        )
+    return kept
+
+
+def _disposition(reply: Any) -> str | None:
+    said = reply.get("disposition") if isinstance(reply, Mapping) else None
+    return said if isinstance(said, str) else None

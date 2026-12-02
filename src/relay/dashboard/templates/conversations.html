@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Conversations{% endblock %}
+{% block main %}
+<h1>Conversations</h1>
+<p class="note">What was written, with who wrote it. It is shown as written to whoever can open this dashboard. None of it is a model's private reasoning: Relay has none to show.</p>
+
+<h2>Reviews of roadmaps</h2>
+{% if not said.reviews %}<p>None.</p>{% endif %}
+<ul>
+{% for each in said.reviews %}
+  <li><a href="/review/{{ each.exchange }}">{{ each.feature }}, started {{ each.started_at }}</a>: {{ each.state }}, {{ each.rounds }} round(s), {{ each.outstanding }} finding(s) outstanding{% if each.outcome %}, its gate opened {{ each.outcome | replace("_", " ") }}{% endif %}</li>
+{% endfor %}
+</ul>
+
+<h2>Analyses, by version</h2>
+{% if not said.analyses %}<p>None.</p>{% endif %}
+{% for each in said.analyses %}
+<article class="story">
+  <h3>Version {{ each.version }}{% if each.feature %} · {{ each.feature }}{% endif %}</h3>
+  <p class="note">Written by {{ each.written_by }}, {{ each.at }}</p>
+  <pre>{{ each.text }}</pre>
+</article>
+{% endfor %}
+
+<h2>Questions</h2>
+{% if not said.questions %}<p>None.</p>{% endif %}
+{% for each in said.questions %}
+<article class="story">
+  <h3>{{ each.feature }}{% if each.story %} · {{ each.story }}{% endif %} <span class="state">{{ each.state }}</span></h3>
+  <p class="note">Asked by {{ each.asked_by }}, {{ each.at }}</p>
+  <p>{{ each.text }}</p>
+  <p class="note">Why it was asked: {{ each.why }}</p>
+</article>
+{% endfor %}
+
+<h2>Decisions</h2>
+{% if not said.decisions %}<p>None.</p>{% endif %}
+<table>
+  {% if said.decisions %}<tr><th>Decision</th><th>Over</th><th>Whose</th><th>When</th><th>What</th></tr>{% endif %}
+  {% for each in said.decisions %}
+  <tr><td>{{ each.decision }}{% if each.replaced %} (replaced since){% endif %}</td><td>{{ each.story or "the feature" }}</td><td>{{ each.source }}</td><td>{{ each.at }}</td><td>{{ each.text }}</td></tr>
+  {% endfor %}
+</table>
+
+<h2>Sessions with the Interpreter</h2>
+{% if not said.sessions %}<p>None.</p>{% endif %}
+<ul>
+{% for each in said.sessions %}
+  <li><a href="/session/{{ each.conversation }}">Opened {{ each.opened_at }}</a>: {{ each.turns }} turn(s)</li>
+{% endfor %}
+</ul>
+{% endblock %}

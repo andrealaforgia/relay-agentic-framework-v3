@@ -128,6 +128,29 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
             return PlainTextResponse("relay dashboard: this project has no such gate\n", 404)
         return page(request, "gate.html", gate=facts)
 
+    def missing(what: str) -> Response:
+        return PlainTextResponse(f"relay dashboard: this project has no such {what}\n", 404)
+
+    async def conversations(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.conversations(connection, project_id)
+        return page(request, "conversations.html", said=facts)
+
+    async def review(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.review(connection, project_id, request.path_params["exchange"])
+        return missing("review") if facts is None else page(request, "review.html", review=facts)
+
+    async def session(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.session(connection, project_id, request.path_params["conversation"])
+        return missing("session") if facts is None else page(request, "session.html", session=facts)
+
+    async def usage(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.usage(connection, project_id)
+        return page(request, "usage.html", usage=facts)
+
     async def ledger(request: Request) -> Response:
         filters = reads.Filters.of(request.query_params)
         before = _whole(request.query_params.get("before"))
@@ -211,6 +234,10 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
     routes = [
         Route("/", roadmap),
         Route("/gate/{gate}", gate),
+        Route("/conversations", conversations),
+        Route("/review/{exchange}", review),
+        Route("/session/{conversation}", session),
+        Route("/usage", usage),
         Route("/ledger", ledger),
         Route("/ledger/stream", stream),
         Route("/login", login_form, methods=["GET"]),

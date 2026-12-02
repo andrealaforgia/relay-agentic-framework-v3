@@ -239,10 +239,13 @@ uv tool install "relay[dashboard]"     # or: pip install "relay[dashboard]"
 relay dashboard                         # http://127.0.0.1:8787
 ```
 
-So far it has two pages:
+It has four pages, and a page for each gate, review and session:
 
 - **Roadmap.** Every feature, with its stories, their acceptance criteria and their behaviours. For each feature it says, apart: which story holds the project's place in delivery, what stops it, and who approves its stories, you or an autonomy policy. Each story's gate says whose it is.
 - **Ledger.** Events in order, the latest 200 with older ones a page back, and new ones as they are recorded. Filter by event, feature delivery, story, behaviour, role, worker, provider, agent definition, or one invocation. Each event says who acted. What somebody wrote is not shown in the ledger.
+
+- **Conversations.** Reviews of roadmaps, the Interpreter's analyses by version, questions and how each was answered, decisions, and sessions. A review's page keeps three things apart: its outcome, what you decided about it, and replies that arrived too late to count. What was written is shown as written, to whoever can open the dashboard.
+- **Usage and cost.** The whole project, each feature, each story with its feature's own work apart, the Interpreter's sessions, and each model asked for. Every figure is said to be observed, estimated or unknown, in the words `relay costs` uses. None of it is a bill.
 
 **Who can read it.**
 
