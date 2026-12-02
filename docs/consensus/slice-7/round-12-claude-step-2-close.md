@@ -26,3 +26,7 @@ Provenance: written by Claude (Fable 5.2) on 2026-12-02. Not sent for review: th
 - **What was written in a review is shown as written,** as plain values, and not by a list of named fields per kind of reply.
 - **A person's decisions about a review are shown by event name.** Astra accepted that.
 - **A call has no page of its own.**
+
+## The gate
+
+`make check` on `7b800a1` in a separate checkout on 2026-12-02: lint and types passed; 1967 tests passed, 7 skipped, and 1 failed, in 50 minutes 27 seconds. The failure was `test_codex_suite.py::test_nothing_is_launched_for_a_runtime_that_is_not_the_one_asked_for`, in the Codex boundary suite, which this step does not touch. Run alone three times straight after, that file failed once, on a different test of it, and passed twice. It is recorded as a flaky suite, seen before under load in slice 5, and not as a pass: its cause is not known.
