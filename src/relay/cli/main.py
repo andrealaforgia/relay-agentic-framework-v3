@@ -902,14 +902,14 @@ async def _dashboard(asked: argparse.Namespace) -> int:
     except access.CannotServe as refused:
         print(f"relay: {refused}", file=sys.stderr)
         return 1
-    async with _opened() as (pool, _):
+    async with _opened() as (pool, broker):
         try:
             project = await select_project(pool, asked.project, os.environ, Path.cwd())
         except NoProject as none:
             print(f"relay: {none}", file=sys.stderr)
             return 1
         print(f"{how.said_at_start()}\nproject: {project}", flush=True)
-        app = create(pool, project, how)
+        app = create(pool, project, how, broker=broker)
         server = uvicorn.Server(
             uvicorn.Config(
                 app,

@@ -28,7 +28,7 @@ from starlette.templating import Jinja2Templates
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from relay.dashboard import access as rules
-from relay.dashboard import reads
+from relay.dashboard import operations, reads
 from relay.dashboard.access import Access
 
 HERE = Path(__file__).parent
@@ -96,8 +96,11 @@ class Guard:
         await (reply or self._app)(scope, receive, with_headers)
 
 
-def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) -> Guard:
-    """The dashboard of one project, over a pool it reads from."""
+def create(
+    pool: Any, project_id: str, access: Access, *, every: float = EVERY, broker: Any = None
+) -> Guard:
+    """The dashboard of one project, over a pool it reads from, and the broker whose
+    queues it observes, if it was given one."""
     stopping = asyncio.Event()
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     # Everything shown is text somebody else wrote: escaped where it is rendered, always.
@@ -150,6 +153,18 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
         async with reading() as connection:
             facts = await reads.usage(connection, project_id)
         return page(request, "usage.html", usage=facts)
+
+    async def operating(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await operations.record(connection, project_id)
+        # After the record is read, and whatever becomes of it: Redis being away leaves
+        # the page whole, with transport's health said to be unknown.
+        queues = (
+            await operations.transport(broker, facts["installation"], facts["term"], project_id)
+            if broker is not None
+            else {"known": False, "why": "this dashboard was given no Redis to ask", "streams": []}
+        )
+        return page(request, "operations.html", operating=facts, queues=queues)
 
     async def ledger(request: Request) -> Response:
         filters = reads.Filters.of(request.query_params)
@@ -238,6 +253,7 @@ def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) 
         Route("/review/{exchange}", review),
         Route("/session/{conversation}", session),
         Route("/usage", usage),
+        Route("/operations", operating),
         Route("/ledger", ledger),
         Route("/ledger/stream", stream),
         Route("/login", login_form, methods=["GET"]),
