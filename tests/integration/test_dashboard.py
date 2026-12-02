@@ -305,3 +305,48 @@ async def test_a_request_that_did_not_come_the_way_the_dashboard_is_served_is_re
                     headers={**proxied, "origin": "https://relay.example"},
                 )
                 assert "Secure" in taken.headers["set-cookie"]
+
+
+async def test_two_features_are_both_shown_with_the_holder_the_stop_and_the_approver_apart(
+    world: StoryWorld,
+) -> None:
+    """S7-1.6: one holds the project's place; the other has a policy in force and a
+    budget that stops it. A policy is never a stop."""
+    from relay.application import budgets
+    from relay.application.budgets import Limits
+    from relay.application.closure import lock_gate
+    from relay.application.stories import StoryDraft, set_autonomy
+    from relay.domain.story import HumanAction
+    from tests.integration.fixtures import PRODUCT_OWNER
+    from tests.integration.story_world import STANDARD_RATE
+
+    await world.decide(await world.roadmap(STANDARD_RATE))
+    await world.decide(
+        await world.roadmap(
+            StoryDraft("S7", "Greeting", "the shopper is greeted", {"AC1": "hello"}), feature="F2"
+        )
+    )
+    await set_autonomy(
+        world.database,
+        PROJECT,
+        HumanAction(
+            PRODUCT_OWNER, "a-1", "F2", "autonomy_on",
+            {"stories": "2", "hours": "none", "cost_usd": "none", "retries": "none",
+             "findings": "none", "revision": "0"},
+        ),
+    )  # fmt: skip
+    async with world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.set_limits(connection, PROJECT, "feature", "F2", Limits(0), "product-owner")
+
+    async with world.database.connection() as connection:
+        first, second = (await reads.roadmap(connection, PROJECT))["features"]
+
+    assert (first["feature"], first["holds_the_place"], first["stopped_by"]) == ("F1", "S1", None)
+    assert first["approver"]["who"] == "you"
+    assert (second["feature"], second["holds_the_place"]) == ("F2", None)
+    assert "budget" in second["stopped_by"] and "autonomy" not in second["stopped_by"]
+    assert second["approver"]["who"] == "the autonomy policy"
+    async with local(world.database) as browser:
+        text = (await browser.get("/")).text
+    assert text.count("held by S1") == 1 and "not held by this feature" in text

@@ -228,6 +228,30 @@ Relay keeps four things apart, because adding them together would say something 
 - **What the provider charged**, as the provider reported it. If no call reported a charge it says `unknown`; if only some did, it says the figure is for those.
 - **What Relay estimates**, from a dated table of list prices. Every such figure is labelled an estimate with the table that made it. It is not your bill.
 
+## The dashboard
+
+The dashboard shows a project in a browser. It reads, and decides nothing: every decision is still made with `relay` at a terminal, and the dashboard shows the command.
+
+It is an extra. Install Relay with it:
+
+```sh
+uv tool install "relay[dashboard]"     # or: pip install "relay[dashboard]"
+relay dashboard                         # http://127.0.0.1:8787
+```
+
+So far it has two pages:
+
+- **Roadmap.** Every feature, with its stories, their acceptance criteria and their behaviours. For each feature it says, apart: which story holds the project's place in delivery, what stops it, and who approves its stories, you or an autonomy policy. Each story's gate says whose it is.
+- **Ledger.** Events in order, the latest 200 with older ones a page back, and new ones as they are recorded. Filter by event, feature delivery, story, behaviour, role, worker, provider, agent definition, or one invocation. Each event says who acted. What somebody wrote is not shown in the ledger.
+
+**Who can read it.**
+
+- **Local, the default.** It listens on your machine only. Anyone who can reach that address from your machine, any local process and anything it forwards for, can read the project. On a shared machine, add `--require-token`.
+- **Published.** `relay dashboard --public-origin https://relay.example` is for a dashboard behind a proxy that provides TLS. A token is required, and Relay takes requests only from that proxy (one on the same machine, or an address given with `--trusted-proxy`). Relay's own listener is plain HTTP: make sure only the proxy can reach it.
+- **The token** is `RELAY_DASHBOARD_TOKEN`, at least 32 characters. You type it into the dashboard's form once. It is one shared secret: there are no users and no roles.
+
+**What it never shows:** the passphrase, environment variables, provider session identifiers, a provider's raw report, or the captured output of a test run.
+
 ## Talking to Relay
 
 ```sh
