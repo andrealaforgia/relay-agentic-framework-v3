@@ -303,7 +303,11 @@ def briefing_of(run: dict[str, Any], made: package.Package, stage: str = STAGE) 
         ),
         "",
         (
-            "Reply with claims about the architecture as it is implemented: boundaries, "
+            "Reply with claims about what the software does, as it is implemented: what it "
+            "accepts, what it then returns, writes, sends or changes, and how it fails. One "
+            "fact a claim. For each:"
+            if stage == BEHAVIOUR
+            else "Reply with claims about the architecture as it is implemented: boundaries, "
             "dependencies between parts, interfaces, where data is kept and how it flows. One "
             "fact a claim. For each:"
         ),
@@ -387,12 +391,18 @@ def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
             kept.append({"key": claims._storable(str(claim.get("key", ""))), UNSTORABLE: True})
     if "behaviours" not in reply:
         return {"claims": kept}
-    described = [
-        each
-        if claims._can_store(each)
-        else {"key": claims._storable(str(each.get("key", ""))), UNSTORABLE: True}
-        for each in reply["behaviours"]
-    ]
+    described = []
+    for each in reply["behaviours"]:
+        if claims._can_store(each):
+            described.append(each)
+            continue
+        # Its key, and the component it declared where that can be written: so that
+        # its refusal is counted where it belongs (I-4-B1.8).
+        mark = {"key": claims._storable(str(each.get("key", ""))), UNSTORABLE: True}
+        component = each.get("component")
+        if isinstance(component, str) and claims._can_store(component):
+            mark["component"] = component
+        described.append(mark)
     return {"claims": kept, "behaviours": described}
 
 
@@ -1230,7 +1240,9 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
         if with_behaviours:
             # One that could not be kept stands as its key: refused, for having nothing.
             said["behaviours"] = [
-                {"key": each["key"]} if each.get(UNSTORABLE) else each
+                {name: each[name] for name in ("key", "component") if name in each}
+                if each.get(UNSTORABLE)
+                else each
                 for each in row["reply"].get("behaviours", [])
             ]
         unkept = {
@@ -1250,6 +1262,14 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                     connection, found, parsed, hashlib.sha256(data).hexdigest(), by,
                     origin=call, shown=set(identity), asked=tuple(row["scopes"]),
                     already_refused=unkept,
+                    behaviours_already_refused={
+                        each["key"]: (
+                            "text",
+                            "it held a character that cannot be stored: a NUL, or half of a pair",
+                        )
+                        for each in row["reply"].get("behaviours", [])
+                        if each.get(UNSTORABLE)
+                    },
                 )  # fmt: skip
         except Refused as whole:
             # Not a proposal at all, and never will be: said once, and not tried again.
@@ -1352,24 +1372,28 @@ def supplied(files: int, launched: bool | None) -> int | None:
 async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
     """A run's calls, as they stand: for the run's own account."""
     async with pool.connection() as connection:
-        rows = await (
-            await connection.execute(
-                "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, "
-                "launched_at, "
-                "provider_cost_usd, estimated_cost_usd, package_bytes, proposal_id, scopes, "
-                "(SELECT count(*) FROM ingest_call_files f WHERE f.call_id = c.call_id AND f.given) "
-                "AS files_given FROM ingest_calls c WHERE run_id = %s ORDER BY started_at",
-                (uuid.UUID(run),),
-            )
-        ).fetchall()
-        left = await (
-            await connection.execute(
-                "SELECT f.call_id, f.reason, count(*) AS n FROM ingest_call_files f "
-                "JOIN ingest_calls c USING (call_id) WHERE c.run_id = %s AND NOT f.given "
-                "GROUP BY f.call_id, f.reason ORDER BY f.reason",
-                (uuid.UUID(run),),
-            )
-        ).fetchall()
+        return await _of_run_in(connection, uuid.UUID(run))
+
+
+async def _of_run_in(connection: Connection, run: uuid.UUID) -> list[dict[str, Any]]:
+    rows = await (
+        await connection.execute(
+            "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, "
+            "launched_at, "
+            "provider_cost_usd, estimated_cost_usd, package_bytes, proposal_id, scopes, "
+            "(SELECT count(*) FROM ingest_call_files f WHERE f.call_id = c.call_id AND f.given) "
+            "AS files_given FROM ingest_calls c WHERE run_id = %s ORDER BY started_at",
+            (run,),
+        )
+    ).fetchall()
+    left = await (
+        await connection.execute(
+            "SELECT f.call_id, f.reason, count(*) AS n FROM ingest_call_files f "
+            "JOIN ingest_calls c USING (call_id) WHERE c.run_id = %s AND NOT f.given "
+            "GROUP BY f.call_id, f.reason ORDER BY f.reason",
+            (run,),
+        )
+    ).fetchall()
     found = [dict(each) for each in rows]
     for call in found:
         # By reason, with how many: what the model itself was told of what it was not given.
@@ -1379,17 +1403,55 @@ async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
     return found
 
 
-async def given_of(pool: Pool, run: str) -> dict[str, list[str]]:
-    """The paths each call of a run was admitted with, by call."""
+async def behaviours_of(
+    pool: Pool, run: str, hold: Callable[[], Awaitable[None]] | None = None
+) -> dict[str, Any]:
+    """The catalogue of a run's behaviour, with the run's project: everything it is made
+    of read in one snapshot, so that the behaviours, the calls and the revision shown
+    are of one moment (I-4-B1.3). `hold` is for tests: awaited between the reads."""
+    try:
+        identity = uuid.UUID(run)
+    except ValueError:
+        raise Refused(f"there is no ingestion run {run}") from None
     async with pool.connection() as connection:
-        rows = await (
-            await connection.execute(
-                "SELECT f.call_id, f.path FROM ingest_call_files f JOIN ingest_calls c "
-                "USING (call_id) WHERE c.run_id = %s AND f.given ORDER BY f.path",
-                (uuid.UUID(run),),
-            )
-        ).fetchall()
-    found: dict[str, list[str]] = {}
-    for each in rows:
-        found.setdefault(str(each["call_id"]), []).append(each["path"])
-    return found
+        await connection.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        try:
+            about = await (
+                await connection.execute(
+                    "SELECT configuration FROM ingestion_runs WHERE run_id = %s", (identity,)
+                )
+            ).fetchone()
+            if about is None:
+                raise Refused(f"there is no ingestion run {run}")
+            found = await claims._read(connection, identity)
+            if hold is not None:
+                await hold()
+            given: dict[str, list[str]] = {}
+            for each in await (
+                await connection.execute(
+                    "SELECT f.call_id, f.path FROM ingest_call_files f JOIN ingest_calls c "
+                    "USING (call_id) WHERE c.run_id = %s AND f.given ORDER BY f.path",
+                    (identity,),
+                )
+            ).fetchall():
+                given.setdefault(str(each["call_id"]), []).append(each["path"])
+            paths = await (
+                await connection.execute(
+                    "SELECT path FROM ingest_inventory WHERE run_id = %s", (identity,)
+                )
+            ).fetchall()
+            gaps = await (
+                await connection.execute(
+                    "SELECT directory, reason FROM ingest_gaps WHERE run_id = %s ORDER BY position",
+                    (identity,),
+                )
+            ).fetchall()
+            view = behaviours.catalogue(
+                found, behaviours.shown(found, claims.shown(found)),
+                await _of_run_in(connection, identity), given,
+                [each["path"] for each in paths], [dict(each) for each in gaps],
+                list(about["configuration"]["scopes"]),
+            )  # fmt: skip
+            return {"project": found["project_id"], "view": view}
+        finally:
+            await connection.execute("ROLLBACK")

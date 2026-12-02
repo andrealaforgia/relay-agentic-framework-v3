@@ -86,6 +86,7 @@ def judge(
     scopes: tuple[str, ...],
     asked: tuple[str, ...],
     can_store: Any,
+    already: Any = None,
 ) -> list[Judged]:
     """Each behaviour of a document, judged on its own after its claims: `recorded` is
     the claims of this proposal that were recorded, by key; `of_the_proposal`, every key
@@ -94,9 +95,24 @@ def judge(
     for position, given in enumerate(said.get("behaviours", [])):
         behaviour = Judged(given["key"], position)
         judged.append(behaviour)
+        # The component it is accounted under is settled first, and by nothing else:
+        # whichever refusal is then reported, a path that can be no component is none
+        # (I-4-B1.7).
         component = given.get("component")
-        if isinstance(component, str) and component and can_store(component):
-            behaviour.component = component
+        usable = (
+            isinstance(component, str)
+            and bool(component)
+            and can_store(component)
+            and not component.startswith("/")
+            and ".." not in component.split("/")
+        )
+        if usable:
+            component = behaviour.component = posixpath.normpath(component)
+        if already and behaviour.key in already:
+            # Decided before the proposal was made: one that could not be kept as it
+            # was said (I-4-B1.8).
+            behaviour.refused = already[behaviour.key]
+            continue
         if not can_store(given):
             behaviour.refused = ("text", "it holds a character that cannot be stored")
             continue
@@ -114,16 +130,9 @@ def judge(
             behaviour.refused = ("capability", '"capability" is a short text')
             continue
         behaviour.capability = " ".join(capability.split())
-        if (
-            not isinstance(component, str)
-            or not component
-            or component.startswith("/")
-            or ".." in component.split("/")
-        ):
-            behaviour.component = None
+        if not usable:
             behaviour.refused = ("component", '"component" is a path of the checkout, or "."')
             continue
-        component = behaviour.component = posixpath.normpath(component)
         for within, whose in ((scopes, "the run's"), (asked, "what this call was asked")):
             if within and (component == "." or not inventory._selects(within, component)):
                 behaviour.refused = (
@@ -180,9 +189,10 @@ def _parts_of(
                 by_claim = reference.get("claim") if isinstance(reference, dict) else None
                 if (
                     not isinstance(reference, dict)
-                    or set(reference) - {"key", "claim"}
-                    or (by_key is None) == (by_claim is None)
-                    or not isinstance(by_key or by_claim, str)
+                    # One member, exactly: a second, whatever it holds, is another
+                    # thing than what was asked for (I-4-B1.7).
+                    or set(reference) not in ({"key"}, {"claim"})
+                    or not isinstance(by_key if "key" in reference else by_claim, str)
                 ):
                     return (
                         "rests_on",
@@ -374,10 +384,10 @@ def _part(
     contradicts: list[tuple[str, str]],
 ) -> dict[str, Any]:  # fmt: skip
     earned = {each["claim"]: _earned(each) for each in under}
+    # Each derived on its own: a claim may cite a test and a document, and is then both
+    # (I-4-B1.1). The part is still counted once, by the first state that holds.
     inferring = [each for each in under if earned[each["claim"]][0]]
-    documents = [
-        each for each in under if earned[each["claim"]][1] and not earned[each["claim"]][0]
-    ]
+    documents = [each for each in under if earned[each["claim"]][1]]
     state = (
         INFERRED if inferring else DOCUMENTED if documents else UNQUALIFIED if under else NOTHING
     )
@@ -410,8 +420,11 @@ def _part(
         (each, other)
         for each in inferring
         for other in documents
-        if (each["claim"], other["claim"]) in contradicts
-        or (other["claim"], each["claim"]) in contradicts
+        if each is not other
+        and (
+            (each["claim"], other["claim"]) in contradicts
+            or (other["claim"], each["claim"]) in contradicts
+        )
     ]
     return {
         "kind": part["kind"],
@@ -433,8 +446,8 @@ def _part(
         ],
         "a_document_says_otherwise": [
             {
-                "inferred": _brief(each),
-                "document": _brief(other),
+                "inferred": {**_brief(each), "citations": earned[each["claim"]][0]},
+                "document": {**_brief(other), "citations": earned[other["claim"]][1]},
             }
             for each, other in against
         ],
@@ -462,6 +475,53 @@ def _brief(claim: dict[str, Any]) -> dict[str, Any]:
 
 def _one_line(text: str) -> str:
     return " ".join("".join(each if each.isprintable() else " " for each in text).split())
+
+
+def _under(part: dict[str, Any]) -> list[str]:
+    """What stands under a part, a line each, for a person: every claim with what its
+    author asserted, what earned the part's state, what a document says, and each
+    contradiction with both of its ends (I-4-B1.5)."""
+
+    def cites(citations: list[str]) -> str:
+        return ", ".join(_one_line(each) for each in citations) or "nothing"
+
+    said = []
+    for claim in part["claims"]:
+        basis = f", basis {claim['basis']}" if claim["basis"] else ""
+        said.append(
+            f"claim {claim['claim']} (asserted {claim['asserted_status']}{basis}): "
+            f"{_one_line(claim['statement'])} Cites {cites(claim['citations'])}"
+        )
+    for earned in part["earned_by"]:
+        said.append(f"inferred by claim {earned['claim']}, for citing {cites(earned['citations'])}")
+    for document in part["a_document_says"]:
+        said.append(
+            f"a document says: {_one_line(document['statement'])} (claim {document['claim']}, "
+            f"{cites(document['citations'])})"
+        )
+    for otherwise in part["a_document_says_otherwise"]:
+        said.append(
+            "a document says otherwise. Inferred: "
+            f"{_one_line(otherwise['inferred']['statement'])} (claim "
+            f"{otherwise['inferred']['claim']}, {cites(otherwise['inferred']['citations'])}). "
+            f"The document: {_one_line(otherwise['document']['statement'])} (claim "
+            f"{otherwise['document']['claim']}, {cites(otherwise['document']['citations'])}). "
+            "Reported by their proposer; Relay checked that the cited lines exist"
+        )
+    for contradiction in part["contradictions"]:
+        if "claims" in contradiction:
+            both = " against ".join(
+                f"{_one_line(claim['statement'])} (claim {claim['claim']}, "
+                f"{cites(claim['citations'])})"
+                for claim in contradiction["claims"]
+            )
+            said.append(f"reported as contradicting: {both}")
+        else:
+            said.append(
+                f"claim {contradiction['claim']['claim']} is reported as contradicted at "
+                f"{_one_line(contradiction['citation'])}"
+            )
+    return said
 
 
 def section(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[str]:
@@ -499,30 +559,13 @@ def section(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[str]:
                     f"- {part['kind'].replace('_', ' ')} {part['position']}: "
                     f"{_one_line(part['text'])} **{part['state']}**"
                 )
-                for earned in part["earned_by"]:
-                    said.append(
-                        f"  - by claim `{earned['claim']}`, which cites "
-                        + ", ".join(f"`{each}`" for each in earned["citations"])
+                said += [
+                    "  - "
+                    + each.replace(
+                        "a document says otherwise.", "**a document says otherwise.**", 1
                     )
-                for document in part["a_document_says"]:
-                    said.append(
-                        f"  - a document says: {_one_line(document['statement'])} (claim "
-                        f"`{document['claim']}`, "
-                        + ", ".join(f"`{each}`" for each in document["citations"])
-                        + ")"
-                    )
-                for otherwise in part["a_document_says_otherwise"]:
-                    said.append(
-                        "  - **a document says otherwise.** Inferred: "
-                        f"{_one_line(otherwise['inferred']['statement'])} (claim "
-                        f"`{otherwise['inferred']['claim']}`). The document: "
-                        f"{_one_line(otherwise['document']['statement'])} (claim "
-                        f"`{otherwise['document']['claim']}`). Reported by their proposer; "
-                        "Relay checked that the cited lines exist"
-                    )
-                if part["state"] == UNQUALIFIED:
-                    for claim in part["claims"]:
-                        said.append(f"  - claim `{claim['claim']}` is recorded under it")
+                    for each in _under(part)
+                ]
             said.append("")
     if found["behaviour_refusals"]:
         said += ["### Behaviours that were handed in and not recorded", ""]
@@ -547,45 +590,70 @@ STANDING = {
     "not_started": "it never started",
     "uncertain": "how it ended is not known",
 }
+# What an entry of the catalogue is. A behaviour declared for `.` is of the whole
+# checkout, which is another thing than the files at its top (I-4-B1.4).
+DIRECTORY, TOP, WHOLE = (
+    "a directory or file",
+    "the files at the top of the checkout",
+    "the whole checkout",
+)
 
 
-def _within(path: str, component: str) -> bool:
-    """Whether a path is of a component. `.` is the files at the top of the checkout,
-    which are under no directory: so every file is of one top-level entry, and of one."""
-    if component == ".":
+def _within(path: str, component: str, what: str) -> bool:
+    if what == WHOLE:
+        return True
+    if what == TOP:
         return "/" not in path
     return path == component or path.startswith(component + "/")
 
 
 def catalogue(
     found: dict[str, Any], everything: list[dict[str, Any]], calls: list[dict[str, Any]],
-    given: dict[str, list[str]], paths: list[str],
+    given: dict[str, list[str]], paths: list[str], gaps: list[dict[str, Any]],
+    scopes: list[str],
 ) -> dict[str, Any]:  # fmt: skip
     """What is recorded of a run's behaviour, by component, and what was looked at for
     it. A component is a path as declared; the catalogue starts from the top-level
     directories of the run, and a declared path below one is its own entry, shown under
     it. What a call received and what it proposed are counted apart (I-4-R3.2): its
     files under the components they are under, its behaviours each once under the
-    component each declares. `everything` is the behaviours as shown; `paths`, the
-    run's recorded paths."""
+    component each declares. And what the run itself did not list is kept (I-4-B1.4).
+    `everything` is the behaviours as shown; `paths`, the run's recorded paths."""
     of_stage = [each for each in calls if each.get("stage") == "behaviour"]
-    top = sorted({each.split("/", 1)[0] if "/" in each else "." for each in paths})
-    declared = {each["component"] for each in everything} | {
-        each["component"] for each in found["behaviour_refusals"] if each["component"]
-    }
-    names = sorted(set(top) | declared)
     refusals = found["behaviour_refusals"]
+    declared = {each["component"] for each in everything} | {
+        each["component"] for each in refusals if each["component"]
+    }
+    directories = {each.split("/", 1)[0] for each in paths if "/" in each} | (declared - {"."})
+    entries = [(each, DIRECTORY) for each in sorted(directories)]
+    if any("/" not in each for each in paths):
+        entries.insert(0, (".", TOP))
+    if "." in declared:
+        entries.insert(0, (".", WHOLE))
+
+    def parent_of(name: str) -> str | None:
+        # By the path's own prefixes, longest first: nothing else is looked at.
+        parts = name.split("/")
+        for most in range(len(parts) - 1, 0, -1):
+            if "/".join(parts[:most]) in directories:
+                return "/".join(parts[:most])
+        return None
+
     components = []
-    for name in names:
+    for name, what in entries:
+
+        def declares(component: str | None, what: str = what, name: str = name) -> bool:
+            return what != TOP and component == name
+
         listed = []
         for call in of_stage:
             identity = str(call["call_id"])
-            files = sum(_within(each, name) for each in given.get(identity, []))
+            files = sum(_within(each, name, what) for each in given.get(identity, []))
             proposed = sum(
-                each["call"] == identity and each["component"] == name for each in everything
+                each["call"] == identity and declares(each["component"]) for each in everything
             )
             refused = sum(
-                str(each["origin_call"]) == identity and each["component"] == name
+                str(each["origin_call"]) == identity and declares(each["component"])
                 for each in refusals
             )
             if not (files or proposed or refused):
@@ -602,21 +670,23 @@ def catalogue(
                     "call": identity,
                     "stands": STANDING[call["state"]],
                     "files_admitted_of_it": files,
-                    "supplied": "not known" if launched is None else "yes" if launched else "no",
+                    # Of this component: a call admitted with no file of it supplied
+                    # none of it, whatever it was launched with (I-4-B1.2).
+                    "supplied": "no"
+                    if not files or launched is False
+                    else "not known"
+                    if launched is None
+                    else "yes",
                     "behaviours_recorded_for_it": proposed,
                     "behaviours_refused_for_it": refused,
                 }
             )
-        mine = [each for each in everything if each["component"] == name]
-        parent = max(
-            (each for each in names if each not in (name, ".") and _within(name, each)),
-            key=len,
-            default=None,
-        )
+        mine = [each for each in everything if declares(each["component"])]
         components.append(
             {
                 "component": name,
-                "under": parent,
+                "what": what,
+                "under": parent_of(name) if what == DIRECTORY else None,
                 "behaviours": [each["behaviour"] for each in mine],
                 "handed_in_by_a_person": sum(each["call"] is None for each in mine),
                 "calls": listed,
@@ -660,6 +730,10 @@ def catalogue(
              "component": each["component"], "check": each["failed"], "reason": each["reason"]}
             for each in refusals
         ],
+        "not_covered_by_the_run": {
+            "scopes": list(scopes) or ["the whole checkout"],
+            "not_listed": [f"{each['directory']}: {each['reason']}" for each in gaps],
+        },
     }  # fmt: skip
 
 
@@ -683,40 +757,23 @@ def catalogue_text(view: dict[str, Any], only: list[dict[str, Any]]) -> str:
                 if is_so
             )  # fmt: skip
             said.append(f"  {_one_line(each['component'])}: {each['behaviour']}{marks}")
+            said.append(f"    from: {_one_line(each['from'])}")
             said.append(f"    parts: {counts}")
             for part in each["parts"]:
                 said.append(
                     f"    {part['kind'].replace('_', ' ')} {part['position']}: "
                     f"{_one_line(part['text'])} ({part['state']})"
                 )
-                for otherwise in part["a_document_says_otherwise"]:
-                    said.append(
-                        f"      a document says otherwise. Inferred: "
-                        f"{_one_line(otherwise['inferred']['statement'])} "
-                        f"[{', '.join(otherwise['inferred']['citations'])}]. The document: "
-                        f"{_one_line(otherwise['document']['statement'])} "
-                        f"[{', '.join(otherwise['document']['citations'])}]"
-                    )
-                for contradiction in part["contradictions"]:
-                    if "claims" in contradiction:
-                        both = " against ".join(
-                            f"{_one_line(claim['statement'])} (claim {claim['claim']})"
-                            for claim in contradiction["claims"]
-                        )
-                        said.append(f"      reported as contradicting: {both}")
-                    else:
-                        said.append(
-                            f"      claim {contradiction['claim']['claim']} is reported as "
-                            f"contradicted at {contradiction['citation']}"
-                        )
+                said += [f"      {line}" for line in _under(part)]
         said.append("")
     said.append("What was looked at, by component:")
     for component in view["components"]:
-        under = f" (under {component['under']})" if component["under"] else ""
-        said.append(
-            f"  {_one_line(component['component'])}{under}: "
-            f"{len(component['behaviours'])} behaviour(s) recorded"
-        )
+        label = component["component"]
+        if component["what"] != DIRECTORY:
+            label = component["what"]
+        elif component["under"]:
+            label += f" (under {component['under']})"
+        said.append(f"  {_one_line(label)}: {len(component['behaviours'])} behaviour(s) recorded")
         if component["no_call_was_admitted_with_any_file_of_it"]:
             said.append("    no call was admitted with any file of it")
         for call in component["calls"]:
@@ -729,4 +786,8 @@ def catalogue_text(view: dict[str, Any], only: list[dict[str, Any]]) -> str:
     for call in view["calls"]:
         if call[NO_COMPONENT]:
             said.append(f"  call {call['call']}: {call[NO_COMPONENT]} {NO_COMPONENT}")
+    covered = view["not_covered_by_the_run"]
+    said += ["", "The run covers: " + ", ".join(_one_line(each) for each in covered["scopes"])]
+    for gap in covered["not_listed"]:
+        said.append(f"  not listed by the run: {_one_line(gap)}")
     return "\n".join(said)

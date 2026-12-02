@@ -475,6 +475,7 @@ async def record_in(
     shown: set[str] | None = None,
     asked: tuple[str, ...] = (),
     already_refused: Mapping[str, tuple[str, str]] | None = None,
+    behaviours_already_refused: Mapping[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Judge a parsed proposal for a bound run and record what it decides, on the
     caller's connection and in the caller's transaction: so that an ingestion call's
@@ -578,6 +579,7 @@ async def record_in(
         behaviours.judge(
             said, recorded, set(decisions), known,
             tuple(found["configuration"]["scopes"]), asked, _can_store,
+            behaviours_already_refused,
         )
         if with_behaviours
         else []

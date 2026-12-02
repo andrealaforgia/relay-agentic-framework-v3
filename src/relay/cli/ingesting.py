@@ -9,7 +9,7 @@
     relay ingest limit RUN [--calls N] [--budget USD]
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
-    relay ingest behaviours [--run RUN] [--conflicts] [--disputed]
+    relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -118,6 +118,7 @@ def add_parser(commands: Any, which: str) -> None:
         choices=("architecture", "behaviour"),
         help="for discover: what the model is asked about (default architecture)",
     )
+    ingesting.add_argument("--capability", help="for behaviours: only those of this capability")
     ingesting.add_argument("--status", help="for claims: only those asserted with this status")
     ingesting.add_argument(
         "--disputed",
@@ -341,6 +342,8 @@ async def _claims(
                     print(_line("    ", f"relation dropped: {dropped}"))
             for each in receipt["refused"]:
                 print(_line("  ", f"refused {each['key']} ({each['check']}): {each['reason']}"))
+            for line in _behaviour_decisions(receipt):
+                print(line)
             print(
                 "Relay checked that each citation exists. It did not check that any of them "
                 "supports its claim."
@@ -411,7 +414,7 @@ async def _claims(
             for each in receipts:
                 print(
                     f"{each['proposal']}  by {each['handed_in_by']} at {each['judged_at']}: "
-                    f"{len(each['recorded'])} recorded, {len(each['refused'])} refused"
+                    f"{len(each['recorded'])} claim(s) recorded, {len(each['refused'])} refused"
                 )
                 for refused in each["refused"]:
                     print(
@@ -420,6 +423,8 @@ async def _claims(
                             f"refused {refused['key']} ({refused['check']}): {refused['reason']}",
                         )
                     )
+                for line in _behaviour_decisions(each):
+                    print(line)
             if not receipts:
                 print(f"run {run} has had no proposal")
         return ended(0, "listed", None, run=run, proposals=receipts)
@@ -582,7 +587,10 @@ async def _discovered(
             said = f" ({done['reason']})" if done["reason"] else ""
             print(_line("", f"call {done['call']}: {done['state']}{said}"))
             if done.get("resumed"):
-                print("This is a call made earlier, whose reply had been recorded and not applied.")
+                print(
+                    f"This is a call made earlier, about {done['stage']}, whose reply had "
+                    "been recorded and not applied. No call was made now."
+                )
             if done["launched"]:
                 print(f"given to {done['provider']} ({done['model']}): {package_was}")
             elif done["launched"] is False:
@@ -612,6 +620,29 @@ async def _discovered(
             for note in published:
                 print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
+
+
+def _behaviour_decisions(receipt: dict[str, Any]) -> list[str]:
+    """What a receipt says was decided of each behaviour, for a terminal (I-4-B1.6)."""
+    if "behaviours_not_read" in receipt:
+        return [_line("  ", f"its behaviours were not read: {receipt['behaviours_not_read']}")]
+    decided = receipt.get("behaviours")
+    if decided is None:
+        return []
+    said = [
+        (
+            f"  {len(decided['recorded'])} behaviour(s) recorded, {len(decided['refused'])} refused. "
+            "Nothing was run: nothing was observed."
+        )
+    ]
+    for each in decided["recorded"]:
+        said.append(_line("  ", f"recorded behaviour {each['key']}: {each['behaviour']}"))
+        said += [_line("    ", f"reference dropped: {lost}") for lost in each["dropped_references"]]
+    for each in decided["refused"]:
+        said.append(
+            _line("  ", f"refused behaviour {each['key']} ({each['check']}): {each['reason']}")
+        )
+    return said
 
 
 async def _publish_claims(pool: Pool, run_ids: list[str]) -> list[str]:
@@ -703,7 +734,7 @@ async def run(
         "--with-uncommitted": asked.with_uncommitted, "--calls": asked.calls is not None,
         "--request-id": asked.request_id is not None,
         "--finish": asked.finish, "--stage": asked.stage is not None,
-        "--conflicts": asked.conflicts,
+        "--conflicts": asked.conflicts, "--capability": asked.capability is not None,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -711,6 +742,7 @@ async def run(
             "--run",
             "--stage",
             "--conflicts",
+            "--capability",
             "--status",
             "--disputed",
             "--days",
@@ -728,7 +760,7 @@ async def run(
         "allowed": {"--project"},
         "discover": {"--run", "--project", "--scope", "--dry-run", "--finish", "--stage"},
         "architecture": {"--run", "--project"},
-        "behaviours": {"--run", "--project", "--conflicts", "--disputed"},
+        "behaviours": {"--run", "--project", "--conflicts", "--disputed", "--capability"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -862,25 +894,18 @@ async def run(
                     return ended(2, "refused", "which run is meant could not be told")
                 from relay.ingest import behaviours, calls
 
-                found = await claims.read(pool, identity)
-                if found["project_id"] != project:
+                read = await calls.behaviours_of(pool, identity)
+                if read["project"] != project:
                     return ended(2, "refused", f"run {identity} is not of {project}")
-                whole = await runs.read(pool, identity)
-                assert whole is not None
-                everything = behaviours.shown(found, claims.shown(found))
-                view = behaviours.catalogue(
-                    found, everything, await calls.of_run(pool, str(found["run_id"])),
-                    await calls.given_of(pool, str(found["run_id"])),
-                    [each["path"] for each in whole["rows"]],
-                )  # fmt: skip
+                view = read["view"]
                 only = [
                     each
-                    for each in everything
+                    for each in view["behaviours"]
                     if (not asked.conflicts or each["conflict"])
                     and (not asked.disputed or each["disputed"])
+                    and (asked.capability is None or each["capability"] == asked.capability)
                 ]
-                if asked.conflicts or asked.disputed:
-                    view["behaviours"] = only
+                view["behaviours"] = only
                 if not asked.json:
                     print(behaviours.catalogue_text(view, only))
                 return ended(0, "shown", None, **view)

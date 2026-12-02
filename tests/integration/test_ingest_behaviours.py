@@ -468,15 +468,8 @@ def means(database: AsyncConnectionPool, tmp_path: Path) -> calls.Means:
 
 
 async def view_of(handing: Handing) -> dict[str, Any]:
-    found = await claims.read(handing.database, handing.identity)
-    whole = await runs.read(handing.database, handing.identity)
-    assert whole is not None
-    return behaviours.catalogue(
-        found, behaviours.shown(found, claims.shown(found)),
-        await calls.of_run(handing.database, handing.identity),
-        await calls.given_of(handing.database, handing.identity),
-        [each["path"] for each in whole["rows"]],
-    )  # fmt: skip
+    view: dict[str, Any] = (await calls.behaviours_of(handing.database, handing.identity))["view"]
+    return view
 
 
 class Killed(BaseException):
@@ -506,6 +499,9 @@ async def test_a_behaviour_call_asks_for_behaviour_and_its_reply_is_judged_in_pa
     [request] = provider.requests
     assert "NOTHING WAS RUN" in request.briefing and "DO NOT INVENT INTENT" in request.briefing
     assert request.schema is calls.BEHAVIOUR_SCHEMA
+    # One task, and not the architecture's beside it (I-4-B1.10).
+    assert "what it then returns, writes, sends or changes" in request.briefing
+    assert "boundaries" not in request.briefing and "architecture" not in request.briefing
     properties = calls.BEHAVIOUR_SCHEMA["properties"]["behaviours"]["items"]
     assert properties["additionalProperties"] is False and not {
         "observed",
@@ -667,6 +663,8 @@ async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_prop
     ) == (1, "yes", 0)
     [of_billing] = by_name["billing"]["calls"]
     assert (of_billing["files_admitted_of_it"], of_billing["behaviours_refused_for_it"]) == (0, 1)
+    # It was launched, with a document: of billing it was supplied nothing (I-4-B1.2).
+    assert of_billing["supplied"] == "no"
     assert by_name["billing"]["no_call_was_admitted_with_any_file_of_it"] is True
     assert by_name["docs"]["no_call_was_admitted_with_any_file_of_it"] is False
 
@@ -751,7 +749,7 @@ async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_prop
         assert total["files_admitted"] == sum(
             each["files_admitted_of_it"]
             for of in view["components"]
-            if of["under"] is None
+            if of["under"] is None and of["what"] != behaviours.WHOLE
             for each in of["calls"]
             if each["call"] == call
         )
@@ -849,6 +847,18 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
     )
     text = with_no_terminal(["ingest", "behaviours"], shell, root).printed
     assert "outcome 1: VAT is added. (inferred)" in text and behaviours.NOTHING_RAN in text
+    # What earned the state is printed, with the claim and its citation (I-4-B1.5).
+    assert "inferred by claim " in text and f'"{TEST}":1-1 @ commit' in text
+    assert "(asserted supported, basis implemented)" in text
+    of_one = with_no_terminal(
+        ["ingest", "behaviours", "--capability", "Pricing", "--json"], shell, root
+    )
+    assert len(json.loads(of_one.out)["behaviours"]) == 1
+    of_none = with_no_terminal(
+        ["ingest", "behaviours", "--capability", "Shipping", "--json"], shell, root
+    )
+    assert json.loads(of_none.out)["behaviours"] == []
+    assert with_no_terminal(["ingest", "claims", "--capability", "Pricing"], shell, root).code == 2
     none = with_no_terminal(["ingest", "behaviours", "--conflicts", "--json"], shell, root)
     assert json.loads(none.out)["behaviours"] == []
     assert (
@@ -878,13 +888,17 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
     # Applied once by the ordinary command, with the Behaviour Archaeologist's
     # definition absent: recovery needs nothing of the stage asked for.
     (agents / "alf-atdd-developer.md").unlink()
-    applied = with_no_terminal(
-        ["ingest", "discover", "--stage", "behaviour", "--json"], shell, root
-    )
-    said = json.loads(applied.out)
+    applied = with_no_terminal(["ingest", "discover", "--stage", "behaviour"], shell, root)
     assert applied.code == 0, applied.printed
-    assert (said["stage"], said["state"], said["resumed"]) == ("architecture", "applied", True)
-    assert [each["key"] for each in said["receipt"]["recorded"]] == ["structure"]
+    # The text says which stage the call it reports was of (I-4-B1.10).
+    assert "a call made earlier, about architecture" in applied.printed
+    assert "No call was made now." in applied.printed
+    rows = await standing.call_rows(database)
+    assert [(each["stage"], each["state"]) for each in rows] == [
+        ("behaviour", "applied"), ("architecture", "applied"),
+    ]  # fmt: skip
+    found = await claims.read(database, identity)
+    assert [each["key"] for each in found["proposals"][-1]["receipt"]["recorded"]] == ["structure"]
     assert len(launched) == len((cli.parent / "launched.jsonl").read_text().splitlines())
     absent = with_no_terminal(["ingest", "discover", "--stage", "behaviour", "--json"], shell, root)
     assert absent.code == 2
@@ -893,3 +907,167 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
         in json.loads(absent.out)["message"]
     )
     assert await count(database, "ingest_calls") == 2
+
+
+async def test_what_the_first_review_of_the_built_slice_found(
+    handing: Handing, means: calls.Means, shop: Path, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-4-B1.1 to I-4-B1.9, each by the entry point it was found through."""
+    database = handing.database
+    # B1.1: a document claim that also cites a test still says otherwise.
+    doc = handing.claim("doc", DOC, [3, 3], statement="VAT is 25 per cent.",
+                        relations=[{"type": "contradicts", "key": "code"}])  # fmt: skip
+    doc["evidence"].append({"path": TEST, "lines": [1, 1], "content": handing.content[TEST],
+                            "relationship": "supports", "rationale": "also"})  # fmt: skip
+    first = await handing.hand_in(
+        [handing.claim("code", CODE, [2, 2], statement="VAT is 20 per cent."), doc],
+        [behaviour("vat", [part("VAT is added.", "code", "doc")]),
+         # B1.4: one of the whole checkout, which is not the files at its top.
+         {**behaviour("everywhere", [part("It prices.", "code")]), "component": "."},
+         # B1.7: two members in a reference; and a component that can be none, behind
+         # another refusal.
+         behaviour("two-members", [{"text": "x", "rests_on": [{"key": "code", "claim": None}]}]),
+         {**behaviour("no-place", [part("x", "code")]), "capability": " ", "component": "/outside"}],
+    )  # fmt: skip
+    shown = await handing.shown()
+    outcome = shown["vat"]["parts"][1]
+    assert (outcome["state"], outcome["conflict"], shown["vat"]["conflict"]) == (
+        behaviours.INFERRED,
+        True,
+        True,
+    )
+    [otherwise] = outcome["a_document_says_otherwise"]
+    assert otherwise["document"]["citations"][0].startswith(f'"{DOC}":3-3')
+    assert len(outcome["earned_by"]) == 2 and outcome["a_document_says"] == []
+    why = {each["key"]: each["check"] for each in first["behaviours"]["refused"]}
+    assert why == {"two-members": "rests_on", "no-place": "capability"}
+    view = await view_of(handing)
+    assert {each["key"]: each["component"] for each in view["refused"]} == {
+        "two-members": "billing",
+        "no-place": None,
+    }
+    assert "/outside" not in [each["component"] for each in view["components"]]
+    whats = [(each["component"], each["what"]) for each in view["components"]]
+    assert whats[:2] == [(".", behaviours.WHOLE), (".", behaviours.TOP)]
+    whole, top = view["components"][:2]
+    assert len(whole["behaviours"]) == 1 and top["behaviours"] == []
+    text = behaviours.catalogue_text(view, view["behaviours"])
+    assert "  the whole checkout: 1 behaviour(s) recorded" in text
+    assert "  the files at the top of the checkout: 0 behaviour(s) recorded" in text
+    assert "The run covers: the whole checkout" in text
+
+    # B1.5: a later dispute, and a contradicting citation, are in both views.
+    code = next(each["claim"] for each in first["recorded"] if each["key"] == "code")
+    against = handing.claim("later", TEST, relations=[{"type": "contradicts", "claim": code}])
+    against["evidence"].append({"path": CODE, "lines": [1, 1], "content": handing.content[CODE],
+                                "relationship": "contradicts", "rationale": "against"})  # fmt: skip
+    await handing.hand_in([against], [behaviour("cited-against", [part("y", "later")])])
+    found = await claims.read(database, handing.identity)
+    markdown = claims.render(found).decode()
+    text = behaviours.catalogue_text(await view_of(handing), (await view_of(handing))["behaviours"])
+    for view_text in (markdown, text):
+        assert "reported as contradicting: Statement of later." in view_text
+        assert "is reported as contradicted at" in view_text and "inferred by claim" in view_text
+        assert "(asserted supported): VAT is 20 per cent." in view_text
+
+    # B1.6: what the operator is told of each behaviour, at the terminal.
+    file = tmp_path / "proposal.json"
+    file.write_bytes(handing.document(
+        [], [{"key": "kept", "capability": "Pricing", "component": "billing", "stimulus": {"text": "s"},
+              "outcomes": [{"text": "o", "rests_on": [{"claim": code}, {"claim": "nope"}]}]},
+             behaviour("lost", [part("x", "missing")])],
+    ))  # fmt: skip
+    for replayed in (False, True):
+        told = with_no_terminal(["ingest", "claims", "propose", str(file)], shell, shop).printed
+        assert "1 behaviour(s) recorded, 1 refused" in told and "recorded behaviour kept: " in told
+        assert "reference dropped: outcome 1 lost nope" in told
+        assert "refused behaviour lost (rests_on)" in told
+        assert ("handed in before" in told) is replayed
+    older = tmp_path / "older.json"
+    older.write_bytes(
+        handing.document(
+            [handing.claim("o", CODE)], [behaviour("b", [part("x", "o")])], schema=claims.SCHEMA
+        )
+    )
+    assert (
+        "its behaviours were not read"
+        in with_no_terminal(["ingest", "claims", "propose", str(older)], shell, shop).printed
+    )
+    listing = with_no_terminal(["ingest", "proposals"], shell, shop).printed
+    assert (
+        "refused behaviour lost (rests_on)" in listing and "its behaviours were not read" in listing
+    )
+
+    # B1.3: one snapshot. A reply applied between the reads is not half shown.
+    await standing.allowed(database, handing.identity)
+    with pytest.raises(Killed):
+        await calls.discover(
+            database, standing.StandIn(answering([cited("w", CODE)], [behaviour("waiting", [part("x", "w")])])),
+            means, project="shop", run=handing.identity, hold=dies_once_returned,
+        )  # fmt: skip
+    before = (await view_of(handing))["claims_revision"]
+
+    async def applies() -> None:
+        resumed, _ = await calls.resume(
+            database, "shop", means.packages, uuid.UUID(handing.identity)
+        )
+        assert resumed is not None and resumed["state"] == "applied"
+
+    held = (await calls.behaviours_of(database, handing.identity, hold=applies))["view"]
+    [call] = held["calls"]
+    assert (held["claims_revision"], call["stands"], call["behaviours_recorded"]) == (
+        before, "a reply is recorded and not yet applied", 0,
+    )  # fmt: skip
+    now = await view_of(handing)
+    assert (now["claims_revision"], now["calls"][0]["behaviours_recorded"]) == (before + 1, 1)
+
+    # B1.8: a behaviour that cannot be stored is refused for that, where it declared,
+    # and its sibling stands.
+    done = await calls.discover(
+        database, standing.StandIn(answering(
+            [cited("c", CODE)],
+            [behaviour("unkept", [part("nul\x00 in it", "c")]), behaviour("sibling", [part("fine", "c")])],
+        )), means, project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert [each["key"] for each in done["receipt"]["behaviours"]["recorded"]] == ["sibling"]
+    [unkept] = done["receipt"]["behaviours"]["refused"]
+    assert (unkept["key"], unkept["check"]) == ("unkept", "text")
+    refused = {each["key"]: each["component"] for each in (await view_of(handing))["refused"]}
+    assert refused["unkept"] == "billing"
+
+    # B1.4: what the run did not list is kept; and a run with nothing at the top has no
+    # entry for it.
+    capped = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--max-files", "1"], shell, shop).out
+    )["run"]
+    of_capped = (await calls.behaviours_of(database, capped))["view"]
+    assert of_capped["not_covered_by_the_run"]["not_listed"]
+    text = behaviours.catalogue_text(of_capped, [])
+    assert all(
+        f"not listed by the run: {each}" in text
+        for each in of_capped["not_covered_by_the_run"]["not_listed"]
+    )
+    scoped = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--scope", "billing"], shell, shop).out
+    )["run"]
+    of_scoped = (await calls.behaviours_of(database, scoped))["view"]
+    assert [(each["component"], each["what"]) for each in of_scoped["components"]] == [
+        ("billing", behaviours.DIRECTORY)
+    ]
+    assert of_scoped["not_covered_by_the_run"]["scopes"] == ["billing"]
+
+
+def test_a_label_in_the_catalogue_is_one_line_whatever_a_path_holds() -> None:
+    """I-4-B1.9: the parent's name is cleaned with the child's."""
+    entry = {"what": behaviours.DIRECTORY, "behaviours": [], "calls": [],
+             "no_call_was_admitted_with_any_file_of_it": True}  # fmt: skip
+    view = {
+        "run": "r", "claims_revision": 0, "note": "n", "calls": [],
+        "components": [{**entry, "component": "a\nb", "under": None},
+                       {**entry, "component": "a\nb/c\x1b[2J", "under": "a\nb"}],
+        "not_covered_by_the_run": {"scopes": ["a\nb"], "not_listed": ["x\ny: z"]},
+    }  # fmt: skip
+    text = behaviours.catalogue_text(view, [])
+    assert "  a b/c [2J (under a b): 0 behaviour(s) recorded" in text
+    assert "The run covers: a b" in text and "not listed by the run: x y: z" in text
+    assert "\x1b" not in text and len(text.splitlines()) == 13
