@@ -14,6 +14,7 @@ import hashlib
 import json
 import posixpath
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -464,6 +465,7 @@ async def record_in(
     origin: uuid.UUID | None = None,
     shown: set[str] | None = None,
     asked: tuple[str, ...] = (),
+    already_refused: Mapping[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Judge a parsed proposal for a bound run and record what it decides, on the
     caller's connection and in the caller's transaction: so that an ingestion call's
@@ -480,6 +482,11 @@ async def record_in(
     }
     # What it would read is asked before anything is judged, so that the order of the
     # claims decides nothing (I-2-R2.3).
+    for key, (failed, why_refused) in (already_refused or {}).items():
+        # Decided before the proposal was made: a claim that could not be kept as it
+        # was said. Refused here, and its siblings judged on their own (I-3-B1.6).
+        if key in decisions:
+            decisions[key].refuse(failed, why_refused)
     cited: dict[str, dict[str, Any]] = {}
     for decision in decisions.values():
         for cited_as in decision.said.get("evidence", []):
@@ -899,7 +906,11 @@ def architecture(found: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str
                 "call": str(each["call_id"]),
                 "state": each["state"],
                 "asked": list(each["scopes"]) or ["the whole checkout"],
-                "files_supplied": each["files_given"],
+                # Supplied only if a provider was launched with it: a package admitted
+                # and never launched was given to nobody (I-3-B1.8).
+                "files_admitted": each["files_given"],
+                "files_supplied": each["files_given"] if each.get("launched_at") else 0,
+                "launched": each.get("launched_at") is not None,
                 "left_out": each.get("left_out", {}),
             }
             for each in calls

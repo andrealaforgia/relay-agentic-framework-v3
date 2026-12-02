@@ -16,7 +16,9 @@ import contextlib
 import hashlib
 import json
 import os
+import posixpath
 import signal
+import socket
 import subprocess
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -42,6 +44,7 @@ from relay.providers.confinement import confinement_for, effective_agent_sha256
 from relay.providers.definitions import AgentDefinition
 from relay.providers.pricing import PRICES, PriceTable
 
+UNSTORABLE = "could_not_be_stored"
 ROLE = "archaeologist"
 STAGE = "architecture"
 PROVIDER = "claude"
@@ -109,6 +112,8 @@ class Means:
     secrets: tuple[str, ...] = ()
     prices: PriceTable = PRICES
     watch: float = WATCH
+    # The runtime as it is at this moment, asked of the same client that is launched.
+    runtime_now: Callable[[], Mapping[str, str]] | None = None
 
 
 _CLAIM = {
@@ -164,9 +169,11 @@ SCHEMA: dict[str, Any] = {
 }
 
 
-def briefing_of(run: dict[str, Any], scopes: tuple[str, ...], made: package.Package) -> str:
-    """What the Archaeologist is told. It holds no source, and names no path that is not
-    in the package: of what was left out, reasons and counts (I-3.5)."""
+def briefing_of(run: dict[str, Any], made: package.Package) -> str:
+    """What the Archaeologist is told. It holds no source, and names no path at all: not
+    of what is in the package, which it can list; not of what was left out, of which it
+    is told reasons and counts; and not the scope that was asked for, which may name
+    something that was left out (I-3.5, I-3-B1.1)."""
     left = made.counts()
     said = [
         (
@@ -174,10 +181,11 @@ def briefing_of(run: dict[str, Any], scopes: tuple[str, ...], made: package.Pack
             "in your working directory."
         ),
         "",
-        f"The files are a selection from commit {run['commit_hash']} of the project. "
-        + (f"They are of: {', '.join(scopes)}." if scopes else "They are of the whole checkout.")
-        + f" There are {len(made.files)}. Some text in them has been replaced by "
-        "`[redacted: ...]`: do not guess at what was there.",
+        (
+            f"The files are a selection from commit {run['commit_hash']} of the project: "
+            f"{len(made.files)} of them. Some text in them has been replaced by "
+            "`[redacted: ...]`: do not guess at what was there."
+        ),
         "",
         "Not everything of the project is here. Left out: "
         + ("; ".join(f"{count} that {why}" for why, count in left.items()) if left else "nothing")
@@ -230,6 +238,47 @@ def briefing_of(run: dict[str, Any], scopes: tuple[str, ...], made: package.Pack
     return "\n".join(said) + "\n"
 
 
+def _selector(written: str) -> str:
+    """A scope as it selects from a run's recorded paths: normalised by rule, and never
+    against the checkout, which may have changed since the run. What a run and a
+    selector give is the same wherever the checkout has gone (I-3-B1.2)."""
+    if any(mark in written for mark in "*?["):
+        if written.startswith("/") or ".." in written.split("/"):
+            raise Refused(f"the scope {written!r} leaves the checkout")
+        return written
+    said = posixpath.normpath(written)
+    if said.startswith(("/", "../")) or said == "..":
+        raise Refused(f"the scope {written!r} is not a path within the checkout")
+    return said
+
+
+def _kept(value: Any) -> Any:
+    """A value as PostgreSQL can keep it: a NUL, or half of a surrogate pair, in any text
+    in it is written as its code. For what is kept as evidence of what a provider said;
+    a claim that held such a character is refused, not altered (I-3-B1.6)."""
+    if isinstance(value, str):
+        return claims._storable(value)
+    if isinstance(value, dict):
+        return {_kept(key): _kept(each) for key, each in value.items()}
+    if isinstance(value, list | tuple):
+        return [_kept(each) for each in value]
+    return value
+
+
+def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
+    """A reply as it can be recorded, with every claim that can be kept as it is. One
+    that holds a character that cannot be stored is kept as a mark of itself: its key,
+    as far as that can be written, and that it could not be kept. It is refused when
+    the reply is judged, and its siblings are judged on their own (I-3-B1.6)."""
+    kept = []
+    for claim in reply["claims"]:
+        if claims._can_store(claim):
+            kept.append(claim)
+        else:
+            kept.append({"key": claims._storable(str(claim.get("key", ""))), UNSTORABLE: True})
+    return {"claims": kept}
+
+
 def _key(call: uuid.UUID) -> str:
     return f"relay ingest call {call}"
 
@@ -263,47 +312,94 @@ async def _held(pool: Pool, call: uuid.UUID) -> bool:
         return not row["free"]
 
 
-async def _end_what_outlived_it(call: dict[str, Any]) -> bool:
+HOST = socket.gethostname()
+
+
+def _process_record(packages: Path, call: uuid.UUID) -> dict[str, Any] | None:
+    """What a caller wrote of its provider's process beside its package, in the instant
+    it was launched: there even where the caller died before its database heard."""
+    try:
+        said = json.loads(package.place_of(packages, str(call))[1].read_text() or "null")
+    except OSError, ValueError:
+        return None
+    return said if isinstance(said, dict) else None
+
+
+async def _end_what_outlived_it(call: Mapping[str, Any]) -> str:
     """End the provider of a call whose owner is gone, if it is still there and is that
-    very process: its group, and the start the operating system gave it. A group with
-    another start is someone else's now, and is left (I-3-R3.2). True if it is gone."""
+    very process: its group, and the start the operating system gave it. `gone` if it is
+    not there, or was ended and seen to go. `elsewhere` if it is on another host, where
+    this one cannot look. `alive` if it could not be seen to end. A group with another
+    start is someone else's now, and is left (I-3-R3.2, I-3-B1.3)."""
     group, started = call["process_group"], call["process_started"]
     if group is None or started is None:
-        return True
+        return "gone"
+    if call.get("process_host") not in (None, HOST):
+        return "elsewhere"
     if await asyncio.to_thread(_started_at, group) != started:
-        return True
+        return "gone"
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(group, signal.SIGKILL)
     waited = 0.0
     while waited < GONE_WITHIN:
         if await asyncio.to_thread(_started_at, group) != started:
-            return True
+            return "gone"
         await asyncio.sleep(0.2)
         waited += 0.2
-    return False
+    return "alive"
 
 
-async def recover(pool: Pool, project: str, means: Means) -> dict[str, list[str]]:
-    """Put right what earlier commands left: a call whose owner is gone is `uncertain`,
-    with whatever of its provider outlived it ended first; packages nobody owns are
-    removed; and a reply that was recorded and never applied is applied, from what is
-    stored, with no call (I-3.1, I-3.6, I-3-R3.2)."""
-    done: dict[str, list[str]] = {"uncertain": [], "applied": [], "unusable": [], "removed": []}
+async def recover(
+    pool: Pool, project: str, packages: Path, run: uuid.UUID | None = None
+) -> dict[str, list[str]]:
+    """Put right what earlier commands left, for a project or for one of its runs and no
+    other: a call whose owner is gone is `uncertain`, with whatever of its provider
+    outlived it ended first; a provider whose end could not be established is looked
+    for again; packages nobody owns are removed; and a reply that was recorded and
+    never applied is applied, from what is stored, with no call. It needs nothing of
+    the provider or of the Archaeologist: only where packages are (I-3.1, I-3.6,
+    I-3-R3.2, I-3-B1.3, I-3-B1.7)."""
+    done: dict[str, list[str]] = {
+        "uncertain": [], "applied": [], "unusable": [], "removed": [], "still_running": [],
+    }  # fmt: skip
     async with pool.connection() as connection:
-        left = await (
+        ours = await (
             await connection.execute(
-                "SELECT call_id, process_group, process_started FROM ingest_calls "
-                "WHERE project_id = %s AND state = 'intended' ORDER BY started_at",
-                (project,),
+                "SELECT call_id, state, process_group, process_started, process_host, "
+                "provider_ended_at FROM ingest_calls WHERE project_id = %s "
+                "AND (%s::uuid IS NULL OR run_id = %s) ORDER BY started_at",
+                (project, run, run),
             )
         ).fetchall()
+    mine = {str(each["call_id"]) for each in ours}
     live: set[str] = set()
-    for call in left:
-        if await _held(pool, call["call_id"]):
-            live.add(str(call["call_id"]))
+    for call in ours:
+        identity = call["call_id"]
+        if call["state"] == "intended" and await _held(pool, identity):
+            live.add(str(identity))
             continue
-        gone = await _end_what_outlived_it(call)
+        about = dict(call)
+        if about["process_group"] is None:
+            # Its caller may have died before the database heard which process it was.
+            about.update(_process_record(packages, identity) or {})
+        if about["process_group"] is None and call["state"] != "intended":
+            continue
+        owed = about["process_group"] is not None and call["provider_ended_at"] is None
+        how = await _end_what_outlived_it(about) if owed else "gone"
         async with pool.connection() as connection, connection.transaction():
+            if owed:
+                await connection.execute(
+                    "UPDATE ingest_calls SET process_group = %s, process_started = %s, "
+                    "process_host = %s, provider_ended_at = CASE WHEN %s THEN clock_timestamp() "
+                    "END WHERE call_id = %s",
+                    (about["process_group"], about["process_started"], about.get("process_host"),
+                     how == "gone", identity),
+                )  # fmt: skip
+            if how != "gone":
+                # Not established: said, and looked for again by the next recovery.
+                done["still_running"].append(f"{identity} ({how})")
+            if call["state"] != "intended":
+                continue
             taken = await (
                 await connection.execute(
                     "UPDATE ingest_calls SET state = 'uncertain', owner = NULL, "
@@ -311,34 +407,34 @@ async def recover(pool: Pool, project: str, means: Means) -> dict[str, list[str]
                     "AND state = 'intended' RETURNING run_id",
                     (
                         "its caller was gone before any reply was recorded"
-                        + ("" if gone else ", and its provider could not be seen to end"),
-                        call["call_id"],
+                        + {
+                            "gone": "",
+                            "alive": ", and its provider could not be seen to end: it is "
+                            "looked for again each time Relay is run for this project",
+                            "elsewhere": ", and its provider is on another host, where "
+                            "this one cannot look",
+                        }[how],
+                        identity,
                     ),
                 )
             ).fetchone()
             if taken is not None:
                 await append_event(
                     connection, project, "ingest.call_ended", subject_id=str(taken["run_id"]),
-                    payload={"call": str(call["call_id"]), "run": str(taken["run_id"]),
-                             "state": "uncertain"},
+                    payload={"call": str(identity), "run": str(taken["run_id"]),
+                             "state": "uncertain", "provider": how},
                 )  # fmt: skip
-                done["uncertain"].append(str(call["call_id"]))
+                done["uncertain"].append(str(identity))
+    # Only this recovery's own calls are its to sweep: another run's are left as they are.
     done["removed"] = await asyncio.to_thread(
-        package.sweep, means.packages, lambda each: each in live
+        package.sweep, packages, lambda each: each in live or (run is not None and each not in mine)
     )
-    async with pool.connection() as connection:
-        waiting = await (
-            await connection.execute(
-                "SELECT call_id FROM ingest_calls WHERE project_id = %s AND state = 'returned' "
-                "ORDER BY started_at",
-                (project,),
+    for call in ours:
+        if call["state"] == "returned":
+            outcome = await apply(pool, call["call_id"])
+            done["applied" if outcome["state"] == "applied" else "unusable"].append(
+                str(call["call_id"])
             )
-        ).fetchall()
-    for call in waiting:
-        outcome = await apply(pool, call["call_id"])
-        done["applied" if outcome["state"] == "applied" else "unusable"].append(
-            str(call["call_id"])
-        )
     return done
 
 
@@ -356,6 +452,31 @@ async def _eligible_run(pool: Pool, project: str, run: str | None) -> dict[str, 
             f"run {found['run_id']} is not of the project's trunk, and nothing is discovered from it"
         )
     return found
+
+
+async def spent_by(connection: Connection, run: uuid.UUID) -> tuple[Decimal, int]:
+    """What a run's calls are known to have cost, and how many of them have a cost that
+    is not known. By the one rule the project's budget settles by: a provider's figure
+    if it is one that can be, else Relay's estimate if that is; a figure that cannot be
+    is not one (I-3-B1.5)."""
+    rows = await (
+        await connection.execute(
+            "SELECT state, usage, provider_cost_usd, estimated_cost_usd FROM ingest_calls "
+            "WHERE run_id = %s",
+            (run,),
+        )
+    ).fetchall()
+    known, unknown = Decimal(0), 0
+    for each in rows:
+        cost = budgets.use_of(
+            each["usage"], each["provider_cost_usd"], each["estimated_cost_usd"],
+            never_started=each["state"] == "not_started",
+        ).cost_usd  # fmt: skip
+        if cost is None:
+            unknown += 1
+        else:
+            known += cost
+    return known, unknown
 
 
 async def _headroom(connection: Connection, run: dict[str, Any]) -> None:
@@ -378,17 +499,10 @@ async def _headroom(connection: Connection, run: dict[str, Any]) -> None:
             f"`relay ingest limit {run['run_id']} --calls N` allows more"
         )
     if now["cost_limit_usd"] is not None:
-        spent = await (
-            await connection.execute(
-                "SELECT coalesce(sum(coalesce(provider_cost_usd, estimated_cost_usd)), 0) AS usd "
-                "FROM ingest_calls WHERE run_id = %s",
-                (run["run_id"],),
-            )
-        ).fetchone()
-        assert spent is not None
-        if spent["usd"] >= now["cost_limit_usd"]:
+        spent, _ = await spent_by(connection, run["run_id"])
+        if spent >= now["cost_limit_usd"]:
             raise NoAllowance(
-                f"run {run['run_id']} has used ${spent['usd']} of the ${now['cost_limit_usd']} "
+                f"run {run['run_id']} has used ${spent} of the ${now['cost_limit_usd']} "
                 "it was allowed at API prices"
             )
     used_up = await budgets.exhausted_for(connection, run["project_id"], None, None)
@@ -415,10 +529,14 @@ async def discover(
         if hold is not None:
             await hold(point)
 
-    recovered = None if dry_run else await recover(pool, project, means)
     found = await _eligible_run(pool, project, run)
+    # What earlier commands left of this run is put right first, and of no other run: a
+    # command about one run changes nothing of another (I-3-B1.7).
+    recovered = None if dry_run else await recover(pool, project, means.packages, found["run_id"])
+    if recovered is not None and (recovered["applied"] or recovered["unusable"]):
+        found = await _eligible_run(pool, project, run)
     run_id = str(found["run_id"])
-    asked = tuple(sorted({runs._scope(Path(found["root"]), each) for each in scopes} - {"."}))
+    asked = tuple(sorted({_selector(each) for each in scopes} - {"."}))
     async with pool.connection() as connection:
         approval = await approvals.latest(connection, project, PROVIDER)
         if approval is None or not approval["in_force"]:
@@ -453,7 +571,7 @@ async def discover(
             + (f" in {', '.join(asked)}" if asked else "")
             + ": " + "; ".join(f"{count} {why}" for why, count in made.counts().items())
         )  # fmt: skip
-    briefing = briefing_of(found, asked, made)
+    briefing = briefing_of(found, made)
     if len(briefing.encode()) > package.BRIEFING:
         raise Refused("the briefing would be larger than Relay sends")
     plan = {
@@ -491,10 +609,13 @@ async def discover(
                 await owning.execute(
                     "SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (_key(call),)
                 )
+    launched = bool(outcome.get("launched", True))
     if outcome["state"] == "returned":
         await at("returned")
         outcome = await apply(pool, call)
-    return {**plan, **outcome, "call": str(call), "recovered": recovered}
+    # What was admitted to be given is one thing; what a provider had is another.
+    return {**plan, **outcome, "call": str(call), "recovered": recovered, "launched": launched,
+            "files_supplied": plan["files_given"] if launched else 0}  # fmt: skip
 
 
 async def _admit(
@@ -624,13 +745,17 @@ async def _end(
             await connection.execute(
                 "UPDATE ingest_calls SET state = %s, owner = NULL, reason = %s, reply = %s, "
                 "usage = %s, provider_cost_usd = %s, estimated_cost_usd = %s, price_table = %s, "
-                "envelope = %s, ended_at = clock_timestamp() WHERE call_id = %s "
-                "AND state = 'intended' AND owner = %s RETURNING call_id",
+                "envelope = %s, ended_at = clock_timestamp(), "
+                # The adapter ends what it launched before it returns: a result from it
+                # is its provider seen to be gone.
+                "provider_ended_at = CASE WHEN %s THEN clock_timestamp() END "
+                "WHERE call_id = %s AND state = 'intended' AND owner = %s RETURNING call_id",
                 (
-                    state, reason, Jsonb(reply) if reply is not None else None,
+                    state, _kept(reason), Jsonb(reply) if reply is not None else None,
                     Jsonb(usage) if usage is not None else None, provider_cost, estimated,
                     means.prices.version if estimated is not None else None,
-                    Jsonb(terminal.envelope) if terminal is not None else None, call, token,
+                    Jsonb(_kept(terminal.envelope)) if terminal is not None else None,
+                    result is not None, call, token,
                 ),
             )
         ).fetchone()  # fmt: skip
@@ -671,23 +796,38 @@ async def _carry_out(
             # Admitted, and nothing launched: known, and nought (I-3-R3.1).
             why = f"its package could not be written as it was meant: {cannot}"
             await _end(pool, means, call, token, "not_started", reason=why)
-            return {"state": "not_started", "reason": why}
+            return {"state": "not_started", "reason": why, "launched": False}
         await at("written")
         if not await _mine(owning, pool, call, token):
             return {"state": "uncertain", "reason": "ownership of the call was lost before launch"}
+        if means.runtime_now is not None:
+            # The client that is about to be launched is asked again what it is: a pass
+            # of the bounds was of one runtime, and no other is given anything (I-3-B1.4).
+            now = await asyncio.to_thread(means.runtime_now)
+            if dict(now) != dict(means.runtime):
+                why = "the provider's client on this host changed after the call was admitted"
+                await _end(pool, means, call, token, "not_started", reason=why)
+                return {"state": "not_started", "reason": why, "launched": False}
 
         async def note(group: int, started: str | None) -> None:
             async with pool.connection() as connection:
                 await connection.execute(
-                    "UPDATE ingest_calls SET process_group = %s, process_started = %s "
+                    "UPDATE ingest_calls SET process_group = %s, process_started = %s, "
+                    "process_host = %s, launched_at = clock_timestamp() "
                     "WHERE call_id = %s AND owner = %s",
-                    (group, started, call, token),
+                    (group, started, HOST, call, token),
                 )
 
         def launched(group: int) -> None:
-            # Which process this is, written down as soon as there is one: what lets a
-            # later command end it if this caller is gone (I-3-R3.2).
-            noting.append(asyncio.get_running_loop().create_task(note(group, _started_at(group))))
+            # Which process this is, written down in the instant there is one, beside
+            # the package, before anything is awaited: a caller that dies before its
+            # database hears still leaves what lets a later command end its provider
+            # (I-3-R3.2, I-3-B1.3). Then the database is told.
+            started = _started_at(group)
+            assert written is not None
+            written.note(json.dumps({"process_group": group, "process_started": started,
+                                     "process_host": HOST}))  # fmt: skip
+            noting.append(asyncio.get_running_loop().create_task(note(group, started)))
 
         calling = asyncio.ensure_future(
             provider.invoke(
@@ -739,7 +879,7 @@ async def _carry_out(
             state, reason = ("gave_nothing", problem) if problem else ("returned", None)
         else:
             state, reason = "gave_nothing", result.unusable or result.reason or result.outcome.value
-        kept = reply if state == "returned" else None
+        kept = _reply_to_keep(reply) if state == "returned" and reply is not None else None
         if not await _end(
             pool, means, call, token, state, reason=reason, result=result, reply=kept
         ):
@@ -747,7 +887,7 @@ async def _carry_out(
                 "state": "uncertain",
                 "reason": "the call was taken by recovery before it ended",
             }
-        return {"state": state, "reason": reason}
+        return {"state": state, "reason": reason, "launched": state != "not_started"}
     finally:
         if written is not None:
             await asyncio.to_thread(written.remove)
@@ -800,7 +940,10 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             "run": str(found["run_id"]),
             "commit": found["commit_hash"],
             "claims": [
-                {
+                # A claim that could not be kept stands as its key, to be refused.
+                {"key": claim["key"]}
+                if claim.get(UNSTORABLE)
+                else {
                     **claim,
                     "evidence": [
                         {**cited, "content": identity.get(cited.get("path"), "")}
@@ -810,6 +953,14 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                 for claim in row["reply"]["claims"]
             ],
         }
+        unkept = {
+            claim["key"]: (
+                "text",
+                "it held a character that cannot be stored: a NUL, or half of a pair",
+            )
+            for claim in row["reply"]["claims"]
+            if claim.get(UNSTORABLE)
+        }
         data = json.dumps(said, sort_keys=True).encode()
         by = f"{row['role']} ({row['provider']} {row['model']}), call {call}"
         try:
@@ -818,6 +969,7 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                 receipt = await claims.record_in(
                     connection, found, parsed, hashlib.sha256(data).hexdigest(), by,
                     origin=call, shown=set(identity), asked=tuple(row["scopes"]),
+                    already_refused=unkept,
                 )  # fmt: skip
         except Refused as whole:
             # Not a proposal at all, and never will be: said once, and not tried again.
@@ -839,7 +991,7 @@ async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
-                "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, "
+                "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, launched_at, "
                 "provider_cost_usd, estimated_cost_usd, package_bytes, proposal_id, scopes, "
                 "(SELECT count(*) FROM ingest_call_files f WHERE f.call_id = c.call_id AND f.given) "
                 "AS files_given FROM ingest_calls c WHERE run_id = %s ORDER BY started_at",

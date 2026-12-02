@@ -621,6 +621,11 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
             )
         ).fetchone()
     assert kept is not None
+    from relay.ingest.calls import spent_by
+
+    async with pool.connection() as connection:
+        # By the rule the project's budget settles by: one account, said the same way.
+        spent, unknown = await spent_by(connection, found["run_id"])
     return {
         "run": run,
         "project": found["project_id"],
@@ -639,6 +644,8 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
         "calls_allowed": found["call_limit"],
         "calls_admitted": found["calls_admitted"],
         "cost_limit_usd": None if found["cost_limit_usd"] is None else str(found["cost_limit_usd"]),
+        "spent_usd": str(spent),
+        "calls_of_unknown_cost": unknown,
         "next": (f"relay ingest resume {run}" if found["state"] == "inventoried" else None),
     }
 

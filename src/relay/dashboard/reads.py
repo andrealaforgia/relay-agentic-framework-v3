@@ -1077,7 +1077,7 @@ async def usage(connection: Any, project_id: str) -> dict[str, Any]:
     from relay.ingest.calls import AS_A_CALL
 
     ingestion = await (await connection.execute(AS_A_CALL, (project_id,))).fetchall()
-    return usage_of(project_id, list(calls), [*turns, *ingestion])
+    return usage_of(project_id, list(calls), list(turns), list(ingestion))
 
 
 def _billed(call: Mapping[str, Any]) -> set[str]:
@@ -1113,11 +1113,16 @@ def _amount(value: Any) -> str:
     return "unknown" if value is None else str(value)
 
 
-def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, Any]:
-    """The account of a project's calls and its Interpreter's turns, and its parts."""
+def usage_of(
+    project_id: str, calls: list[Any], turns: list[Any], ingestion: list[Any] | None = None
+) -> dict[str, Any]:
+    """The account of a project's calls, its Interpreter's turns and its ingestion's
+    calls, and its parts: each under its own heading, and each in the total once
+    (I-3-B1.9)."""
+    ingestion = ingestion or []
     from relay.application.usage import _by_the_budgets_rule, account_of, account_text, cost_text
 
-    everything = [*calls, *turns]
+    everything = [*calls, *turns, *ingestion]
 
     def part(of: list[Any]) -> dict[str, Any]:
         account = {**account_of(of), "cost_call_by_call": _by_the_budgets_rule(of)}
@@ -1147,6 +1152,7 @@ def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, A
         ),
         "whole": part(everything),
         "of_the_project_and_no_feature": part(turns),
+        "of_ingestion": part(ingestion),
         "features": [
             {
                 "feature": feature,

@@ -204,6 +204,13 @@ class Written:
     def __init__(self, directory: Path, lock: int, lock_file: Path) -> None:
         self.directory, self._lock, self._lock_file = directory, lock, lock_file
 
+    def note(self, text: str) -> None:
+        """Write something beside the package, at once and durably, through the lock
+        its writer holds: read by whoever finds the package without its writer."""
+        os.ftruncate(self._lock, 0)
+        os.pwrite(self._lock, text.encode(), 0)
+        os.fsync(self._lock)
+
     def remove(self) -> None:
         shutil.rmtree(self.directory.parent, ignore_errors=True)
         if self._lock >= 0:

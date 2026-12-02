@@ -43,8 +43,15 @@ async def latest(
 
 
 def as_shown(approval: dict[str, Any] | None) -> str:
-    """What a decision about an approval is held to: the revision it was shown."""
-    return "none" if approval is None else f"revision {approval['revision']}"
+    """What a decision about an approval is held to: the revision it was shown, and
+    whether that revision was in force. One that ran out between being shown and being
+    confirmed is another thing to decide about (I-3-B1.10)."""
+    if approval is None:
+        return "none"
+    standing = (
+        "in force" if approval["in_force"] else approval["standing"].replace("in_force", "expired")
+    )
+    return f"revision {approval['revision']}, {standing}"
 
 
 async def allow(

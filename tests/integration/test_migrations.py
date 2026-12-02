@@ -104,6 +104,7 @@ SHIPPED = {
     "0056_ingest_approvals.sql": "8f636575418c7aaa98539f944bac72781d10e84fa9d8204b6fe5535a46c1761e",
     "0057_ingest_calls.sql": "8b5704474f2acfe864aa996a5ba755b2a24ce4f6d00df46af5ab30a6f809e861",
     "0058_ingest_claim_basis.sql": "da8fe0094016eaf5864abb53f0229c14728f6f8127200381f3d04cdb86572fd2",
+    "0059_ingest_call_launch.sql": "cec9c40aa0df85ee46e17336401d3f3546a92edd23125aba56bad0b647001149",
 }
 
 

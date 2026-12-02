@@ -421,6 +421,13 @@ async def _claims(
     )
 
 
+def exit_for(state: str) -> int:
+    """The command's exit for how a discovery ended: 0 where there is something to show
+    for it, a plan or a judged proposal; 4 where a call was admitted and gave nothing to
+    record, whatever it cost (I-3-B1.8)."""
+    return 0 if state in ("planned", "applied") else 4
+
+
 async def _discover(
     asked: argparse.Namespace, pool: Pool, broker: Any, project: str, run: str | None,
     ended: Callable[..., int],
@@ -433,13 +440,39 @@ async def _discover(
     from relay.application.redaction import known_secrets
     from relay.ingest import calls
     from relay.providers.boundary_suite import runtime_now
-    from relay.providers.claude import ClaudeAdapter
+    from relay.providers.claude import ClaudeAdapter, resolved
     from relay.providers.confinement import boundary_digest
     from relay.providers.definitions import DEFAULT_DEFINITIONS, find_definition, search_path
     from relay.runtime import assemble, profile_of, stated_policy
 
     relay = await assemble(pool, broker)
-    binary = str(relay.settings.get("cli", "claude"))
+    packages = Path(relay.settings["workspaces"]) / "ingest-packages"
+    if asked.finish:
+        # Bound to the run named, before anything is done; and with nothing of the
+        # provider or the Archaeologist, which finishing does not need (I-3-B1.7).
+        if asked.dry_run or asked.scope:
+            return ended(2, "refused", "--finish makes no call, and takes no scope or dry run")
+        only = None
+        if asked.run is not None:
+            found = await runs.read(pool, asked.run)
+            if found is None or found["project_id"] != project:
+                return ended(2, "refused", f"{project} has no ingestion run {asked.run}")
+            only = found["run_id"]
+        recovered = await calls.recover(pool, project, packages, only)
+        if not asked.json:
+            print(
+                f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['uncertain'])} "
+                f"call(s) found abandoned, {len(recovered['removed'])} package(s) removed"
+            )
+            for each in recovered["still_running"]:
+                print(
+                    f"relay: warning: a provider could not be seen to end: call {each}",
+                    file=sys.stderr,
+                )
+        return ended(0, "finished", None, recovered=recovered)
+    # One executable, found once: the one whose runtime is asked about, the one a pass
+    # is required for, and the one that is launched (I-3-B1.4).
+    binary = resolved(str(relay.settings.get("cli", "claude")))
     configured = [Path(each) for each in relay.settings.get("definitions", [])]
     try:
         definition = find_definition(
@@ -451,7 +484,7 @@ async def _discover(
         policy = await stated_policy(connection)
     profile = profile_of(relay.settings, calls.ROLE)
     means = calls.Means(
-        packages=Path(relay.settings["workspaces"]) / "ingest-packages",
+        packages=packages,
         definition=definition,
         model=profile.model,
         timeout=profile.timeout,
@@ -462,24 +495,17 @@ async def _discover(
         effort=profile.effort,
         budget_usd=profile.budget_usd,
         secrets=known_secrets(os.environ),
+        runtime_now=lambda: runtime_now(policy, binary),
     )
-    if asked.finish:
-        if asked.dry_run or asked.scope:
-            return ended(2, "refused", "--finish makes no call, and takes no scope or dry run")
-        recovered = await calls.recover(pool, project, means)
-        if not asked.json:
-            print(
-                f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['uncertain'])} "
-                f"call(s) found abandoned, {len(recovered['removed'])} package(s) removed"
-            )
-        return ended(0, "finished", None, recovered=recovered)
     done = await calls.discover(
         pool, ClaudeAdapter(binary), means, project=project, run=run,
         scopes=tuple(asked.scope), dry_run=asked.dry_run,
     )  # fmt: skip
+    # A call that gave nothing to record is not a success, whatever it cost (I-3-B1.8).
+    code = exit_for(done["state"])
     if not asked.json:
         left = "; ".join(f"{count} that {why}" for why, count in done["left_out"].items())
-        given = (
+        package_was = (
             f"{done['files_given']} file(s), {done['bytes_given']} bytes, "
             f"{done['files_redacted']} with something masked. Left out: {left or 'nothing'}"
         )
@@ -487,13 +513,20 @@ async def _discover(
             print(
                 f"A dry run: nothing was sent, written or charged.\nRun {done['run']} would "
                 f"give {done['provider']} ({done['model']}), under approval revision "
-                f"{done['approval_revision']}: {given}"
+                f"{done['approval_revision']}: {package_was}"
             )
         else:
             receipt = done.get("receipt")
             said = f" ({done['reason']})" if done["reason"] else ""
-            print(f"call {done['call']}: {done['state']}{said}")
-            print(f"given to {done['provider']} ({done['model']}): {given}")
+            print(_line("", f"call {done['call']}: {done['state']}{said}"))
+            if done["launched"]:
+                print(f"given to {done['provider']} ({done['model']}): {package_was}")
+            else:
+                print(
+                    f"nothing was given to {done['provider']}: the call was admitted, and "
+                    f"counted, and no provider was launched. Its package would have been: "
+                    f"{package_was}"
+                )
             if receipt:
                 print(
                     f"its reply became proposal {receipt['proposal']}: {len(receipt['recorded'])} "
@@ -501,7 +534,7 @@ async def _discover(
                     "shows them. Relay checked that each citation exists, and not that it "
                     "supports its claim."
                 )
-    return ended(0, done["state"], None, **done)
+    return ended(code, done["state"], None, **done)
 
 
 async def _write_claims(pool: Pool, run: dict[str, Any]) -> dict[str, Any]:

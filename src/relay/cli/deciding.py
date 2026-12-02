@@ -466,6 +466,14 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 )
             async with relay.pool.connection() as connection:
                 stands = await approvals.latest(connection, project_id, provider)
+                under_way = await (
+                    await connection.execute(
+                        "SELECT call_id, run_id, started_at FROM ingest_calls "
+                        "WHERE project_id = %s AND provider = %s AND state = 'intended' "
+                        "ORDER BY started_at",
+                        (project_id, provider),
+                    )
+                ).fetchall()
             held_to = approvals.as_shown(stands)
             in_force = stands if stands is not None and stands["in_force"] else None
             if doing == "disallow":
@@ -482,6 +490,17 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                     "What it does not undo: source already given to the provider stays "
                     "given. A call that was admitted before this is not stopped by it, and "
                     "may still send what it was admitted to send.\n"
+                    + (
+                        "\nUnder way now, and not stopped by this: "
+                        + "; ".join(
+                            f"call {each['call_id']} of run {each['run_id']}, admitted at "
+                            f"{each['started_at']:%H:%M:%S %Z}"
+                            for each in under_way
+                        )
+                        + ".\n"
+                        if under_way
+                        else "\nNo call is under way now.\n"
+                    )
                 )
                 action = "ingest_disallow"
                 payload = {"asked": asked or "", "provider": provider, "as_shown": held_to}

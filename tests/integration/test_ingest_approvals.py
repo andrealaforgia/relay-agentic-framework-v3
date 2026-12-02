@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from pathlib import Path
 
 import pytest
@@ -96,8 +97,21 @@ async def test_source_is_approved_for_a_provider_by_the_product_owner_and_until_
     assert (await stands(database) or {})["revision"] == 2
 
     # Withdrawn: what it does not undo is said before the passphrase.
+    # A call under way is named: withdrawing does not stop it.
+    made = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
+            "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at) VALUES "
+            "(%s, %s, 'shop', 'architecture', 'archaeologist', %s, '[]', 'claude', 'm', '{}', 2, "
+            "%s, 'd', 'p', 'b', 'k', 1, clock_timestamp() + interval '1 hour')",
+            (uuid.uuid7(), uuid.UUID(made), uuid.uuid7(), uuid.uuid7()),
+        )
     withdrawn = decide(["ingest", "disallow", "claude"], [PASSPHRASE], shell, shop)
     assert withdrawn.code == 0, withdrawn.printed
+    assert "Under way now, and not stopped by this: call" in withdrawn.shown
+    assert f"of run {made}" in " ".join(withdrawn.shown.split())
     assert "may still send what it was admitted to send" in " ".join(withdrawn.shown.split())
     now = await stands(database)
     assert now is not None and (now["revision"], now["standing"], now["in_force"]) == (
@@ -129,7 +143,7 @@ async def test_source_is_approved_for_a_provider_by_the_product_owner_and_until_
     )
     assert other.code != 0 and "a request for something else" in other.printed
     assert decide(["ingest", "disallow", "claude"], [PASSPHRASE], shell, shop).code != 0
-    assert await events(database) == [
+    assert [each for each in await events(database) if "source_appr" in each] == [
         "ingest.source_approved", "ingest.source_approved", "ingest.source_approval_withdrawn",
     ]  # fmt: skip
 
@@ -184,6 +198,19 @@ async def test_a_decision_is_held_to_what_stood_when_it_was_shown(
     assert replayed.outcome == first.outcome and (await stands(database) or {})["revision"] == 1
     with pytest.raises(ActionRefused):
         await set_ingest(database, "shop", action("r3", **said))  # not what the action carries
+
+    # Shown while in force, and run out before it was confirmed: that is another thing
+    # to decide about, and nothing changes (I-3-B1.10).
+    shown = approvals.as_shown(await stands(database))
+    assert shown == "revision 1, in force"
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_source_approvals SET stated_at = stated_at - interval '2 days', "
+            "until = clock_timestamp() - interval '1 second'"
+        )
+    assert approvals.as_shown(await stands(database)) == "revision 1, expired"
+    late = await set_ingest(database, "shop", action("r4", **said, as_shown=shown))
+    assert late.disposition == "stale" and (await stands(database) or {})["revision"] == 1
 
 
 async def test_what_a_run_may_spend_is_set_by_the_product_owner(
