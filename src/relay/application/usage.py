@@ -276,32 +276,76 @@ def _by_the_budgets_rule(calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     from relay.application.budgets import use_of  # it is imported by this module's callers
 
     by_role: dict[str, dict[str, Any]] = {}
-    for call in calls:
-        of = by_role.setdefault(str(call["role"]), {"known": Decimal(0), "unknown": 0})
-        if call["state"] in ("intended", "uncertain"):
-            of["unknown"] += 1
-            continue
-        cost = use_of(
-            None,
-            call["provider_cost_usd"],
-            call["estimated_cost_usd"],
-            never_started=call["state"] == "not_started",
-        ).cost_usd
-        if cost is None:
-            of["unknown"] += 1
-        else:
-            of["known"] += cost
+    # Exactly: a subtotal is what a budget has of the same calls, to the last digit, and
+    # is rounded only where it is printed (S6-S3-2.4).
+    with localcontext() as context:
+        context.prec = 2000
+        for call in calls:
+            of = by_role.setdefault(
+                str(call["role"]), {"known": Decimal(0), "unknown": 0, "never_started": 0}
+            )
+            if call["state"] in ("intended", "uncertain"):
+                of["unknown"] += 1
+                continue
+            if call["state"] == "not_started":
+                # Admitted, and counted by a budget as a call, though nothing was
+                # launched: by role, so that it can be seen where they went (S6-S3-2.5).
+                of["never_started"] += 1
+            cost = use_of(
+                None,
+                call["provider_cost_usd"],
+                call["estimated_cost_usd"],
+                never_started=call["state"] == "not_started",
+            ).cost_usd
+            if cost is None:
+                of["unknown"] += 1
+            else:
+                of["known"] += cost
+        total = sum((each["known"] for each in by_role.values()), Decimal(0))
     return {
-        "cost_usd_known": _usd(sum((each["known"] for each in by_role.values()), Decimal(0))),
+        "cost_usd_known": _exactly(total),
         "calls_of_unknown_cost": sum(each["unknown"] for each in by_role.values()),
+        "calls_that_never_started": sum(each["never_started"] for each in by_role.values()),
         "by_role": {
             role: {
-                "cost_usd_known": _usd(each["known"]),
+                "cost_usd_known": _exactly(each["known"]),
                 "calls_of_unknown_cost": each["unknown"],
+                "calls_that_never_started": each["never_started"],
             }
             for role, each in sorted(by_role.items())
         },
     }
+
+
+def _exactly(amount: Decimal) -> str:
+    """An amount with every digit it has, and no exponent."""
+    with localcontext() as context:
+        context.prec = 2000
+        return f"{amount.normalize():f}" if amount else "0"
+
+
+def cost_text(known: Mapping[str, Any], indent: str = "  ") -> list[str]:
+    """What is known of cost call by call, for a person: in total and for each role."""
+    lines = [
+        f"{indent}cost known, call by call: {known['cost_usd_known']} US dollars at API "
+        f"prices; {known['calls_of_unknown_cost']} call(s) of unknown cost"
+        + (
+            f"; {known['calls_that_never_started']} admitted that never started"
+            if known["calls_that_never_started"]
+            else ""
+        )
+    ]
+    for role, each in known["by_role"].items():
+        lines.append(
+            f"{indent}  {role}: {each['cost_usd_known']} known; "
+            f"{each['calls_of_unknown_cost']} of unknown cost"
+            + (
+                f"; {each['calls_that_never_started']} never started"
+                if each["calls_that_never_started"]
+                else ""
+            )
+        )
+    return lines
 
 
 async def story_account(
@@ -335,6 +379,23 @@ async def story_account(
             "cost_by_the_budgets_rule": _by_the_budgets_rule(of_the_feature),
         },
     }
+
+
+def story_costs_text(account: Mapping[str, Any]) -> list[str]:
+    """What `relay costs --story` adds to a story's account: cost call by call, by role;
+    and, apart and in no story's own figures, its feature's own work, the same way
+    (S6-S3-2.3)."""
+    own = account["of_the_feature_and_no_story"]
+    return [
+        *cost_text(account["cost_by_the_budgets_rule"]),
+        "",
+        (
+            f"apart, the work of feature {account['feature']} that is of no story (its roadmap "
+            "and the roadmap's review):"
+        ),
+        account_text({**own, "project": account["project"], "feature": account["feature"]}),
+        *cost_text(own["cost_by_the_budgets_rule"]),
+    ]
 
 
 async def story_usage(pool: Pool, project_id: str, story_id: str) -> dict[str, Any]:

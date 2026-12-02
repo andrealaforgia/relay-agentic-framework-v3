@@ -97,6 +97,7 @@ SHIPPED = {
     "0049_budget_counters.sql": "a12b7aaaa6e1c4570a1bf6020d772a26abe785e02870290db2c065205a7271b6",
     "0050_autonomy.sql": "887c370ccea95ec1476970c7e6613eb3cc201c0d0c08f27d94c706416ef25c6c",
     "0051_autonomy_failures.sql": "057c7a1461081006a2f71a88c78ffd77321ffa6ce3f7ae39801da991a0fddb71",
+    "0052_policies_of_cancelled_features.sql": "b043e0973051700ec64d4cbbbc3bd7f37b7cbf75b50109f00c5bd9aaad481f32",
 }
 
 

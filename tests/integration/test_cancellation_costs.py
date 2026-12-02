@@ -134,9 +134,28 @@ def test_an_account_tells_a_charge_that_covers_an_estimate_from_one_that_does_no
 
     apart = _by_the_budgets_rule([call(None, "0.01"), call("0.02", None)])
     covering = _by_the_budgets_rule([call("0.02", "0.01"), call(None, None)])
+    from relay.application.usage import cost_text
+
+    assert cost_text(apart) != cost_text(covering)  # in text as in JSON (S6-S3-2.3)
+    assert "builder: 0.02 known; 1 of unknown cost" in "\n".join(cost_text(covering))
+    # Exactly, however small or large (S6-S3-2.4); and what never started, by role
+    # (S6-S3-2.5).
+    tiny = _by_the_budgets_rule([call("0.000000004", None)])
+    assert tiny["cost_usd_known"] == "0.000000004"
+    wide = _by_the_budgets_rule([call("1e28", None), call("1", None)])
+    assert wide["cost_usd_known"] == "1" + "0" * 27 + "1"
+    idle = _by_the_budgets_rule(
+        [{**call(None, None), "state": "not_started"}, {**call(None, None), "role": "qa"}]
+    )
+    assert idle["by_role"]["builder"]["calls_that_never_started"] == 1
+    assert idle["by_role"]["qa"] == {
+        "cost_usd_known": "0",
+        "calls_of_unknown_cost": 1,
+        "calls_that_never_started": 0,
+    }
     assert (apart["cost_usd_known"], apart["calls_of_unknown_cost"]) == ("0.03", 0)
     assert (covering["cost_usd_known"], covering["calls_of_unknown_cost"]) == ("0.02", 1)
-    assert covering["by_role"]["builder"] == {"cost_usd_known": "0.02", "calls_of_unknown_cost": 1}
+    assert covering["by_role"]["builder"]["calls_of_unknown_cost"] == 1
     flying = _by_the_budgets_rule([{**call("5", None), "state": "intended"}])
     assert (flying["cost_usd_known"], flying["calls_of_unknown_cost"]) == ("0", 1)
     assert _usd(Decimal("1e100")) == "1" + "0" * 100

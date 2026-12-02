@@ -41,6 +41,7 @@ from relay.application.usage import (
     beside_its_summary,
     frozen_account,
     live_usage,
+    story_costs_text,
     story_usage,
     summary_text,
 )
@@ -1248,19 +1249,7 @@ async def _costs(asked: argparse.Namespace) -> int:
         return 0
     print(account_text(account))
     if asked.story:
-        known = account["cost_by_the_budgets_rule"]
-        print(
-            f"  cost known, call by call: {known['cost_usd_known']} US dollars at API prices; "
-            f"{known['calls_of_unknown_cost']} call(s) of unknown cost"
-        )
-        # Apart, and in no story's own figures: the roadmap's proposal and its review.
-        own = account["of_the_feature_and_no_story"]
-        print()
-        print(
-            f"apart, the work of feature {account['feature']} that is of no story (its "
-            "roadmap and the roadmap's review):"
-        )
-        print(account_text({**own, "project": account["project"], "feature": account["feature"]}))
+        print("\n".join(story_costs_text(account)))
     if asked.summary:
         print()
         print(summary_text(frozen))

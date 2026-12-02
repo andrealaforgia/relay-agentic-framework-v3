@@ -89,7 +89,9 @@ async def test_a_delivered_story_stops_at_its_gate_and_survives_a_restart_with_a
     assert delivered["demonstrates"] == ["AC1"]
     assert delivered["red_execution_id"] and delivered["green_execution_id"]
     assert shown.manifest["assessment"]["statement"].startswith("B1 shows 120")
-    assert shown.manifest["usage"] == "unknown"
+    # What the story had cost when the gate opened is frozen with it, and is there, the
+    # same, after the restart below (S6-1.9).
+    assert "usage" not in shown.manifest and shown.manifest["costs"]["story"] == "S1"
     with pytest.raises(ActionRefused, match="awaiting approval"):
         await world.behaviours.propose(
             VERIFIER, PROJECT, "S1", "B2", "one more", ["AC1"], basis=0, story_revision=1

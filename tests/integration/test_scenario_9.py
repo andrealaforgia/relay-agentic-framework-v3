@@ -128,6 +128,17 @@ async def test_scenario_9_bounded_autonomy_still_blocks_on_decisions_budgets_and
     assert waiting.story_id == "S3"
     assert waiting.manifest["autonomy"]["ended_by"]["limit"] == "stories"
 
+    # The control plane starts again. Nothing is announced or applied a second time:
+    # S3's gate is still the one thing waiting, and the policy's approvals are as they
+    # were (S6-3.6).
+    before = await world.events()
+    await world.features.start()
+    await world.features.reconcile(PROJECT)
+    [still] = await world.stories.inbox(PROJECT)
+    assert (still.gate_id, still.manifest_digest) == (waiting.gate_id, waiting.manifest_digest)
+    since = (await world.events())[len(before) :]
+    assert not [each for each in since if each.startswith(("gate.", "autonomy.", "story."))], since
+
     # What the policy decided can be read afterwards, by the gate's identity (S6-3.6).
     decided = await reading.gate(world.database, PROJECT, first["gate_id"])
     assert decided is not None and decided["story_id"] == "S1"
