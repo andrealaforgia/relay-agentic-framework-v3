@@ -85,6 +85,13 @@ def test_a_value_is_redacted_whole_and_then_split_and_cut() -> None:
     assert len(many) == tail.MOST_LINES + 1 and many[-1] == "… 300 more line(s) not shown"
     assert tail._within({"a": ["x" * 10]}, 100) is not None
     assert tail._within({"a": ["x" * 1000]}, 100) is None
+    # In bytes, as it would be written: three bytes a character here (S8-S1-1.4).
+    assert tail._within("\u20ac" * 40, 100) is None and tail._within("\u20ac" * 30, 100) == 90
+    assert tail._within([0] * 10_000, 100) is None  # too wide to walk
+    # A structure an adapter already wrote out is redacted as the structure it is.
+    written = json.dumps({"api_key": {"id": 1, "value": "anything"}, "ok": "yes"})
+    [shown], _ = tail.lines_of(written, ())
+    assert json.loads(shown) == {"api_key": "[redacted: value]", "ok": "yes"}
 
 
 def test_an_export_is_a_new_file_only_its_owner_can_read_and_never_overwrites(

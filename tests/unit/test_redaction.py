@@ -101,3 +101,19 @@ def test_a_structure_is_redacted_before_it_is_serialised() -> None:
 
 def test_control_characters_are_shown_and_line_breaks_kept() -> None:
     assert visible("a\x1b[2Jb\nc\td") == "a\\x1b[2Jb\nc\td"
+
+
+def test_a_name_is_text_too_and_a_key_by_any_name_is_known() -> None:
+    """S8-S1-1.1: a known value used as a member's name; a variable called SIGNING_KEY;
+    and a structure under a name that says it is a secret, masked whole."""
+    environment = {"SIGNING_KEY": "sign-with-this-0123456789", "KEYBOARD": "qwerty-layout-uk"}
+    secrets = known_secrets(environment)
+    assert secrets == ("sign-with-this-0123456789",)
+    shown = redact(
+        {"sign-with-this-0123456789": 1, "credentials": {"user": "u", "pass": ["a", "b"]}},
+        secrets,
+    )
+    assert shown == {
+        "[redacted: a value of this worker's environment]": 1,
+        "credentials": "[redacted: value]",
+    }

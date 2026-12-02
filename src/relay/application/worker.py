@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -724,9 +725,19 @@ class Worker:
             str(invocation_id),
         )
         watched: dict[str, Any] = {}
+        began: list[float] = []
+
+        def started(pid: int) -> None:
+            launched.append(pid)
+            # Said when the provider has launched the call, and not before: a call that
+            # could not be started is not said to have been (S8-S1-1.7).
+            began.append(time.monotonic())
+            if self._capture is not None:
+                self._capture.note(*about, "call.launched", asked_for=str(call.prepared.model))
+
         if self._capture is not None:
+            await self._capture.ready(about[0])
             watched["on_event"] = self._capture.observer(*about)
-            self._capture.note(*about, "call.launched", asked_for=str(call.prepared.model))
         try:
             result = await self._provider.invoke(
                 Request(
@@ -744,7 +755,7 @@ class Worker:
                     cli_version=cli_version,
                 ),
                 on_result=heard.append,
-                on_start=launched.append,
+                on_start=started,
                 **watched,
             )
         except ProviderUnavailable as unavailable:
@@ -779,7 +790,13 @@ class Worker:
         # The call is on record first: what is said of this worker after it cannot lose it.
         state = await self._recorded(invocation_id, task, assignment, call, result)
         if self._capture is not None:
-            self._capture.note(*about, "call.ended", outcome=result.outcome.value, recorded=state)
+            self._capture.note(
+                *about,
+                "call.ended",
+                outcome=result.outcome.value,
+                recorded=state,
+                **({"seconds": round(time.monotonic() - began[0], 1)} if began else {}),
+            )
         if result.outcome is Outcome.NOT_STARTED:
             # Admitted, and it could not even be started here: the CLI, the place it runs,
             # the files it is handed. Said of this worker, which the control plane then does

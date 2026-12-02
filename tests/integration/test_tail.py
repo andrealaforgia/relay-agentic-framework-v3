@@ -255,13 +255,19 @@ async def test_a_line_handed_off_before_off_cannot_bring_the_stream_back(
     assert (await tailing.read())["lines"] == []  # denied at once, though it is still there
     assert await tailing.broker.exists(second)
     assert await tailing.close() == 1 and not await tailing.broker.exists(second)
-    # A broker of another term has not been told: a close there is owed still (S8-3.2).
+    # Asked to close on a Redis that is not the installation's at that term: nothing is
+    # deleted there in Relay's name, and nothing is said to be closed (S8-3.2, S8-S1-1.2).
     assert (
         await tail.close_what_is_owed(
             tailing.pool, tailing.broker, tailing.installation, tailing.term + 1
         )
-        == 2
+        == 0
     )
+    async with tailing.pool.connection() as connection:
+        closed_in = await (
+            await connection.execute("SELECT closed_in_broker FROM capture_sessions ORDER BY 1")
+        ).fetchall()
+    assert [each["closed_in_broker"] for each in closed_in] == [tailing.term, tailing.term]
 
 
 async def test_a_decision_is_held_to_the_session_as_it_was_shown(tailing: Tailing) -> None:
@@ -438,3 +444,62 @@ async def test_the_command_says_what_a_tail_shows_who_reads_it_and_what_off_does
     assert (await replacing.carry_out("cli-3")).disposition == "stale"  # shown while it was on
     with pytest.raises(deciding.CannotDecide, match="no tail is on"):
         await deciding.resolve(relay, PROJECT, "logs", "logs", "off")
+    # Typed another way, the same number of minutes is the same request (S8-S1-1.9).
+    assert (
+        await deciding.receipt_on_record(
+            tailing.pool, "cli-1", PROJECT, "logs", "logs", "on|text|045", None
+        )
+        == receipt
+    )
+
+
+async def test_a_search_is_of_all_that_is_kept_and_a_quiet_follower_learns_of_a_change(
+    tailing: Tailing,
+) -> None:
+    """S8-S1-1.3, S8-S1-1.8."""
+    await tailing.on("l-1", "activity")
+    await tailing.settle()
+    quiet = await tailing.read()
+    assert quiet["lines"] == [] and quiet["cursor"] == f"1:{tailing.term}:0-0"
+
+    for number in range(1500):
+        tailing.capture.note(PROJECT, "builder", "w-1", f"call-{number}", "call.launched")
+    await tailing.settle()
+    found = await tailing.read(search="call-1499")
+    assert found["kept"] == 1500 and [each["call"] for each in found["lines"]] == ["call-1499"]
+    assert len((await tailing.read())["lines"]) == 1500
+
+    # The level changes under a follower that had seen nothing: it is told.
+    await tailing.on("l-2", "text")
+    changed = await tailing.read(cursor=quiet["cursor"])
+    assert changed["replaced"] is True and changed["session"]["revision"] == 2
+
+
+async def test_what_was_lost_is_said_once_redis_can_be_told_and_a_first_call_is_tailed(
+    tailing: Tailing,
+) -> None:
+    """S8-S1-1.10, S8-S1-1.7."""
+    await tailing.on("l-1", "activity")
+    # A worker that has just started, with the tail already on: ready before its first
+    # event, with no refresh loop having run.
+    fresh = tail.Capture(tailing.pool, tailing.broker, tailing.installation, (), clock=lambda: 5.0)
+    await fresh.ready(PROJECT)
+    fresh.observer(PROJECT, "qa", "w-9", "first-call")(Said("its first event"))
+    assert fresh._queue.qsize() == 1
+
+    await tailing.settle()
+    real, tailing.capture._broker = (
+        tailing.capture._broker,
+        redis.from_url("redis://127.0.0.1:1", decode_responses=True),
+    )
+    try:
+        tailing.see(Said("lost while Redis is away"))
+        await tailing.capture.publish_one()
+    finally:
+        await tailing.capture._broker.aclose()
+        tailing.capture._broker = real
+    assert tailing.capture._dropped == {(PROJECT, 1): 1}
+    tailing.see(Said("after it is back"))
+    await tailing.capture.publish_one()
+    assert kinds(await tailing.read()) == ["lines.dropped", "model.said"]
+    assert tailing.capture._dropped == {}

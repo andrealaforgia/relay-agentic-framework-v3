@@ -18,6 +18,9 @@ from typing import Any
 SECRET_NAME = re.compile(
     r"token|secret|password|passphrase|credential|auth|api_?key|private", re.IGNORECASE
 )
+# A variable of the environment is also a secret by a name with KEY as a word of it:
+# SIGNING_KEY, KEY_FILE. A member of a structure called `key` is too common a name to mask.
+_ENVIRONMENT_NAME = re.compile(r"(^|_)KEYS?($|_)", re.IGNORECASE)
 # Variables whose values are masked by name, whatever their names suggest.
 ALWAYS = ("RELAY_DASHBOARD_TOKEN", "RELAY_DATABASE_URL", "RELAY_REDIS_URL")
 # A known value shorter than this is not searched for: it would match by chance.
@@ -60,7 +63,8 @@ def known_secrets(environment: Mapping[str, str]) -> tuple[str, ...]:
     found = {
         value
         for name, value in environment.items()
-        if len(value) >= SHORTEST and (name in ALWAYS or SECRET_NAME.search(name))
+        if len(value) >= SHORTEST
+        and (name in ALWAYS or SECRET_NAME.search(name) or _ENVIRONMENT_NAME.search(name))
     }
     return tuple(sorted(found, key=len, reverse=True))
 
@@ -93,7 +97,10 @@ def redact(value: Any, secrets: tuple[str, ...] = ()) -> Any:
         return redact_text(value, secrets)
     if isinstance(value, Mapping):
         return {
-            str(name): (
+            # A name is text too: a known value used as one is masked like any other
+            # (S8-S1-1.1). What it names is masked whole where the name says it is a
+            # secret, whatever shape it has: a string, a list, a structure.
+            redact_text(str(name), secrets): (
                 "[redacted: value]"
                 if SECRET_NAME.search(str(name)) and member not in (None, "", [], {})
                 else redact(member, secrets)

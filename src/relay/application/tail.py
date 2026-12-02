@@ -10,6 +10,7 @@ session, hands it off without waiting, and can never change the call it watches.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable, Mapping
@@ -52,13 +53,20 @@ KNOWN_TOOLS = frozenset(
 )  # fmt: skip
 KNOWN_WINDOWS = frozenset({"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"})
 
+# Both scripts first ask whether this Redis is the installation's now, by the control
+# plane's mark and its term: an append to, or a close acknowledged on, a broker the
+# installation has left would be of the wrong Redis (S8-S1-1.2, S8-S1-1.5).
 _APPEND = """
+local mark = redis.call('GET', KEYS[3])
+if not mark or tonumber(mark) ~= tonumber(ARGV[4]) then return -1 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 redis.call('XADD', KEYS[1], 'MAXLEN', ARGV[1], '*', 'line', ARGV[3])
 redis.call('PEXPIREAT', KEYS[1], ARGV[2])
 return 1
 """
 _CLOSE = """
+local mark = redis.call('GET', KEYS[3])
+if not mark or tonumber(mark) ~= tonumber(ARGV[2]) then return -1 end
 redis.call('SET', KEYS[2], '1', 'PX', ARGV[1])
 redis.call('DEL', KEYS[1])
 return 1
@@ -175,13 +183,19 @@ async def close_what_is_owed(pool: Any, broker: Any, installation: str, term: in
         ).fetchall()
     closed = 0
     for each in owed:
-        await broker.eval(
+        done = await broker.eval(
             _CLOSE,
-            2,
+            3,
             stream_of(installation, each["project_id"], each["revision"]),
             closed_marker(installation, each["project_id"], each["revision"]),
+            f"{installation}:control",
             MARKED_FOR_MS,
+            term,
         )
+        if int(done) != 1:
+            # Not the installation's Redis at this term: nothing was deleted that Relay
+            # may say was, and the close stays owed to whoever reaches the right one.
+            continue
         async with pool.connection() as connection:
             await connection.execute(
                 "UPDATE capture_sessions SET closed_in_broker = %s "
@@ -255,18 +269,26 @@ def _known(name: str) -> str:
 
 
 def _within(value: Any, limit: int) -> int | None:
-    """The size of a value in characters, walked no further than `limit` allows; None if
-    it is larger. The work is bounded by the limit, whatever the value is (S8-2.4)."""
+    """The size of a value in bytes as text, walked no further than `limit` allows; None
+    if it is larger. The work done here, in a provider's callback, is bounded by the
+    limit whatever the value is: a string longer than the limit in characters is not
+    encoded, and a container wider than what is left is not walked (S8-2.4, S8-S1-1.4)."""
     seen, pending = 0, [value]
     while pending:
         each = pending.pop()
         if isinstance(each, str):
-            seen += len(each)
+            if len(each) > limit - seen:
+                return None
+            seen += len(each.encode("utf-8", "replace"))
         elif isinstance(each, Mapping):
+            if 2 * len(each) > limit - seen:
+                return None
             seen += 2 * len(each)
             pending.extend(each.keys())
             pending.extend(each.values())
         elif isinstance(each, list | tuple):
+            if len(each) > limit - seen:
+                return None
             seen += len(each)
             pending.extend(each)
         else:
@@ -279,6 +301,12 @@ def _within(value: Any, limit: int) -> int | None:
 def lines_of(value: Any, secrets: tuple[str, ...]) -> tuple[list[str], str | None]:
     """A value's text as lines, redacted whole and then split and cut; or no lines and why
     its text is omitted. Run off the loop a provider's deadline runs on."""
+    if isinstance(value, str) and value[:1] in "[{":
+        # A structure an adapter has already written out, as Claude's does a tool's
+        # structured result: read back, so that it is redacted as the structure it is
+        # and a member that names a secret is masked whole (S8-S1-1.1).
+        with contextlib.suppress(ValueError):
+            value = json.loads(value)
     try:
         shown = redact(value, secrets)
     except Unclassifiable as cannot:
@@ -314,7 +342,8 @@ class _View:
     ends_at_ms: int
     asked_at: float
     good_until: float
-    broker_is_ours: bool
+    # The installation's term when it was asked: what an append is fenced by.
+    term: int
 
 
 class Capture:
@@ -439,7 +468,6 @@ class Capture:
                         (projects,),
                     )
                 ).fetchall()
-            ours = await self._broker_is_ours(rows[0]["term"]) if rows else False
         except Exception:  # noqa: BLE001 - what it knew lapses by itself
             self.failures += 1
             return
@@ -450,53 +478,99 @@ class Capture:
                 continue  # something newer is already known
             self._asked[project_id] = asked_at
             row = found.get(project_id)
+            # What was lost under a session that is over is of nobody's tail now.
+            for key in [each for each in self._dropped if each[0] == project_id]:
+                if row is None or not row["active"] or key[1] != row["revision"]:
+                    del self._dropped[key]
             if row is None or not row["active"]:
                 self._views[project_id] = None
                 continue
             good_until = asked_at + min(GOOD_FOR, float(row["remaining"]))
             self._views[project_id] = (
-                _View(row["revision"], row["level"], row["ends_at_ms"], asked_at, good_until, ours)
+                _View(
+                    row["revision"],
+                    row["level"],
+                    row["ends_at_ms"],
+                    asked_at,
+                    good_until,
+                    int(row["term"]),
+                )
                 if now < good_until
                 else None
             )
 
-    async def _broker_is_ours(self, term: int) -> bool:
-        marked = await asyncio.wait_for(self._broker.get(f"{self._installation}:control"), 2.0)
-        return marked is not None and int(marked) >= int(term)
+    async def ready(self, project_id: str, patience: float = 2.0) -> None:
+        """Before a call is watched: learn of the project's session if it has not been
+        asked about yet, so that the first call of a worker that has just started is
+        tailed from its first event (S8-S1-1.7). Bounded, and never raises."""
+        if project_id in self._asked:
+            return
+        self._views.setdefault(project_id, None)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.refresh(), patience)
+
+    async def _append(self, project_id: str, revision: int, line: dict[str, Any]) -> bool:
+        """One line, if this worker's permission still stands at this moment: asked again
+        before each, since a value of many lines outlives the check made before it was
+        redacted (S8-S1-1.5). Fenced in Redis by the session's closed marker and by the
+        installation's term."""
+        view = self._view(project_id)
+        if view is None or view.revision != revision:
+            return False
+        done = await asyncio.wait_for(
+            self._broker.eval(
+                _APPEND, 3,
+                stream_of(self._installation, project_id, revision),
+                closed_marker(self._installation, project_id, revision),
+                f"{self._installation}:control",
+                KEPT, view.ends_at_ms, json.dumps(line, ensure_ascii=False), view.term,
+            ),
+            2.0,
+        )  # fmt: skip
+        return int(done) == 1
 
     async def publish_one(self) -> None:
-        """Take one handed-off line, and publish it if its session is still the one this
-        worker knows of. Redaction is done in a thread; a failure loses this line only."""
+        """Take one handed-off line and publish it. Redaction is done in a thread; a
+        failure loses this line only, and is counted for its session."""
         project_id, revision, base, value, size = await self._queue.get()
+        more = 0
+        key = (project_id, revision)
         try:
-            view = self._view(project_id)
-            if view is None or view.revision != revision or not view.broker_is_ours:
+            if self._view(project_id) is None:
                 return
             lines = [base]
             if value is not None:
                 texts, omitted = await asyncio.to_thread(lines_of, value, self._secrets)
+                # What redaction made of it is retained too, until it is published: it
+                # is charged to the same budget, and not kept if that would pass it
+                # (S8-S1-1.4).
+                more = sum(len(each.encode("utf-8", "replace")) + 256 for each in texts)
+                if self._held + more > BUDGET:
+                    more, texts, omitted = 0, [], "text omitted: the tail was holding too much"
+                self._held += more
                 if omitted:
                     base["note"] = omitted
                 lines = [base] + [
                     {**base, "kind": f"{base['kind']}.text", "text": each} for each in texts
                 ]
-            lost = self._dropped.pop((project_id, revision), 0)
-            if lost:
-                lines.insert(0, {**base, "kind": "lines.dropped", "count": lost})
-            stream = stream_of(self._installation, project_id, revision)
-            marker = closed_marker(self._installation, project_id, revision)
+            lost = self._dropped.get(key, 0)
+            # Said first, and forgotten only once Redis has it (S8-S1-1.10).
+            if lost and await self._append(
+                project_id, revision, {**base, "kind": "lines.dropped", "count": lost}
+            ):
+                self._dropped[key] = self._dropped.get(key, 0) - lost
+                if self._dropped[key] <= 0:
+                    del self._dropped[key]
             for line in lines:
-                await asyncio.wait_for(
-                    self._broker.eval(
-                        _APPEND, 2, stream, marker, KEPT, view.ends_at_ms,
-                        json.dumps(line, ensure_ascii=False),
-                    ),
-                    2.0,
-                )  # fmt: skip
+                if not await self._append(project_id, revision, line):
+                    break
         except Exception:  # noqa: BLE001
             self.failures += 1
+            # Lost to this session's tail: counted for it, and said when it can be.
+            if self._view(project_id) is not None:
+                self._dropped[key] = self._dropped.get(key, 0) + 1
         finally:
-            self._held -= size
+            self._held -= size + more
 
     async def run(self, stop: asyncio.Event) -> None:
         """Until told to stop: refresh, and publish what is handed off."""
@@ -565,7 +639,7 @@ async def read(
         return {**said, "state": "off", "cursor": None}
     try:
         marked = await asyncio.wait_for(broker.get(f"{installation}:control"), WAIT)
-        if marked is None or int(marked) < term:
+        if marked is None or int(marked) != term:
             return {
                 **said,
                 "state": "unreadable",
@@ -587,10 +661,37 @@ async def read(
             oldest = await asyncio.wait_for(broker.xrange(stream, count=1), WAIT)
             if oldest and _later(oldest[0][0], after[1:]):
                 said["replaced"], after = True, "-"
-        entries = await asyncio.wait_for(
-            broker.xrange(stream, min=after, max="+", count=1000), WAIT
-        )
+        # All that is kept after the cursor, a page at a time, to its end: a search or
+        # an export is of the whole of it, and not of its first page (S8-S1-1.3). The
+        # stream keeps at most KEPT lines.
+        entries: list[Any] = []
+        while len(entries) < KEPT + 1000:
+            page = await asyncio.wait_for(
+                broker.xrange(stream, min=after, max="+", count=1000), WAIT
+            )
+            entries.extend(page)
+            if len(page) < 1000:
+                break
+            after = "(" + page[-1][0]
         kept = await asyncio.wait_for(broker.xlen(stream), WAIT)
+        # Asked again after Redis was read: this is when the batch is authorised. If the
+        # session or the installation's term changed meanwhile, what was read may be of
+        # a session that is over or a Redis the installation has left, and none of it is
+        # returned (S8-3.4, S8-S1-1.6).
+        async with pool.connection() as connection:
+            again = await latest(connection, project_id)
+            row = await (await connection.execute("SELECT term FROM installation")).fetchone()
+        if (
+            again is None
+            or again["standing"] != "active"
+            or again["revision"] != session["revision"]
+            or (int(row["term"]) if row else 0) != term
+        ):
+            return {
+                **said,
+                "state": "unreadable",
+                "why": "the tail or the control plane changed while it was being read: ask again",
+            }
     except Exception as failed:  # noqa: BLE001
         return {
             **said,
@@ -609,7 +710,11 @@ async def read(
         **said,
         "state": "on",
         "lines": lines,
-        "cursor": mine + entries[-1][0] if entries else (cursor if not said["replaced"] else None),
+        # Of this stream even before its first entry, so that a quiet follower is told
+        # when the session under it changes (S8-S1-1.8).
+        "cursor": mine + entries[-1][0]
+        if entries
+        else (cursor if cursor is not None and not said["replaced"] else mine + "0-0"),
         "kept": kept,
     }
 

@@ -470,7 +470,8 @@ async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision
             )
             + "\nWho can read it, until it ends: anyone who can run `relay logs` against "
             "this installation, and anyone who can open this project's dashboard, a "
-            "published one included.\n\n"
+            "published one included. What they have been shown, or have exported, stays "
+            "with them after it ends.\n\n"
             "It ends by itself. A call already running takes up to ten seconds to notice. "
             "A provider's error output and a worker's own diagnostics are never in it.\n"
             + (
@@ -1018,7 +1019,15 @@ async def receipt_on_record(
         )
     if verb == "logs":
         action = "logs_off" if text == "off" else "logs_on"
-        same_words = action == "logs_off" or text == f"on|{said.get('level')}|{said.get('minutes')}"
+        # The same level, and the same number of minutes however it was typed (S8-S1-1.9).
+        typed_as = (text or "").split("|")
+        same_words = action == "logs_off" or (
+            len(typed_as) == 3
+            and typed_as[1] == said.get("level")
+            and typed_as[2].strip().isdigit()
+            and str(said.get("minutes", "")).isdigit()
+            and int(typed_as[2]) == int(said["minutes"])
+        )
     if row["action"] != action or not same_target or not same_words:
         raise CannotDecide(
             f"request {request_id} is a request for something else: a request's identity is "

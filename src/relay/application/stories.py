@@ -3003,8 +3003,9 @@ async def set_logs(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
         elif action.action == "logs_off":
             off = await tail.disable(connection, project_id, action.principal.identity)
             receipt = (
-                Receipt("effective", "the tail is off: nothing more is captured, and no "
-                        "command or dashboard of this installation returns its lines")
+                Receipt("effective", "the tail is off: no command or dashboard of this "
+                        "installation returns its lines from now; workers stop collecting "
+                        "within ten seconds; and lines already delivered stay delivered")
                 if off
                 else Receipt("stale", "nothing changed: no tail was on")
             )  # fmt: skip
