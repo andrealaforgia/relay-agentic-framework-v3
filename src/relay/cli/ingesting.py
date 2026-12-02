@@ -470,11 +470,19 @@ async def _discover(
         recovered = await calls.recover(pool, project, packages, only)
         applied = await calls.runs_of(pool, recovered["applied"])
         recovered["claims_file"] = await _publish_claims(pool, applied)
+        unusable = await calls.reasons_of(pool, recovered["unusable"])
+        finished: dict[str, Any] = {**recovered, "unusable_because": unusable}
         if not asked.json:
             print(
-                f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['uncertain'])} "
-                f"call(s) found abandoned, {len(recovered['removed'])} package(s) removed"
+                f"{len(recovered['applied'])} reply(ies) applied, {len(recovered['unusable'])} "
+                f"that could not be applied, {len(recovered['uncertain'])} call(s) found "
+                f"abandoned, {len(recovered['removed'])} package(s) removed"
             )
+            for call, why in unusable.items():
+                print(
+                    _line("", f"relay: call {call} was paid for and gave nothing usable: {why}"),
+                    file=sys.stderr,
+                )
             for note in recovered["claims_file"]:
                 print(f"relay: warning: {note}", file=sys.stderr)
             for each in recovered["still_running"]:
@@ -482,7 +490,9 @@ async def _discover(
                     f"relay: warning: a provider could not be seen to end: call {each}",
                     file=sys.stderr,
                 )
-        return ended(0, "finished", None, recovered=recovered)
+        # A paid call that gave nothing usable is not a success, here as in the command
+        # that made it (I-3-B3.9).
+        return ended(4 if recovered["unusable"] else 0, "finished", None, recovered=finished)
     # One executable, found once: the one whose runtime is asked about, the one a pass
     # is required for, and the one that is launched (I-3-B1.4).
     binary = resolved(str(relay.settings.get("cli", "claude")))
@@ -569,13 +579,24 @@ async def _publish_claims(pool: Pool, run_ids: list[str]) -> list[str]:
     whose claims are recorded whatever becomes of the file."""
     notes = []
     for identity in dict.fromkeys(run_ids):
-        whole = await runs.read(pool, identity)
+        try:
+            whole = await runs.read(pool, identity)
+        except Exception as cannot:  # noqa: BLE001 - the same: what was applied stays applied
+            notes.append(
+                f"claims.md of run {identity} was not written ({type(cannot).__name__}). The "
+                f"claims are recorded: `relay ingest claims publish --run {identity}` writes them"
+            )
+            continue
         if whole is None or whole["claims_revision"] == 0:
             continue
         try:
             note = (await _write_claims(pool, whole))["note"]
-        except (runs.Refused, OSError) as cannot:
-            note = f"claims.md of run {identity} was not written: {cannot}"
+        except Exception as cannot:  # noqa: BLE001 - whatever it was, the claims are recorded
+            note = (
+                f"claims.md of run {identity} was not written ({type(cannot).__name__}: "
+                f"{cannot}). The claims are recorded: `relay ingest claims publish --run "
+                f"{identity}` writes them"
+            )
         if note:
             notes.append(note)
     return notes

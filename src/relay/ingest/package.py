@@ -55,6 +55,8 @@ class Given:
     digest: str
     redacted: bool
     data: bytes = field(repr=False)
+    # Whether it is a working version the run kept, and not the commit's.
+    working: bool = False
 
 
 @dataclass
@@ -166,6 +168,11 @@ async def assemble(
         if isinstance(had, str):
             package.left_out.append((path, UNAVAILABLE))
             continue
+        if b"\0" in had:
+            # The inventory looked at a file's first bytes. Here the whole of it is in
+            # hand, and a NUL anywhere in it is a binary file (I-3-B3.5).
+            package.left_out.append((path, NOT_TEXT))
+            continue
         try:
             text = had.decode("utf-8")
         except UnicodeDecodeError:
@@ -186,7 +193,14 @@ async def assemble(
             continue
         size += len(data)
         package.files.append(
-            Given(path, row["content"], hashlib.sha256(data).hexdigest(), masked != text, data)
+            Given(
+                path,
+                row["content"],
+                hashlib.sha256(data).hexdigest(),
+                masked != text,
+                data,
+                row["version"] == inventory.WORKING,
+            )
         )
     package.left_out.sort(key=lambda each: os.fsencode(each[0]))
     return package

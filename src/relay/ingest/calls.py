@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import os
 import posixpath
 import signal
@@ -24,7 +25,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,6 +35,7 @@ from relay.application import budgets
 from relay.application.boundaries import Boundaries
 from relay.application.closure import lock_gate
 from relay.application.invocations import use_of
+from relay.application.usage import _room_for
 from relay.domain.schema import problem_with
 from relay.ingest import approvals, claims, package, runs
 from relay.ingest.runs import Refused
@@ -176,6 +178,7 @@ def briefing_of(run: dict[str, Any], made: package.Package) -> str:
     is told reasons and counts; and not the scope that was asked for, which may name
     something that was left out (I-3.5, I-3-B1.1)."""
     left = made.counts()
+    working = sum(each.working for each in made.files)
     said = [
         (
             "You are asked to describe the architecture of a software project, from the files "
@@ -186,6 +189,13 @@ def briefing_of(run: dict[str, Any], made: package.Package) -> str:
             f"The files are a selection from commit {run['commit_hash']} of the project: "
             f"{len(made.files)} of them. Some text in them has been replaced by "
             "`[redacted: ...]`: do not guess at what was there."
+            + (
+                f" {working} of them are not as that commit has them: they are uncommitted "
+                "working versions, as they were when the project was inventoried, and may be of "
+                "files the commit does not have."
+                if working
+                else ""
+            )
         ),
         "",
         "Not everything of the project is here. Left out: "
@@ -259,6 +269,9 @@ def _kept(value: Any) -> Any:
     a claim that held such a character is refused, not altered (I-3-B1.6)."""
     if isinstance(value, str):
         return claims._storable(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        # A number too large to be one, or not a number: said as text (I-3-B3.6).
+        return repr(value)
     if isinstance(value, dict):
         return {_kept(key): _kept(each) for key, each in value.items()}
     if isinstance(value, list | tuple):
@@ -282,31 +295,6 @@ def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
 
 def _key(call: uuid.UUID) -> str:
     return f"relay ingest call {call}"
-
-
-def _observed(process: int) -> tuple[str, float | None]:
-    """What can be said of a process now. `gone`: the operating system has none of that
-    number. `there`, with when it started. `unknown`: it could not be asked, or its
-    answer could not be read. Not being able to look is not the process being gone
-    (I-3-B2.2)."""
-    try:
-        said = subprocess.run(
-            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(process)],
-            env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
-            capture_output=True, text=True, timeout=5, check=False,
-        )  # fmt: skip
-    except OSError, subprocess.TimeoutExpired:
-        return "unknown", None
-    words = said.stdout.split()
-    if not words:
-        return ("gone", None) if said.returncode == 1 else ("unknown", None)
-    if words[0].startswith("Z"):
-        # Ended, and not yet collected by whoever started it: it runs nothing.
-        return "gone", None
-    try:
-        return "there", time.mktime(time.strptime(" ".join(words[1:]), "%a %b %d %H:%M:%S %Y"))
-    except ValueError:
-        return "unknown", None
 
 
 async def _held(pool: Pool, call: uuid.UUID) -> bool:
@@ -338,40 +326,105 @@ def _process_record(packages: Path, call: uuid.UUID) -> dict[str, Any] | None:
     return said if isinstance(said, dict) else None
 
 
-async def _end_what_outlived_it(call: Mapping[str, Any]) -> str:
-    """End the provider of a call whose owner is gone, if it is still there and is that
-    very process: of that group, on this host, and started no later than its launch was
-    written down. A process of that number that started after is someone else's, and is
-    left.
+def _processes() -> list[tuple[int, int, str, float, str]] | None:
+    """Every process this user can see, as (process, group, state, when it started,
+    command). None if the system could not be asked, or its answer could not be read:
+    not being able to look is never taken for there being nothing (I-3-B2.2)."""
+    try:
+        said = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,pgid=,stat=,lstart=,command="],
+            env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
+            capture_output=True, text=True, timeout=10, check=False,
+        )  # fmt: skip
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if said.returncode != 0:
+        return None
+    found = []
+    for line in said.stdout.splitlines():
+        words = line.split(None, 8)
+        if len(words) < 8:
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(words[3:8]), "%a %b %d %H:%M:%S %Y"))
+            found.append(
+                (
+                    int(words[0]),
+                    int(words[1]),
+                    words[2],
+                    started,
+                    words[8] if len(words) > 8 else "",
+                )
+            )
+        except ValueError:
+            return None
+    return found
 
-    `gone`: it is not there, or was ended and seen to go. `alive`: it could not be seen
-    to end. `elsewhere`: it is on another host, where this one cannot look. `unknown`:
-    this host could not look, or the record does not say enough to know the process by.
-    Only `gone` settles what is owed (I-3-R3.2, I-3-B1.3, I-3-B2.2)."""
-    group, noted = call["process_group"], call["process_started"]
-    if group is None:
-        return "gone"  # no provider is known of
+
+def _noted(written: Any) -> float | None:
+    """When a launch was written down, from either form a record has had: the time the
+    record was written, or, as migration 0059 had it, the start of the provider as the
+    system printed it. None if it is neither."""
+    try:
+        return float(written)
+    except TypeError, ValueError:
+        pass
+    try:
+        # To the second, as it was printed: the provider started within that second.
+        return (
+            time.mktime(time.strptime(" ".join(str(written).split()), "%a %b %d %H:%M:%S %Y")) + 1
+        )
+    except ValueError:
+        return None
+
+
+def _of_the_call(
+    processes: list[tuple[int, int, str, float, str]], call: Mapping[str, Any]
+) -> set[int]:
+    """The process groups that are a call's provider, alive now: the group its caller
+    recorded, where a member of it started no later than the record; and any process
+    launched with the call's identity as its session, which a provider is, recorded or
+    not. A group is its members, not its leader: one whose leader has gone and whose
+    child runs on is still there (I-3-B3.1, I-3-B3.2)."""
+    alive = [each for each in processes if not each[2].startswith("Z")]
+    groups: set[int] = set()
+    recorded, noted = call.get("process_group"), _noted(call.get("process_started"))
+    if (
+        recorded is not None
+        and noted is not None
+        and any(group == recorded and started <= noted for _, group, _, started, _ in alive)
+    ):
+        groups.add(recorded)
+    if call.get("call_id") is not None:
+        marker = f"--session-id {call['call_id']}"
+        groups |= {group for _, group, _, _, command in alive if marker in command}
+    return groups
+
+
+async def _end_what_outlived_it(call: Mapping[str, Any]) -> str:
+    """End what is left of a call's provider, on this host. `gone`: nothing of it is
+    there, or it was ended and seen to go. `alive`: it could not be seen to end.
+    `elsewhere`: the call was made on another host, where this one cannot look.
+    `unknown`: this host could not look, or the record does not say enough to know the
+    provider by. Only `gone` settles what is owed (I-3-R3.2, I-3-B1.3, I-3-B2.2)."""
     host = call.get("process_host")
     if host is None:
         return "unknown"
     if host != HOST:
         return "elsewhere"
-    try:
-        written_down = float(noted)
-    except TypeError, ValueError:
+    if call.get("process_group") is not None and _noted(call.get("process_started")) is None:
         return "unknown"
     waited = 0.0
-    ended = False
     while waited <= GONE_WITHIN:
-        state, started = await asyncio.to_thread(_observed, group)
-        if state == "unknown":
+        processes = await asyncio.to_thread(_processes)
+        if processes is None:
             return "unknown"
-        if state == "gone" or (started is not None and started > written_down + 2):
+        groups = _of_the_call(processes, call)
+        if not groups:
             return "gone"
-        if not ended:
+        for group in groups:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(group, signal.SIGKILL)
-            ended = True
         await asyncio.sleep(0.2)
         waited += 0.2
     return "alive"
@@ -406,23 +459,28 @@ async def recover(
         if call["state"] == "intended" and await _held(pool, identity):
             live.add(str(identity))
             continue
+        if call["provider_ended_at"] is not None and call["state"] != "intended":
+            continue  # nothing is owed for it
         about = dict(call)
         if about["process_group"] is None:
             # Its caller may have died before the database heard which process it was.
-            about.update(_process_record(packages, identity) or {})
-        if about["process_group"] is None and call["state"] != "intended":
-            continue
-        owed = about["process_group"] is not None and call["provider_ended_at"] is None
-        how = await _end_what_outlived_it(about) if owed else "gone"
+            # What it wrote beside its package says; where it wrote nothing, a provider
+            # is still known by the identity it was launched with.
+            noted = _process_record(packages, identity) or {}
+            about.update({name: noted[name] for name in ("process_group", "process_started")
+                          if noted.get(name) is not None})  # fmt: skip
+        owed = True
+        how = await _end_what_outlived_it(about)
         async with pool.connection() as connection, connection.transaction():
             if owed:
                 await connection.execute(
                     "UPDATE ingest_calls SET process_group = %s, process_started = %s, "
-                    "process_host = %s, provider_ended_at = CASE WHEN %s THEN clock_timestamp() "
+                    "provider_ended_at = CASE WHEN %s THEN clock_timestamp() END, "
                     # A process was recorded for it: it was launched (I-3-B2.6).
-                    "END, launched_at = coalesce(launched_at, started_at) WHERE call_id = %s",
-                    (about["process_group"], about["process_started"], about.get("process_host"),
-                     how == "gone", identity),
+                    "launched_at = CASE WHEN %s THEN coalesce(launched_at, started_at) "
+                    "ELSE launched_at END WHERE call_id = %s",
+                    (about["process_group"], about["process_started"], how == "gone",
+                     about["process_group"] is not None, identity),
                 )  # fmt: skip
             if how != "gone":
                 # Not established: said, and looked for again by the next recovery.
@@ -501,15 +559,22 @@ async def spent_by(connection: Connection, run: uuid.UUID) -> tuple[Decimal, int
         )
     ).fetchall()
     known, unknown = Decimal(0), 0
-    for each in rows:
-        cost = budgets.use_of(
-            each["usage"], each["provider_cost_usd"], each["estimated_cost_usd"],
-            never_started=each["state"] == "not_started",
-        ).cost_usd  # fmt: skip
-        if cost is None:
-            unknown += 1
-        else:
-            known += cost
+    with localcontext() as context:
+        # Wide enough for every digit of every amount and of their sum: nothing is
+        # rounded, as the account of usage rounds nothing (I-3-B3.7).
+        context.prec = _room_for(
+            [each["provider_cost_usd"] for each in rows]
+            + [each["estimated_cost_usd"] for each in rows]
+        )
+        for each in rows:
+            cost = budgets.use_of(
+                each["usage"], each["provider_cost_usd"], each["estimated_cost_usd"],
+                never_started=each["state"] == "not_started",
+            ).cost_usd  # fmt: skip
+            if cost is None:
+                unknown += 1
+            else:
+                known += cost
     return known, unknown
 
 
@@ -576,7 +641,10 @@ async def discover(
         return {**await account_of(pool, finished), **outcome, "call": str(finished),
                 "recovered": recovered, "resumed": True}  # fmt: skip
     run_id = str(found["run_id"])
-    asked = tuple(sorted({_selector(each) for each in scopes} - {"."}))
+    selectors = {_selector(each) for each in scopes}
+    # Scopes are a union, and `.` is everything the run has: with it, nothing narrows
+    # (I-3-B3.10).
+    asked = () if "." in selectors else tuple(sorted(selectors))
     async with pool.connection() as connection:
         approval = await approvals.latest(connection, project, PROVIDER)
         if approval is None or not approval["in_force"]:
@@ -702,6 +770,27 @@ async def _admit(
                 (run["run_id"],),
             )
         ).fetchone()
+        owed = await (
+            await connection.execute(
+                "SELECT call_id, process_host FROM ingest_calls WHERE run_id = %s "
+                "AND state <> 'intended' AND provider_ended_at IS NULL ORDER BY started_at LIMIT 1",
+                (run["run_id"],),
+            )
+        ).fetchone()
+        if owed is not None:
+            # An earlier call's provider may still be working. Until its end is
+            # established, the run has one provider at most (I-3-B3.3).
+            raise Refused(
+                f"the provider of an earlier call of run {run['run_id']} ({owed['call_id']}) "
+                "may still be running"
+                + (
+                    f", on {owed['process_host']}"
+                    if owed["process_host"] not in (None, HOST)
+                    else ""
+                )
+                + ": nothing was launched and nothing charged. `relay ingest discover "
+                "--finish`, on the host it was made on, looks for it again"
+            )
         if under_way is not None:
             # One live call a run. Its owner is there, or recovery would have taken it.
             raise Refused(
@@ -712,8 +801,9 @@ async def _admit(
         await connection.execute(
             "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
             "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
-            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, process_host, "
+            "gives_up_at) VALUES "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
             "clock_timestamp() + make_interval(secs => %s))",
             (
                 call, run["run_id"], project, STAGE, ROLE, token, Jsonb(list(asked)), PROVIDER,
@@ -722,7 +812,7 @@ async def _admit(
                        "effective_agent_sha256": effective_agent_sha256(means.definition, bounds.tools)}),
                 approval["revision"], passed, boundary, policy,
                 hashlib.sha256(briefing.encode()).hexdigest(), made.digest,
-                made.size + len(briefing.encode()), means.timeout + 120,
+                made.size + len(briefing.encode()), HOST, means.timeout + 120,
             ),
         )  # fmt: skip
         async with connection.cursor() as cursor:
@@ -767,6 +857,7 @@ async def _mine(owning: Any, pool: Pool, call: uuid.UUID, token: uuid.UUID) -> b
 async def _end(
     pool: Pool, means: Means, call: uuid.UUID, token: uuid.UUID, state: str, *,
     reason: str | None = None, result: ProviderResult | None = None, reply: Any = None,
+    launched: bool = False,
 ) -> bool:  # fmt: skip
     """Record how the call ended: once, and only by the caller that holds its token. Its
     use is settled here, on the project's budget, where its end is known."""
@@ -799,8 +890,8 @@ async def _end(
                     Jsonb(_kept(usage)) if usage is not None else None, provider_cost, estimated,
                     means.prices.version if estimated is not None else None,
                     Jsonb(_kept(terminal.envelope)) if terminal is not None else None,
-                    result is not None,
-                    result is not None and state != "not_started",
+                    True,
+                    launched,
                     call, token,
                 ),
             )
@@ -903,15 +994,18 @@ async def _carry_out(
                     await calling
                 return {
                     "state": "uncertain",
-                    "launched": True,
+                    # Only if a provider was in fact launched with the package: the
+                    # adapter asks the client what it is first, and may be cut short
+                    # there (I-3-B3.4).
+                    "launched": bool(noting),
                     "reason": "ownership of the call was lost while it ran",
                 }
         try:
             result = calling.result()
         except Exception as raised:  # noqa: BLE001 - whatever it was, nobody knows how the call ended
             why = f"the provider could not be asked, or its answer could not be had: {raised!r}"
-            await _end(pool, means, call, token, "uncertain", reason=why)
-            return {"state": "uncertain", "reason": why}
+            await _end(pool, means, call, token, "uncertain", reason=why, launched=bool(noting))
+            return {"state": "uncertain", "reason": why, "launched": bool(noting)}
         for each in noting:
             with contextlib.suppress(Exception):
                 await each
@@ -932,14 +1026,16 @@ async def _carry_out(
         else:
             state, reason = "gave_nothing", result.unusable or result.reason or result.outcome.value
         kept = _reply_to_keep(reply) if state == "returned" and reply is not None else None
+        was_launched = bool(noting) or result.outcome is not Outcome.NOT_STARTED
         if not await _end(
-            pool, means, call, token, state, reason=reason, result=result, reply=kept
-        ):
+            pool, means, call, token, state, reason=reason, result=result, reply=kept,
+            launched=was_launched,
+        ):  # fmt: skip
             return {
                 "state": "uncertain",
                 "reason": "the call was taken by recovery before it ended",
             }
-        return {"state": state, "reason": reason, "launched": state != "not_started"}
+        return {"state": state, "reason": reason, "launched": was_launched}
     finally:
         if written is not None:
             await asyncio.to_thread(written.remove)
@@ -1036,6 +1132,20 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             (uuid.UUID(receipt["proposal"]), call),
         )
     return {"state": "applied", "reason": None, "receipt": receipt}
+
+
+async def reasons_of(pool: Pool, calls: list[str]) -> dict[str, str]:
+    """Why each of these calls ended as it did, as recorded."""
+    if not calls:
+        return {}
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT call_id, reason FROM ingest_calls WHERE call_id = ANY(%s)",
+                ([uuid.UUID(each) for each in calls],),
+            )
+        ).fetchall()
+    return {str(each["call_id"]): each["reason"] or "" for each in rows}
 
 
 async def runs_of(pool: Pool, calls: list[str]) -> list[str]:

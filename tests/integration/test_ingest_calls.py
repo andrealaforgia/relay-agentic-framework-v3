@@ -71,6 +71,8 @@ class StandIn:
         self.waiting = asyncio.Event()
         self.cancelled = False
         self.spawn = False
+        # Held while the client is still being asked what it is: nothing launched yet.
+        self.before_launch = False
         self.spawned: list[subprocess.Popen[bytes]] = []
 
     async def invoke(self, request: Request, *, on_start: Any = None, **_: Any) -> ProviderResult:
@@ -79,6 +81,13 @@ class StandIn:
             each.relative_to(request.workdir).as_posix(): each.read_bytes()
             for each in sorted(request.workdir.rglob("*")) if each.is_file()
         })  # fmt: skip
+        if self.before_launch and self.hold is not None:
+            self.waiting.set()
+            try:
+                await self.hold.wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
         group = 424242
         if self.spawn:
             # A real process, in a group of its own, as the adapter's is.
@@ -657,7 +666,7 @@ async def test_a_call_is_counted_once_in_every_account_and_draws_on_the_projects
 
 
 async def test_the_discover_command_refuses_before_it_reaches_a_provider(
-    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path, means: calls.Means
 ) -> None:
     """The command, in a project as `relay init` makes one. Nothing here reaches a
     provider: each refusal is before one could be called (D-20)."""
@@ -715,6 +724,30 @@ async def test_the_discover_command_refuses_before_it_reaches_a_provider(
     assert await count(database, "ingest_calls") == 0
     status = with_no_terminal(["ingest", "status"], shell, root).printed
     assert "calls admitted: 0" in status
+
+    # A reply that was paid for and can be no proposal, finished by the command: named,
+    # with why, and not reported as a success (I-3-B3.9).
+    async with database.connection() as connection, connection.transaction():
+        await approvals.set_limit(connection, "shop", identity, "2", "keep", "product-owner")
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    twice = StandIn(replying(claim("same"), claim("same")))
+    with pytest.raises(Killed):
+        await calls.discover(database, twice, means, project="shop", run=identity, hold=dies)
+    finished = with_no_terminal(["ingest", "discover", "--finish"], shell, root)
+    assert finished.code == 4, finished.printed
+    assert "1 that could not be applied" in finished.printed
+    assert (
+        "was paid for and gave nothing usable: its reply cannot be a proposal" in finished.printed
+    )
+    again = with_no_terminal(["ingest", "discover", "--finish", "--json"], shell, root)
+    assert again.code == 0 and json.loads(again.out)["recovered"]["unusable"] == []
 
 
 async def test_what_is_asked_again_at_admission_besides_the_approvals_revision(
@@ -1110,7 +1143,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
     assert row["provider_ended_at"] is not None and row["process_host"] == calls.HOST
     assert list(means.packages.iterdir()) == []
     # A provider on another host is not this host's to end: said, and owed.
-    elsewhere = {"process_group": 1, "process_started": "x", "process_host": "another-host"}
+    elsewhere = {"process_group": 999999, "process_started": "x", "process_host": "another-host"}
     assert await calls._end_what_outlived_it(elsewhere) == "elsewhere"
 
     # B1.7: finishing one run leaves another's reply as it is.
@@ -1219,10 +1252,11 @@ async def intended(database: AsyncConnectionPool, project: str, identity: str) -
         await connection.execute(
             "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
             "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
-            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at) VALUES "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, "
+            "process_host) VALUES "
             "(%s, %s, %s, 'architecture', 'archaeologist', %s, '[]', 'claude', 'm', '{}', 1, %s, "
-            "'d', 'p', 'b', 'k', 1, clock_timestamp() + interval '1 hour')",
-            (call, uuid.UUID(identity), project, uuid.uuid7(), uuid.uuid7()),
+            "'d', 'p', 'b', 'k', 1, clock_timestamp() + interval '1 hour', %s)",
+            (call, uuid.UUID(identity), project, uuid.uuid7(), uuid.uuid7(), calls.HOST),
         )
     return call
 
@@ -1258,7 +1292,7 @@ async def test_a_provider_is_ended_only_on_what_is_known_and_only_by_its_own_pro
     assert (means.packages / f"{q_call}.lock").exists() and provider.poll() is None
 
     # Q's own finish cannot look, the first time: nothing is settled, and it is owed.
-    monkeypatch.setattr(calls, "_observed", lambda process: ("unknown", None))
+    monkeypatch.setattr(calls, "_processes", lambda: None)
     first = await calls.recover(database, "other", means.packages)
     monkeypatch.undo()
     assert first["uncertain"] == [str(q_call)] and first["still_running"] == [f"{q_call} (unknown)"]
@@ -1280,10 +1314,11 @@ async def test_a_provider_is_ended_only_on_what_is_known_and_only_by_its_own_pro
 
     # A record that does not say enough to know the process by, or says another host.
     for record, how in (
-        ({"process_group": 1, "process_started": repr(time.time()), "process_host": None}, "unknown"),
-        ({"process_group": 1, "process_started": "Wed Dec  2 21:31:06 2026", "process_host": calls.HOST}, "unknown"),
-        ({"process_group": 1, "process_started": repr(time.time()), "process_host": "another"}, "elsewhere"),
-        ({"process_group": None, "process_started": None, "process_host": None}, "gone"),
+        ({"process_group": 999999, "process_started": repr(time.time()), "process_host": None}, "unknown"),
+        ({"process_group": 999999, "process_started": "not a time at all", "process_host": calls.HOST}, "unknown"),
+        ({"process_group": 999999, "process_started": repr(time.time()), "process_host": "another"}, "elsewhere"),
+        ({"process_group": None, "process_started": None, "process_host": calls.HOST}, "gone"),
+        ({"process_group": 999999, "process_started": repr(time.time()), "process_host": calls.HOST}, "gone"),
     ):  # fmt: skip
         assert await calls._end_what_outlived_it(record) == how
     # A process of that number that started after the record was written is another's.
@@ -1415,3 +1450,206 @@ async def test_a_recovered_reply_is_the_commands_result_and_is_published(
         unsettled = await (await connection.execute(
             "SELECT count(*) AS n FROM budget_draws WHERE NOT settled")).fetchone()  # fmt: skip
     assert unsettled is not None and unsettled["n"] == 0
+
+
+EARLY = """
+import asyncio, os, signal, subprocess, sys, uuid
+from pathlib import Path
+from relay.ingest import calls
+from relay.persistence.database import open_pool
+from relay.providers.confinement import boundary_digest
+from relay.providers.definitions import AgentDefinition
+
+url, schema, packages, run, pid_file = sys.argv[1:6]
+
+class Passes:
+    async def authorising(self, connection, digest):
+        return uuid.uuid7()
+    async def holds(self, digest):
+        return True
+
+class DiesBeforeItSaysAnything:
+    async def invoke(self, request, *, on_start=None, **_):
+        # A provider is launched with its call's identity as its session, as the
+        # client is. The caller dies before it has written down, or told anyone,
+        # which process that is.
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(300)", "--session-id",
+             str(request.invocation_id)],
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        Path(pid_file).write_text(str(process.pid))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+async def stated(connection):
+    return "none, says the operator"
+
+async def main():
+    definition = AgentDefinition("alf-system-explorer", Path("/nowhere"), "0" * 64, None, False, "d", "p")
+    means = calls.Means(
+        packages=Path(packages), definition=definition, model="claude-sonnet-5-5", timeout=30.0,
+        runtime={"cli": "9.9.9 (stand-in)", "os": "test", "remote_policy": "none, says the operator"},
+        boundaries=Passes(), stated=stated, digest_of=boundary_digest,
+    )
+    async with open_pool(url, schema=schema) as pool:
+        await calls.discover(pool, DiesBeforeItSaysAnything(), means, project="shop", run=run)
+
+asyncio.run(main())
+"""
+
+
+def running(process: int) -> bool:
+    try:
+        os.kill(process, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def until_gone(process: int) -> bool:
+    for _ in range(150):
+        if not running(process):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def test_what_the_last_review_of_the_built_slice_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """I-3-B3.1 to B3.7 and B3.10."""
+    (shop / "late_nul.txt").write_bytes(b"text\n" * 20_000 + b"\x00 and then binary\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "a binary file whose first NUL is far in")
+    (shop / "fresh.py").write_text("FRESH = 1\n")
+    identity = await a_run(database, shell, shop, "--include-dirty")
+    await allowed(database, identity, with_uncommitted=True, calls_allowed=20)
+
+    # B3.5: a NUL anywhere makes a file binary, however far in it is.
+    # B3.10: `.` with another scope is the whole run; and working versions are said.
+    provider = StandIn(*(replying(claim(f"c{n}")) for n in range(4)))
+    whole = await calls.discover(
+        database, provider, means, project="shop", run=identity, scopes=(".", "billing")
+    )
+    assert whole["state"] == "applied" and whole["scopes"] == []
+    assert "late_nul.txt" not in provider.saw[0] and "web/app.ts" in provider.saw[0]
+    assert whole["left_out"][package.NOT_TEXT] >= 2
+    assert "fresh.py" in provider.saw[0]
+    assert "1 of them are not as that commit has them" in provider.requests[0].briefing
+    assert "fresh.py" not in provider.requests[0].briefing
+
+    # B3.1: the caller dies after launching and before recording anything at all.
+    pid_file, script = tmp_path / "provider.pid", tmp_path / "early.py"
+    script.write_text(EARLY)
+    died = subprocess.run(  # noqa: ASYNC221
+        [sys.executable, str(script), shell["RELAY_DATABASE_URL"], shell["RELAY_DATABASE_SCHEMA"],
+         str(means.packages), identity, str(pid_file)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=False,
+    )  # fmt: skip
+    assert died.returncode == -signal.SIGKILL, died.stderr.decode()[-600:]
+    unrecorded = int(pid_file.read_text())
+    row = (await call_rows(database))[-1]
+    assert running(unrecorded) and (row["state"], row["process_group"]) == ("intended", None)
+    lock = package.place_of(means.packages, str(row["call_id"]))[1]
+    assert lock.read_text() == ""  # nothing was written beside the package either
+
+    # B3.3: while Relay cannot look, the provider's end is owed and the run makes no call.
+    monkeypatch.setattr(calls, "_processes", lambda: None)
+    with pytest.raises(runs.Refused, match="may still be running"):
+        await calls.discover(database, provider, means, project="shop", run=identity)
+    monkeypatch.undo()
+    assert len(provider.requests) == 1 and running(unrecorded)
+    row = (await call_rows(database))[-1]
+    assert (row["state"], row["provider_ended_at"]) == ("uncertain", None)
+    # When it can look, it finds the provider by the identity it was launched with.
+    found = await calls.recover(database, "shop", means.packages)
+    assert found["still_running"] == [] and await until_gone(unrecorded)
+    assert (await call_rows(database))[-1]["provider_ended_at"] is not None
+    again = await calls.discover(database, provider, means, project="shop", run=identity)
+    assert again["state"] == "applied" and len(provider.requests) == 2
+
+    # B3.2: a group whose leader has gone and whose child runs on is still there.
+    child_file = tmp_path / "child.pid"
+    leader = subprocess.Popen(  # noqa: ASYNC220
+        ["sh", "-c", f"sleep 300 & echo $! > {child_file}; sleep 0.3"], start_new_session=True
+    )
+    leader.wait()
+    child = int(child_file.read_text())
+    record = {
+        "process_group": leader.pid,
+        "process_started": repr(time.time()),
+        "process_host": calls.HOST,
+    }
+    assert running(child) and await calls._end_what_outlived_it(record) == "gone"
+    assert await until_gone(child)
+    # A record as migration 0059 wrote one, with the start as the system printed it.
+    old = subprocess.Popen(["sleep", "300"], start_new_session=True)  # noqa: ASYNC220
+    printed = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime())
+    legacy = {"process_group": old.pid, "process_started": printed, "process_host": calls.HOST}
+    assert (
+        await calls._end_what_outlived_it(legacy) == "gone"
+        and old.wait(timeout=15) == -signal.SIGKILL
+    )
+    # A group of that number whose members all started after the record is another's.
+    bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)  # noqa: ASYNC220
+    earlier = {
+        "process_group": bystander.pid,
+        "process_started": repr(time.time() - 3600),
+        "process_host": calls.HOST,
+    }
+    assert await calls._end_what_outlived_it(earlier) == "gone" and bystander.poll() is None
+    bystander.kill()
+
+    # B3.4: ownership lost while the client is still being asked what it is: nothing
+    # was launched with the package, and nothing is said to have been supplied.
+    early = StandIn(replying(claim("never")))
+    early.hold, early.before_launch = asyncio.Event(), True
+    calling = asyncio.ensure_future(
+        calls.discover(database, early, means, project="shop", run=identity)
+    )
+    await asyncio.wait_for(early.waiting.wait(), 20)
+    async with database.connection() as connection:
+        await connection.execute(
+            "SELECT pg_terminate_backend(l.pid) FROM pg_locks l WHERE l.locktype = 'advisory' "
+            "AND l.granted AND l.pid <> pg_backend_pid()"
+        )
+    await calls.recover(database, "shop", means.packages)
+    lost = await asyncio.wait_for(calling, 20)
+    assert (lost["state"], lost["launched"], lost["files_supplied"]) == ("uncertain", False, 0)
+
+    # B3.6: a number in what a provider said that is no number PostgreSQL keeps.
+    recorded = Path(__file__).resolve().parents[1] / "fixtures" / "claude" / "success.jsonl"
+    envelope = next(
+        each
+        for each in map(json.loads, recorded.read_text().splitlines())
+        if each.get("type") == "result"
+    )
+    envelope |= {"duration_api_ms": float("inf"), "structured_output": {"claims": [claim("big")]}}
+    kept = await calls.discover(
+        database,
+        StandIn(ProviderResult(Outcome.RETURNED, Terminal(envelope))),
+        means,
+        project="shop",
+        run=identity,
+    )
+    assert (
+        kept["state"] == "applied"
+        and (await call_rows(database))[-1]["envelope"]["duration_api_ms"] == "inf"
+    )
+
+    # B3.7: a run's subtotal is exact, to the last digit.
+    rows = await call_rows(database)
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET provider_cost_usd = NULL, estimated_cost_usd = NULL, usage = NULL"
+        )
+        for call, cost in ((rows[0]["call_id"], "1e28"), (rows[-1]["call_id"], "1")):
+            await connection.execute(
+                "UPDATE ingest_calls SET provider_cost_usd = %s WHERE call_id = %s", (cost, call)
+            )
+        spent, _ = await calls.spent_by(connection, rows[0]["run_id"])
+    from decimal import Decimal
+
+    assert spent == Decimal(10000000000000000000000000001)

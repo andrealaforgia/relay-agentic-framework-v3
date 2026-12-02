@@ -349,7 +349,11 @@ async def test_a_worker_start_that_fails_leaves_no_lock_and_no_connection_checke
         assert [each for each in started if await is_alive(connection, each["worker_id"])] == []
     again = await WorkerSession.start(pool, "builder")
     calling.sessions.append(again)
-    assert pool.get_stats()["pool_available"] >= before - 1
+    # The pool makes a connection in place of the one that broke, a moment after it is
+    # given up: counted when that has had a few seconds to happen, not in the same instant.
+    async with asyncio.timeout(10):
+        while pool.get_stats()["pool_available"] < before - 1:
+            await asyncio.sleep(0.05)
 
 
 async def test_a_review_whose_try_is_taken_over_as_it_is_accepted_decides_nothing(
