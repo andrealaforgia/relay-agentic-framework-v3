@@ -658,11 +658,27 @@ async def test_the_discover_command_refuses_before_it_reaches_a_provider(
     from tests.integration.test_commands import init
     from tests.integration.test_enrolment import PASSPHRASE
 
+    # The Archaeologist's definition, where an installation looks for one: a home of the
+    # test's own, since what the host running this happens to have installed is not
+    # something a test may rest on.
+    agents = tmp_path / "home" / ".claude" / "agents"
+    agents.mkdir(parents=True)
+    definition = agents / "alf-system-explorer.md"
+    definition.write_text(
+        "---\nname: alf-system-explorer\ndescription: Explores a system.\n---\nYou explore.\n"
+    )
+    shell = {**shell, "HOME": str(tmp_path / "home")}
     root = make_repository(tmp_path).resolve()
     run(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
     run(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
     assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
     identity = await a_run(database, shell, root)
+    definition.rename(agents / "elsewhere.md")
+    missing = with_no_terminal(["ingest", "discover", "--json"], shell, root)
+    assert (
+        missing.code == 2 and "agent definition was not found" in json.loads(missing.out)["message"]
+    )
+    (agents / "elsewhere.md").rename(definition)
 
     none = with_no_terminal(["ingest", "discover", "--json"], shell, root)
     said = json.loads(none.out)
