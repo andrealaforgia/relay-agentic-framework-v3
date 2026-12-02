@@ -586,6 +586,11 @@ async def resume(pool: Pool, run: str, path: Path) -> Outcome:
         )
     was = found["state"]
     outcome = await publish(pool, run, root, identity)
+    from relay.ingest import claims
+
+    left = await claims.publish(pool, run, root, identity)
+    if left:
+        outcome.notes.append(left)
     outcome.summary = {"was": was, "commit": found["commit_hash"], "project": found["project_id"]}
     return outcome
 
@@ -666,6 +671,16 @@ async def forget(pool: Pool, run: str) -> dict[str, Any]:
             "UPDATE ingestion_runs SET forgotten_at = clock_timestamp() WHERE run_id = %s",
             (identity,),
         )
+        from relay.ingest import claims
+
+        # What the run's claims show has changed: their citations of working files can
+        # no longer be checked again (I-2-R2.4).
+        revision = await claims.forgotten(connection, identity)
+        if revision is not None:
+            await append_event(
+                connection, row["project_id"], "ingest.claims_availability_changed",
+                subject_id=run, payload={"run": run, "claims_revision": revision},
+            )  # fmt: skip
         await append_event(
             connection, row["project_id"], "ingest.forgotten", subject_id=run,
             payload={"run": run, "files": len(gone), "contents_removed": len(removed)},

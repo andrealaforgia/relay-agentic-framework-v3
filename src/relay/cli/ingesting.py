@@ -2,6 +2,12 @@
 
     relay ingest [PATH] [--scope S]... [--include-dirty] [--dry-run] [--json]
     relay ingest status [--run RUN] | report [--run RUN] | resume RUN | forget RUN
+    relay ingest claims [--run RUN] [--status S] [--disputed]
+    relay ingest claims propose FILE | show CLAIM | publish
+    relay ingest proposals [--run RUN]
+
+A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
+every line it cites, in that file, with that content identity. That is all Relay checks.
 
 Exit: 0 the inventory was completed; 2 the invocation; 4 PostgreSQL or the projection's
 storage failed; 5 a boundary refused; 7 a source or configuration conflict. With
@@ -11,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import getpass
 import json
 import os
 import sys
+import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -25,12 +33,12 @@ import psycopg_pool
 from relay.application import authority
 from relay.cli import terminal
 from relay.cli.selection import NoProject, select_project
-from relay.ingest import projections, runs
+from relay.ingest import claims, projections, runs
 from relay.ingest.inventory import SENSITIVE, Limits
 from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
-SUBCOMMANDS = ("status", "report", "resume", "forget")
+SUBCOMMANDS = ("status", "report", "resume", "forget", "claims", "proposals")
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
     "into Relay's store, where they stay until `relay ingest forget RUN`. No command "
@@ -42,13 +50,14 @@ def add_parser(commands: Any, which: str) -> None:
     ingesting = commands.add_parser(
         "ingest",
         help="take an inventory of an existing repository: no model, nothing executed",
-        description=__doc__,
+        description=f"{__doc__}\n\nA proposal:\n\n{claims.EXAMPLE}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ingesting.add_argument(
         "words",
         nargs="*",
-        help="PATH (default: .), or one of: status, report, resume RUN, forget RUN",
+        help="PATH (default: .), or one of: status, report, resume RUN, forget RUN, "
+        "claims [propose FILE | show CLAIM | publish], proposals",
     )
     ingesting.add_argument(
         "--scope",
@@ -83,6 +92,8 @@ def add_parser(commands: Any, which: str) -> None:
         help="a name or path never opened or kept, besides the built-in ones and those in "
         ".relay/sensitive-files of the checkout",
     )
+    ingesting.add_argument("--status", help="for claims: only those asserted with this status")
+    ingesting.add_argument("--disputed", action="store_true", help="for claims: only the disputed")
     ingesting.add_argument("--json", action="store_true", help="a versioned status, on every exit")
     ingesting.add_argument("--project", help=which)
 
@@ -114,6 +125,174 @@ def _text(outcome: dict[str, Any]) -> str:
     return "\n".join(said)
 
 
+def _claim_text(claim: dict[str, Any]) -> str:
+    said = [
+        f"{claim['claim']}  [{claim['kind']}, scope {claim['scope']}]",
+        f"  {claims._plain(claim['statement'])}",
+        (
+            f"  asserted: {claim['asserted_status']}, by {claims._plain(claim['asserted_by'])}; "
+            f"confidence as asserted: {claim['confidence']}"
+        ),
+    ]
+    if claim["disputed"]:
+        said.append("  disputed by: " + "; ".join(claim["disputed_by"]))
+    for cited in claim["citations"]:
+        said.append(
+            f"  Relay checked the citation ({cited['relationship']}): {cited['citation']}"
+            + ("" if cited["bytes_available"] else " (these bytes are no longer kept)")
+        )
+    for relation in claim["relations"]:
+        said.append(
+            f"  {relation['type']} {relation['claim']}"
+            + (" (proposed only)" if relation["proposed_only"] else "")
+        )
+    for by in claim["supersession_proposed_by"]:
+        said.append(f"  a supersession is proposed by {by}; this claim is still current")
+    return "\n".join(said)
+
+
+async def _claims(
+    asked: argparse.Namespace, pool: Pool, doing: str, words: list[str], run: str | None,
+    project: str, ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest claims …` and `relay ingest proposals`."""
+    what = words[0] if doing == "claims" and words else "list"
+    if doing == "claims" and what == "propose":
+        if len(words) != 2:
+            return ended(2, "refused", "`relay ingest claims propose FILE` takes one file")
+        try:
+            data = Path(words[1]).read_bytes()
+        except OSError as cannot:
+            return ended(2, "refused", f"{words[1]} could not be read: {cannot.strerror}")
+        receipt = await claims.propose(
+            pool, data, project=project, by=f"operator:{getpass.getuser()}", run=asked.run
+        )
+        found = await runs.read(pool, receipt["run"])
+        note = None
+        if found is not None:
+            note = await _write_claims(pool, found)
+        if not asked.json:
+            again = (
+                " (handed in before: this is the receipt it had then)"
+                if receipt["replayed"]
+                else ""
+            )
+            print(
+                f"proposal {receipt['proposal']}{again}: {len(receipt['recorded'])} claim(s) "
+                f"recorded, {len(receipt['refused'])} refused; claims revision "
+                f"{receipt['claims_revision']}"
+            )
+            for each in receipt["recorded"]:
+                print(f"  recorded {each['key']}: {each['claim']}")
+                for dropped in each["dropped_relations"]:
+                    print(f"    relation dropped: {dropped}")
+            for each in receipt["refused"]:
+                print(f"  refused {each['key']} ({each['check']}): {each['reason']}")
+            print(
+                "Relay checked that each citation exists. It did not check that any of them "
+                "supports its claim."
+            )
+            if note:
+                print(f"relay: warning: {note}", file=sys.stderr)
+        return ended(0, "judged", None, receipt=receipt, warnings=[note] if note else [])
+    if doing == "claims" and what == "show":
+        if len(words) != 2:
+            return ended(2, "refused", "`relay ingest claims show CLAIM` takes one claim")
+        async with pool.connection() as connection:
+            try:
+                of = await (
+                    await connection.execute(
+                        "SELECT c.run_id FROM ingest_claims c JOIN ingestion_runs r USING (run_id) "
+                        "WHERE c.claim_id = %s AND r.project_id = %s",
+                        (uuid.UUID(words[1]), project),
+                    )
+                ).fetchone()
+            except ValueError:
+                of = None
+        if of is None:
+            return ended(2, "refused", f"{project} has no claim {words[1]}")
+        everything = claims.shown(await claims.read(pool, str(of["run_id"])))
+        one = next(each for each in everything if each["claim"] == words[1])
+        related = [
+            each for each in everything
+            if each["claim"] in {relation["claim"] for relation in one["relations"]}
+            or any(relation["claim"] == one["claim"] for relation in each["relations"])
+        ]  # fmt: skip
+        if not asked.json:
+            print(_claim_text(one))
+            print(f"  proposal: {one['proposal']}")
+            for each in related:
+                print("related:\n" + _claim_text(each))
+        return ended(0, "shown", None, claim=one, related=related)
+    if run is None:
+        return ended(2, "refused", f"{project} has no ingestion run")
+    found = await claims.read(pool, run)
+    if found["project_id"] != project:
+        return ended(2, "refused", f"run {run} is not of {project}")
+    if doing == "claims" and what == "publish":
+        whole = await runs.read(pool, run)
+        assert whole is not None
+        note = await _write_claims(pool, whole)
+        message = note or (
+            f"claims revision {found['claims_revision']} of run {run} is at "
+            f".relay/ingest/runs/{run}/claims.md"
+            if found["claims_revision"]
+            else f"run {run} has no claims: nothing was written"
+        )
+        if not asked.json:
+            print(message)
+        return ended(0, "published", None, run=run, claims_revision=found["claims_revision"],
+                     warnings=[note] if note else [])  # fmt: skip
+    if doing == "proposals":
+        receipts = [each["receipt"] for each in found["proposals"]]
+        if not asked.json:
+            for each in receipts:
+                print(
+                    f"{each['proposal']}  by {each['handed_in_by']} at {each['judged_at']}: "
+                    f"{len(each['recorded'])} recorded, {len(each['refused'])} refused"
+                )
+                for refused in each["refused"]:
+                    print(f"  refused {refused['key']} ({refused['check']}): {refused['reason']}")
+            if not receipts:
+                print(f"run {run} has had no proposal")
+        return ended(0, "listed", None, run=run, proposals=receipts)
+    if what != "list":
+        return ended(2, "refused", f"`relay ingest claims {what}` is not a command")
+    if asked.status is not None and asked.status not in claims.ASSERTABLE:
+        return ended(2, "refused", f"--status takes one of {', '.join(claims.ASSERTABLE)}")
+    listed = [
+        each
+        for each in claims.shown(found)
+        if (asked.status is None or each["asserted_status"] == asked.status)
+        and (not asked.disputed or each["disputed"])
+    ]
+    if not asked.json:
+        print(
+            f"run {run}, claims revision {found['claims_revision']}: {len(listed)} claim(s). "
+            "Relay checked that each citation exists, and not that it supports its claim."
+        )
+        for each in listed:
+            print(_claim_text(each))
+    return ended(
+        0, "listed", None, run=run, claims_revision=found["claims_revision"], claims=listed
+    )
+
+
+async def _write_claims(pool: Pool, run: dict[str, Any]) -> str | None:
+    """Write a run's claims into its checkout, if the directory at the run's path is still
+    that project's checkout. What to tell the person if it was not written, or left."""
+    root = Path(run["root"])
+    try:
+        here = runs.Asked(root, project=run["project_id"], at_this_commit=True)
+        source = await runs.source_of(pool, here)
+    except runs.Refused as refused:
+        return (
+            f"claims.md was not written: {refused}. The claims are recorded; `relay ingest "
+            "claims publish` writes them once the checkout is there"
+        )
+    return await claims.publish(pool, str(run["run_id"]), source.root, source.identity)
+
+
 async def run(
     asked: argparse.Namespace, opened: Callable[[], AbstractAsyncContextManager[tuple[Pool, Any]]]
 ) -> int:
@@ -143,7 +322,8 @@ async def run(
         "--at-this-commit": asked.at_this_commit, "--dry-run": asked.dry_run,
         "--max-files": asked.max_files is not None, "--sensitive": bool(asked.sensitive),
         "--max-kept-bytes": asked.max_kept_bytes is not None, "--run": asked.run is not None,
-        "--project": asked.project is not None,
+        "--project": asked.project is not None, "--status": asked.status is not None,
+        "--disputed": asked.disputed,
     }  # fmt: skip
     taken = {
         "ingest": set(given) - {"--run"},
@@ -151,6 +331,8 @@ async def run(
         "report": {"--run", "--project"},
         "resume": set(),
         "forget": set(),
+        "claims": {"--run", "--project", "--status", "--disputed"},
+        "proposals": {"--run", "--project"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -207,20 +389,25 @@ async def run(
                     return ended(2, "refused", f"`relay ingest {doing} RUN` takes one run")
                 identity = words[0]
             else:
-                identity = asked.run
-                if identity is None:
-                    # The project named, or the one this checkout is of.
+                # The project named, or the one this checkout is of.
+                project = None
+                try:
+                    project = await select_project(pool, asked.project, os.environ, Path.cwd())
+                except NoProject as none:
                     try:
-                        project = await select_project(pool, asked.project, os.environ, Path.cwd())
-                    except NoProject as none:
-                        try:
-                            here = runs.Asked(Path.cwd(), at_this_commit=True)
-                            project = (await runs.source_of(pool, here)).project
-                        except runs.Refused:
+                        here = runs.Asked(Path.cwd(), at_this_commit=True)
+                        project = (await runs.source_of(pool, here)).project
+                    except runs.Refused:
+                        if asked.run is None or doing == "claims":
                             return ended(2, "refused", str(none))
+                identity = asked.run
+                if identity is None and project is not None:
                     identity = await runs.latest_of(pool, project)
-                    if identity is None:
+                    if identity is None and words[:1] != ["propose"]:
                         return ended(2, "refused", f"{project} has no ingestion run")
+            if doing in ("claims", "proposals"):
+                assert project is not None
+                return await _claims(asked, pool, doing, words, identity, project, ended)
             if doing == "status":
                 found = await runs.status(pool, identity)
                 if not asked.json:

@@ -448,12 +448,32 @@ Relay replaces one of these only while it is exactly as Relay wrote it. A file y
 
 **Limits.** 50,000 files; 64 KiB read of each to classify it; files over 1 MiB are listed and not read. What a limit left out is reported as not listed, and Relay does not count what it did not list.
 
+**Claims.** Once a run exists, claims about it can be recorded: statements such as "VAT is computed in `billing/vat.py`", each citing the lines it rests on. So far a claim is handed in as a JSON file; later, agents will hand them in the same way. `relay ingest --help` shows the format.
+
+```console
+relay ingest claims propose proposal.json
+relay ingest claims
+```
+
+- **Relay reads every citation itself.** A claim is recorded only if each file it cites is in the run's inventory, with the content identity given, and has the lines cited. Anything else is refused, with the reason, and the other claims in the file are judged on their own.
+- **That is all Relay checks.** A checked citation shows the lines exist. It does not show they support the claim. Every view says who asserted a claim and, separately, what Relay checked.
+- **No claim can be handed in as verified.** That is kept for what Relay observes by running something, which it does not do yet.
+- **A claim that recorded evidence or another claim contradicts is shown as disputed.**
+- **Nothing handed in can retire a claim.** A supersession is recorded as proposed, and its target stays current.
+- A file over 1 MiB cannot be cited. A proposal is at most 1 MiB and 500 claims.
+- The claims are written to `.relay/ingest/runs/<run>/claims.md`, with what was refused and why.
+- Whoever is at the shell may hand in a proposal. It takes no passphrase, and its claims are labelled as an operator's.
+
 | Command | What it does |
 | --- | --- |
 | `relay ingest status [--run RUN]` | How a run stands |
 | `relay ingest report [--run RUN]` | A run's report, from Relay's store, wherever the checkout is now |
 | `relay ingest resume RUN` | Finish publishing an interrupted run. Refuses if the checkout has moved to another commit |
 | `relay ingest forget RUN` | Remove the uncommitted file contents a run kept |
+| `relay ingest claims [--run RUN] [--status S] [--disputed]` | The claims of a run |
+| `relay ingest claims show CLAIM` | One claim, with what it is related to |
+| `relay ingest claims publish` | Write `claims.md` again |
+| `relay ingest proposals [--run RUN]` | Each proposal handed in, and what was refused |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
 
@@ -502,5 +522,5 @@ Every command that decides or sets something prints `request <id>` before it ask
 - **Python projects only have been tried.** The container image and the test commands are whatever the agents and you agree, but nothing else has been exercised.
 - **Models and spending caps cannot be changed from the command line.** Each role uses `claude-sonnet-5-5` with a cap of two US dollars a call unless the installation's settings say otherwise, and there is no command yet to change those settings. `relay session --model` does choose the session's model.
 - **No API.** The dashboard shows and decides nothing; everything is done from the command line.
-- **Ingest only takes an inventory.** `relay ingest` does not yet read code for meaning, run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
+- **Ingest takes an inventory and records claims you hand it.** `relay ingest` does not yet read code for meaning, run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
 - **Not reviewed to completion.** The design and each step were reviewed by a second model in up to three rounds. No step was accepted outright, and the fixes made after each last round have not been reviewed. `docs/consensus/` has the whole exchange and every reservation.
