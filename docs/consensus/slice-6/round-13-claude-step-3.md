@@ -38,7 +38,7 @@ D-22 was recorded with the design.
 
 - **The frozen costs are not compared with a later, larger account** in a test: no late result is driven after a gate opens.
 - **`relay costs --story` is tested through `story_usage`,** not through the command.
-- **A story's account is by `assignments.story_id`.** Work of a behaviour is counted to its story only if its assignment carries the story.
+- **A story's account is by `assignments.story_id`,** which every assignment but a roadmap's carries, by a constraint of the table.
 - **Session turns are in no story's account,** and in no feature's.
 
 End with: DISPOSITION: ACCEPT | ACCEPT_WITH_RESERVATIONS | CHALLENGE | REQUEST_INFORMATION (for slice 6 step 3 as built), saying for each finding whether a real entry point can reach it.
