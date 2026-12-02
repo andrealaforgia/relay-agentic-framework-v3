@@ -117,6 +117,20 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
         ]
 
     short = [each for each in rows if each["state"] != "classified"]
+    roots = sorted(
+        {each["path"].rpartition("/")[0] or "." for each in rows if each["kind"] == "test"}
+    )
+    # Only the topmost of the directories that hold tests.
+    roots = [each for each in roots if not any(each.startswith(other + "/") for other in roots)]
+    found_section: list[str] = []
+    for title, paths in (
+        ("Manifests", [each["path"] for each in rows if each["kind"] == "manifest"]),
+        ("Lockfiles", [each["path"] for each in rows if each["kind"] == "lockfile"]),
+        ("Build files", [each["path"] for each in rows if each["kind"] == "build"]),
+        ("Continuous integration", [each["path"] for each in rows if each["kind"] == "ci"]),
+        ("Directories that hold tests", roots),
+    ):
+        found_section += listed(title, [f"- `{each}`" for each in paths])
     text = [
         (
             f"<!-- Written by Relay Ingest. Run {identity}. Relay replaces this file only "
@@ -174,6 +188,7 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
             if languages
             else []
         ),
+        *found_section,
         *listed(
             "Not listed",
             [
@@ -228,12 +243,19 @@ def _below(held: int, name: str) -> int:
 class Place:
     """`.relay/ingest/` of a checkout, held open."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, identity: tuple[int, int] | None = None) -> None:
         self._held: list[int] = []
         try:
             top = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         except OSError as cannot:
             raise Boundary(f"the checkout could not be opened: {cannot.strerror}") from None
+        about = os.fstat(top)
+        if identity is not None and (about.st_dev, about.st_ino) != identity:
+            # Another directory has taken the checkout's place at its path (I-1-B1.6).
+            os.close(top)
+            raise Boundary(
+                f"{root} is no longer the directory this run is of: nothing is written there"
+            )
         self._held.append(top)
         try:
             self._held.append(_below(top, ".relay"))
@@ -330,3 +352,51 @@ def write_own(held: int, name: str, data: bytes) -> str | None:
         f"{name} is not as Relay wrote it: it has been edited, or is not Relay's. It is "
         "left as it is"
     )
+
+
+def advance(held: int, name: str, data: bytes, ours: set[str]) -> str | None:
+    """Put a file Relay shares between runs in place of the one there, if the one there
+    is one Relay wrote: `ours` is the digests of everything Relay has published at this
+    name. A person's edit is never written over, even one made while this runs: the
+    file there is first moved aside, in one rename, and what was moved is what is
+    judged (I-1-B1.7). Returns what to tell the person if it was left, else None."""
+    left = (
+        f"{name} is not as Relay wrote it: it has been edited, or is not Relay's. It is "
+        "left as it is, and does not show this run"
+    )
+    # What an interrupted advance moved aside and never dealt with.
+    for each in sorted(os.listdir(held)):
+        if each.startswith(f".{name}.") and each.endswith(".aside"):
+            _settle(held, name, each, ours)
+    there = existing(held, name)
+    if there is None:
+        if create(held, name, data):
+            return None
+        there = existing(held, name)
+    if there == data:
+        return None
+    if not isinstance(there, bytes) or digest(there) not in ours:
+        return left
+    aside = f".{name}.{uuid.uuid4().hex}.aside"
+    try:
+        os.rename(name, aside, src_dir_fd=held, dst_dir_fd=held)
+    except FileNotFoundError:
+        return None if create(held, name, data) else left
+    if not _settle(held, name, aside, ours):
+        return left
+    return None if create(held, name, data) else left
+
+
+def _settle(held: int, name: str, aside: str, ours: set[str]) -> bool:
+    """Deal with a file moved aside: removed if Relay wrote it; if a person did, put back
+    at its name, or kept beside it under a name that says so. True if it was Relay's."""
+    moved = existing(held, aside)
+    if isinstance(moved, bytes) and digest(moved) in ours:
+        os.unlink(aside, dir_fd=held)
+        return True
+    try:
+        os.link(aside, name, src_dir_fd=held, dst_dir_fd=held, follow_symlinks=False)
+        os.unlink(aside, dir_fd=held)
+    except FileExistsError:
+        os.rename(aside, f"{name}.edited-{uuid.uuid4().hex[:8]}", src_dir_fd=held, dst_dir_fd=held)
+    return False

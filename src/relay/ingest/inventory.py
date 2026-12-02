@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ CLASSIFIED, METADATA, EXCLUDED, UNEXAMINED, ABSENT, OMITTED = (
 )
 COMMIT, WORKING = "commit", "working"
 OURS = ".relay"
+RULES = ".relay/sensitive-files"
 
 # Names that say a file is local settings, a key or a credential store. A project may add
 # to them. Relay does not open, and does not keep, the working copy of a file that matches
@@ -107,9 +109,44 @@ class Taken:
     directories_listed: int = 0
 
 
+class Moved(Exception):
+    """The directory at the checkout's path is not the one that was resolved: nothing
+    is read from what is there now."""
+
+
 def is_sensitive(path: str, rules: tuple[str, ...] = SENSITIVE) -> bool:
     name = path.rsplit("/", 1)[-1]
-    return any(fnmatch.fnmatchcase(name, each) for each in rules)
+    return any(fnmatch.fnmatchcase(name, each) or fnmatch.fnmatchcase(path, each) for each in rules)
+
+
+def identity_of(root: Path) -> tuple[int, int]:
+    """What tells one directory from another that takes its place at the same path."""
+    about = os.stat(root)
+    return about.st_dev, about.st_ino
+
+
+def open_root(root: Path, identity: tuple[int, int] | None = None) -> int:
+    """The checkout's root, held open: everything read or written is reached from it."""
+    held = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    about = os.fstat(held)
+    if identity is not None and (about.st_dev, about.st_ino) != identity:
+        os.close(held)
+        raise Moved(f"{root} is no longer the directory it was when this began")
+    return held
+
+
+def project_rules(root: Path) -> tuple[str, ...]:
+    """The project's own additions to the sensitive-file rules: one pattern a line in
+    `.relay/sensitive-files` of the checkout, matched against a file's name and its path."""
+    held = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        data, _, _ = _read_inside(held, RULES, 64 * 1024)
+    except OSError:
+        return ()
+    finally:
+        os.close(held)
+    lines = (data or b"").decode("utf-8", "replace").splitlines()
+    return tuple(line.strip() for line in lines if line.strip() and not line.startswith("#"))
 
 
 def _selects(scopes: tuple[str, ...], path: str) -> bool:
@@ -140,6 +177,11 @@ def _may_hold(scopes: tuple[str, ...], directory: str) -> bool:
     return False
 
 
+# A directory is looked into for untracked files up to this many entries, at least.
+WIDEST = 1000
+NOT_READ = "content hash not obtained: the working file was not read"
+
+
 def take(
     root: Path,
     commit: str,
@@ -148,91 +190,214 @@ def take(
     limits: Limits | None = None,
     include_dirty: bool = False,
     sensitive: tuple[str, ...] = SENSITIVE,
+    identity: tuple[int, int] | None = None,
 ) -> Taken:
     """The inventory of a commit of the checkout at `root`, in path order, under the
     limits. Nothing of the repository is executed, and nothing is written."""
-    limits = limits or Limits()
-    taken = Taken()
-    changed = {each.path: each for each in git.changed(root)}
-    # With dirty content included, the working version of a path that differs is the one
-    # inventoried: its committed version is not also given a row.
-    from_working = (
-        {path for path, each in changed.items() if each.unstaged != "."} if include_dirty else set()
-    )
-    full = False
-    pending = [""]
-    while pending:
-        directory = pending.pop()
-        if full:
-            taken.gaps.append(
-                Gap(
-                    directory or ".", "unexamined", f"the limit of {limits.files} files was reached"
+    held = open_root(root, identity)
+    try:
+        walk = _Walk(root, held, commit, scopes, limits or Limits(), include_dirty, sensitive)
+        walk.directory("", in_tree=True)
+        taken = walk.taken
+        for path in sorted(walk.changed, key=os.fsencode):
+            each = walk.changed[path]
+            if not _selects(scopes, path) or path == OURS or path.startswith(OURS + "/"):
+                continue
+            how = (
+                "staged and unstaged"
+                if each.staged != "." and each.unstaged != "."
+                else "staged"
+                if each.staged != "."
+                else "unstaged"
+            )
+            working = walk.working.get(
+                path,
+                "not read: a limit was reached before it" if include_dirty else NOT_READ,
+            )
+            taken.dirty.append(
+                Dirty(
+                    path,
+                    how,
+                    f"{each.staged}{each.unstaged}",
+                    each.head_oid,
+                    each.index_oid,
+                    working,
                 )
             )
-            continue
-        taken.directories_listed += 1
-        try:
-            entries = git.listed(root, commit, directory)
-        except git.Unavailable as missing:
-            taken.gaps.append(
-                Gap(directory or ".", "unexamined", f"its tree is unavailable: {missing}")
-            )
-            continue
-        below = []
-        for position, entry in enumerate(entries):
-            if entry.path == OURS or entry.path.startswith(OURS + "/"):
-                continue  # Relay's own output is never inventoried (I-1.4)
-            if entry.kind == "tree":
-                if _may_hold(scopes, entry.path):
-                    below.append(entry.path)
+    finally:
+        os.close(held)
+    taken.rows.sort(key=lambda each: os.fsencode(each.path))
+    taken.dirty.sort(key=lambda each: os.fsencode(each.path))
+    return taken
+
+
+class _Walk:
+    """One pass over a commit's tree and the working tree beside it, in path order: a
+    directory is listed when it is reached, and not before; and the limits are asked
+    before anything of a path is opened (I-1-B1.2, I-1-B1.3)."""
+
+    def __init__(
+        self, root: Path, held: int, commit: str, scopes: tuple[str, ...], limits: Limits,
+        include_dirty: bool, sensitive: tuple[str, ...],
+    ) -> None:  # fmt: skip
+        self.root, self.held, self.commit, self.scopes = root, held, commit, scopes
+        self.limits, self.include_dirty, self.sensitive = limits, include_dirty, sensitive
+        self.taken = Taken()
+        self.full = False
+        self.changed = {each.path: each for each in git.changed(root)}
+        # What was done about the working version of a changed path.
+        self.working: dict[str, str] = {}
+        # Tracked paths the commit does not have (added in the index), by the directory
+        # each is in; and the directories that exist, as far as Git knows, only for them.
+        self.added: dict[str, list[str]] = {}
+        self.added_below: dict[str, set[str]] = {}
+        for path, each in self.changed.items():
+            if each.head_oid is not None:
                 continue
-            if not _selects(scopes, entry.path) or entry.path in from_working:
+            parent = path.rpartition("/")[0]
+            self.added.setdefault(parent, []).append(path)
+            while parent:
+                above = parent.rpartition("/")[0]
+                self.added_below.setdefault(above, set()).add(parent)
+                parent = above
+
+    def directory(self, directory: str, *, in_tree: bool) -> None:
+        taken, limits = self.taken, self.limits
+        if self.full:
+            return
+        taken.directories_listed += 1
+        entries: list[git.Entry] = []
+        if in_tree:
+            try:
+                entries = git.listed(self.root, self.commit, directory)
+            except git.Unavailable as missing:
+                taken.gaps.append(
+                    Gap(directory or ".", "unexamined", f"its tree is unavailable: {missing}")
+                )
+        # Everything this directory holds, by path: (what it is, its entry in the tree).
+        items: dict[str, tuple[str, git.Entry | None]] = {}
+        for entry in entries:
+            items[entry.path] = ("directory" if entry.kind == "tree" else "tree", entry)
+        for path in self.added.get(directory, ()):
+            items.setdefault(path, ("added", None))
+        for path in self.added_below.get(directory, ()):
+            items.setdefault(path, ("added directory", None))
+        files, directories = self._unknown(directory, set(items))
+        for path in files:
+            items[path] = ("untracked", None)
+        for path in directories:
+            items[path] = ("untracked directory", None)
+        below = ("directory", "added directory", "untracked directory")
+        for path in sorted(
+            items, key=lambda each: os.fsencode(each + "/" if items[each][0] in below else each)
+        ):
+            what, at = items[path]
+            if path == OURS or path == ".git":
+                continue  # Relay's own output is never inventoried (I-1.4)
+            if what in below:
+                if not _may_hold(self.scopes, path):
+                    continue
+                if what == "untracked directory" and not self.include_dirty:
+                    taken.dirty.append(
+                        Dirty(path, "untracked directory", "??",
+                              working="not entered: nothing in it is tracked, and no working "
+                              "file is read")
+                    )  # fmt: skip
+                    continue
+                self.directory(path, in_tree=what == "directory")
+                if self.full:
+                    return
+                continue
+            if not _selects(self.scopes, path):
+                continue
+            from_working = self.include_dirty and (path in self.changed or what == "untracked")
+            if not from_working and what != "tree":
+                # The commit has no version of it, and the working one is not read.
+                if what == "untracked":
+                    taken.dirty.append(Dirty(path, "untracked", "??", working=NOT_READ))
                 continue
             if len(taken.rows) >= limits.files:
-                full = True
+                self.full = True
                 taken.gaps.append(
                     Gap(
                         directory or ".",
                         "unexamined",
-                        f"the limit of {limits.files} files was reached at {entry.path}: "
-                        f"this directory was listed, and {len(entries) - position} of its "
-                        "entries from there on were not inventoried",
+                        f"the limit of {limits.files} files was reached at {path}: that path, "
+                        "and every path after it in path order, was not inventoried",
                     )
                 )
-                break
-            taken.rows.append(_of_the_commit(root, entry, limits, taken, sensitive))
-        # In path order: what is below is listed next, first name first.
-        pending.extend(reversed(below))
-        if not full:
-            _untracked(root, directory, scopes, taken, include_dirty, limits, sensitive)
-    for path in sorted(changed, key=os.fsencode):
-        each = changed[path]
-        if not _selects(scopes, path) or path == OURS or path.startswith(OURS + "/"):
-            continue
-        how = (
-            "staged and unstaged"
-            if each.staged != "." and each.unstaged != "."
-            else "staged"
-            if each.staged != "."
-            else "unstaged"
-        )
-        working = "content hash not obtained: the working file was not read"
-        if path in from_working:
-            row = _of_the_working_tree(root, path, limits, taken, sensitive, each.unstaged == "D")
+                return
+            if not from_working:
+                assert at is not None
+                taken.rows.append(_of_the_commit(self.root, at, limits, taken, self.sensitive))
+                continue
+            status = self.changed.get(path)
+            row = _of_the_working_tree(
+                self.held,
+                path,
+                limits,
+                taken,
+                self.sensitive,
+                status is not None and status.unstaged == "D",
+            )
             taken.rows.append(row)
-            working = (
+            said = (
                 f"read and kept: {row.content}"
                 if row.content
                 else f"not kept: {row.state} ({row.reason})"
             )
-        taken.dirty.append(
-            Dirty(
-                path, how, f"{each.staged}{each.unstaged}", each.head_oid, each.index_oid, working
+            if status is None:
+                taken.dirty.append(Dirty(path, "untracked", "??", working=said))
+            else:
+                self.working[path] = said
+
+    def _unknown(self, directory: str, known: set[str]) -> tuple[list[str], list[str]]:
+        """What is in a directory of the working tree that Git does not track and does
+        not ignore: its files, and its directories. Relay lists the one directory itself,
+        through the root it holds open, and asks Git only which of what it found is
+        ignored: nothing below the directory is looked at (I-1-B1.3)."""
+        try:
+            here = _open_directory(self.held, directory)
+        except OSError:
+            return [], []  # not in the working tree, or not a directory there
+        found: list[tuple[str, bool]] = []
+        try:
+            with os.scandir(here) as listing:
+                for each in listing:
+                    path = f"{directory}/{each.name}" if directory else each.name
+                    if path in known or path in (".git", OURS):
+                        continue
+                    if len(found) >= max(self.limits.files, WIDEST):
+                        self.taken.gaps.append(
+                            Gap(directory or ".", "untracked files not looked for",
+                                f"it holds more than {max(self.limits.files, WIDEST)} entries that are not tracked")
+                        )  # fmt: skip
+                        return [], []
+                    found.append((path, each.is_dir(follow_symlinks=False)))
+        except OSError as cannot:
+            self.taken.gaps.append(
+                Gap(
+                    directory or ".",
+                    "untracked files not looked for",
+                    cannot.strerror or str(cannot),
+                )
             )
+            return [], []
+        finally:
+            os.close(here)
+        if not found:
+            return [], []
+        try:
+            ignored = git.ignored(self.root, [path for path, _ in found])
+        except git.GitFailed as failed:
+            self.taken.gaps.append(
+                Gap(directory or ".", "untracked files not looked for", str(failed))
+            )
+            return [], []
+        return (
+            [path for path, is_directory in found if not is_directory and path not in ignored],
+            [path for path, is_directory in found if is_directory and path not in ignored],
         )
-    taken.rows.sort(key=lambda each: os.fsencode(each.path))
-    taken.dirty.sort(key=lambda each: os.fsencode(each.path))
-    return taken
 
 
 def _of_the_commit(
@@ -276,44 +441,12 @@ def _of_the_commit(
                entry.size, identity)  # fmt: skip
 
 
-def _untracked(
-    root: Path, directory: str, scopes: tuple[str, ...], taken: Taken, include_dirty: bool,
-    limits: Limits, sensitive: tuple[str, ...],
-) -> None:  # fmt: skip
-    """What is untracked in a directory that was listed: recorded, and read only where
-    dirty content is included. A directory that is untracked whole is recorded whole."""
-    try:
-        files, directories = git.untracked(root, directory)
-    except git.GitFailed as failed:
-        taken.gaps.append(Gap(directory or ".", "untracked files not asked for", str(failed)))
-        return
-    for path in files:
-        if not _selects(scopes, path) or path == OURS or path.startswith(OURS + "/"):
-            continue
-        working = "content hash not obtained: the working file was not read"
-        if include_dirty and len(taken.rows) < limits.files:
-            row = _of_the_working_tree(root, path, limits, taken, sensitive, False)
-            taken.rows.append(row)
-            working = (
-                f"read and kept: {row.content}"
-                if row.content
-                else f"not kept: {row.state} ({row.reason})"
-            )
-        taken.dirty.append(Dirty(path, "untracked", "??", working=working))
-    for path in directories:
-        if path == OURS or not _may_hold(scopes, path):
-            continue
-        taken.dirty.append(
-            Dirty(path, "untracked directory", "??",
-                  working="not entered: an untracked directory is recorded whole")
-        )  # fmt: skip
-
-
 def _of_the_working_tree(
-    root: Path, path: str, limits: Limits, taken: Taken, sensitive: tuple[str, ...], deleted: bool
+    held: int, path: str, limits: Limits, taken: Taken, sensitive: tuple[str, ...], deleted: bool
 ) -> Row:
     """The working version of a path, read relative to the checkout's root held open, one
-    component at a time, following no link (I-2.6); and its bytes, to be kept."""
+    component at a time, following no link (I-2.6); and its bytes, to be kept. Every
+    limit is asked before a byte of it is read."""
     by_path = classify.of_path(path)
     named: dict[str, Any] = {
         "kind": by_path.kind,
@@ -327,18 +460,27 @@ def _of_the_working_tree(
         return Row(path, WORKING, OMITTED,
                    "it matches the project's sensitive-file rules: not opened, and not kept",
                    **named)  # fmt: skip
+    held_bytes = sum(len(each) for each in taken.kept.values())
+
+    def allowed(size: int) -> str | None:
+        if size > limits.largest:
+            return f"larger than {limits.largest} bytes: not kept"
+        if held_bytes + size > limits.kept:
+            return f"the limit of {limits.kept} bytes kept was reached"
+        if taken.read + min(size, limits.read_a_file) > limits.read:
+            return f"the limit of {limits.read} bytes read was reached"
+        return None
+
     try:
-        data, size = _read_inside(root, path, limits.largest)
+        data, size, refused = _read_inside(held, path, limits.largest, allowed)
+    except FileNotFoundError:
+        return Row(path, WORKING, ABSENT, "not in the working tree", **named)
     except OSError as cannot:
         return Row(path, WORKING, OMITTED, f"it could not be read: {cannot.strerror or cannot}",
                    **named)  # fmt: skip
     if data is None:
-        return Row(path, WORKING, OMITTED, f"larger than {limits.largest} bytes: not kept",
+        return Row(path, WORKING, OMITTED, refused or f"larger than {limits.largest} bytes: not kept",
                    size=size, **named)  # fmt: skip
-    held = sum(len(each) for each in taken.kept.values())
-    if held + len(data) > limits.kept:
-        return Row(path, WORKING, OMITTED,
-                   f"the limit of {limits.kept} bytes kept was reached", size=size, **named)  # fmt: skip
     digest = hashlib.sha256(data).hexdigest()
     taken.kept[digest] = data
     taken.kept_by_path[path] = digest
@@ -349,34 +491,51 @@ def _of_the_working_tree(
                else None, found.kind, found.language, found.by, size, f"sha256:{digest}")  # fmt: skip
 
 
-def _read_inside(root: Path, path: str, largest: int) -> tuple[bytes | None, int]:
-    """A regular file under `root`, opened one component at a time from a descriptor of
-    the root, refusing a link at each: a parent swapped for a link between a check and
-    this is not followed, since no path is resolved from the top again. None for its
-    bytes if it is larger than `largest`."""
-    parts = path.split("/")
-    held = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+def _open_directory(held: int, directory: str) -> int:
+    """A directory under the root held open, reached one component at a time, refusing a
+    link at each: no path is resolved from the top again."""
+    at = os.dup(held)
     try:
-        for part in parts[:-1]:
-            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
-            os.close(held)
-            held = below
-        file = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+        for part in directory.split("/") if directory else ():
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+            os.close(at)
+            at = below
+    except BaseException:
+        os.close(at)
+        raise
+    return at
+
+
+def _read_inside(
+    held: int, path: str, largest: int, allowed: Callable[[int], str | None] | None = None
+) -> tuple[bytes | None, int, str | None]:
+    """A regular file under the root held open, without following a link at any step.
+    Its size is asked of the open file, and `allowed` is asked about that size, before a
+    byte is read: None for its bytes, and why, if it is not to be read."""
+    directory, _, name = path.rpartition("/")
+    at = _open_directory(held, directory)
+    try:
+        file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
     finally:
-        os.close(held)
+        os.close(at)
     try:
         about = os.fstat(file)
         if not stat.S_ISREG(about.st_mode):
             raise OSError(0, "not a regular file")
-        if about.st_size > largest:
-            return None, about.st_size
+        refused = allowed(about.st_size) if allowed else None
+        if refused is None and about.st_size > largest:
+            refused = f"larger than {largest} bytes"
+        if refused is not None:
+            return None, about.st_size, refused
         data = b""
-        while len(data) <= largest:
-            more = os.read(file, 1024 * 1024)
+        while len(data) <= about.st_size:
+            more = os.read(file, min(1024 * 1024, about.st_size + 1 - len(data)))
             if not more:
                 break
             data += more
-        return (None, len(data)) if len(data) > largest else (data, len(data))
+        if len(data) > about.st_size:
+            return None, len(data), "it grew while it was being read"
+        return data, len(data), None
     finally:
         os.close(file)
 

@@ -432,7 +432,9 @@ relay ingest .
 
 **What it reads.** Relay uses Git's status for what has changed, and takes its inventory content from committed blobs. Your uncommitted work is listed, by path, as Git reports it, and is not read.
 
-**`--include-dirty`** reads the working versions of changed and untracked files instead, and **copies the bytes it read into Relay's store**, at most 64 MiB a run. No command returns them. `relay ingest forget <run>` removes them, with your passphrase. Relay does not open, and does not keep, the working copy of a file that Git ignores or that matches the project's sensitive-file rules (`.env` and its variants, private keys, credential stores). Git itself may read a tracked file to tell whether it has changed. The rules go by name: a secret in a file of an ordinary name is kept if that file is included.
+**`--include-dirty`** reads what is in your working tree instead, for every file that is staged, changed or untracked, and **copies the bytes it read into Relay's store**, at most 64 MiB a run. No command returns them. `relay ingest forget <run>` removes them, with your passphrase. Relay does not open, and does not keep, the working copy of a file that Git ignores or that matches the project's sensitive-file rules (`.env` and its variants, private keys, credential stores). Git itself may read a tracked file to tell whether it has changed. The rules go by name: a secret in a file of an ordinary name is kept if that file is included. Add your own names, one pattern a line, in `.relay/sensitive-files` of the checkout, or with `--sensitive PATTERN`.
+
+Relay runs no program your repository names. A Git filter configured in the checkout, as Git LFS configures one, is not run, so a file that only the filter would make equal to what is committed is listed as changed.
 
 **What it writes**, under `.relay/ingest/` of the checkout and nowhere else:
 

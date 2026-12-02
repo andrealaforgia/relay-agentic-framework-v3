@@ -26,7 +26,7 @@ from relay.application import authority
 from relay.cli import terminal
 from relay.cli.selection import NoProject, select_project
 from relay.ingest import projections, runs
-from relay.ingest.inventory import Limits
+from relay.ingest.inventory import SENSITIVE, Limits
 from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
@@ -73,8 +73,16 @@ def add_parser(commands: Any, which: str) -> None:
     )
     ingesting.add_argument("--resume", metavar="RUN", help="the same as `relay ingest resume RUN`")
     ingesting.add_argument("--run", help="for status and report: which run (default: the latest)")
-    ingesting.add_argument("--max-files", type=int, help="files inventoried (default 50000)")
-    ingesting.add_argument("--max-kept-bytes", type=int, help="bytes of working files kept")
+    ingesting.add_argument("--max-files", help="files inventoried (default 50000)")
+    ingesting.add_argument("--max-kept-bytes", help="bytes of working files kept")
+    ingesting.add_argument(
+        "--sensitive",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="a name or path never opened or kept, besides the built-in ones and those in "
+        ".relay/sensitive-files of the checkout",
+    )
     ingesting.add_argument("--json", action="store_true", help="a versioned status, on every exit")
     ingesting.add_argument("--project", help=which)
 
@@ -82,13 +90,13 @@ def add_parser(commands: Any, which: str) -> None:
 def _limits(asked: argparse.Namespace) -> Limits:
     changed = {}
     for option, name in (("max_files", "files"), ("max_kept_bytes", "kept")):
-        value = getattr(asked, option)
-        if value is not None:
-            if value < 0:
+        written = getattr(asked, option)
+        if written is not None:
+            if not written.isdigit():
                 raise runs.Refused(
                     f"--{option.replace('_', '-')} takes a number that is not negative"
                 )
-            changed[name] = value
+            changed[name] = int(written)
     return dataclasses.replace(Limits(), **changed)
 
 
@@ -126,6 +134,31 @@ async def run(
     doing = words.pop(0) if words and words[0] in SUBCOMMANDS else "ingest"
     if asked.resume:
         doing, words = "resume", [asked.resume, *words]
+    # An option that means nothing to what was asked is refused, before anything is
+    # asked for or written: `forget --dry-run` must not forget (I-1-B1.8).
+    given = {
+        "--scope": bool(asked.scope), "--include-dirty": asked.include_dirty,
+        "--verify": asked.verify != "none", "--collaboration": asked.collaboration != "auto",
+        "--depth": asked.depth != "standard", "--budget": asked.budget is not None,
+        "--at-this-commit": asked.at_this_commit, "--dry-run": asked.dry_run,
+        "--max-files": asked.max_files is not None, "--sensitive": bool(asked.sensitive),
+        "--max-kept-bytes": asked.max_kept_bytes is not None, "--run": asked.run is not None,
+        "--project": asked.project is not None,
+    }  # fmt: skip
+    taken = {
+        "ingest": set(given) - {"--run"},
+        "status": {"--run", "--project"},
+        "report": {"--run", "--project"},
+        "resume": set(),
+        "forget": set(),
+    }[doing]
+    stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
+    if stray:
+        return ended(
+            2, "refused",
+            f"`relay ingest{'' if doing == 'ingest' else ' ' + doing}` does not take "
+            f"{', '.join(stray)}: nothing was done",
+        )  # fmt: skip
     try:
         async with opened() as (pool, _):
             await pool.wait(timeout=5.0)
@@ -143,6 +176,7 @@ async def run(
                     asked.project,
                     asked.at_this_commit,
                     _limits(asked),
+                    tuple(dict.fromkeys((*SENSITIVE, *asked.sensitive))),
                 )
                 named = os.environ.get("RELAY_PROJECT")
                 if asked.dry_run:
@@ -150,6 +184,12 @@ async def run(
                     if not asked.json:
                         print("A dry run: nothing was written, no provider was called, and "
                               "nothing of the repository was run.\n" + _text(planned))  # fmt: skip
+                        print(
+                            "A run with --include-dirty would " + KEEPING
+                            if asked.include_dirty
+                            else "A run would read no working file. "
+                            + projections.SENSITIVE_SENTENCE
+                        )
                     return ended(0, "planned", None, plan=planned)
                 outcome = await runs.start(pool, wanted, named)
                 if not asked.json:

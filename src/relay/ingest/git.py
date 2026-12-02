@@ -94,22 +94,49 @@ class Changed:
     index_oid: str | None
 
 
-def _run(root: Path, *asked: str, limit: int | None = None) -> bytes:
+def _run(root: Path, *asked: str, limit: int | None = None, before: tuple[str, ...] = ()) -> bytes:
+    """What Git says. With a limit, no more than that many bytes are taken from it: Git
+    is stopped there, and what it would have gone on to say is not read (I-1-B1.3)."""
+    command = [*_GIT, *before, "-C", str(root), *asked]
     try:
-        ran = subprocess.run(
-            [*_GIT, "-C", str(root), *asked],
-            env=_ENVIRONMENT,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=PATIENCE,
-            check=False,
-        )
+        if limit is None:
+            ran = subprocess.run(
+                command,
+                env=_ENVIRONMENT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=PATIENCE,
+                check=False,
+            )
+            code, said, complaint = ran.returncode, ran.stdout, ran.stderr
+        else:
+            with subprocess.Popen(
+                command,
+                env=_ENVIRONMENT,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as running:
+                assert running.stdout is not None and running.stderr is not None
+                said = b""
+                while len(said) < limit:
+                    more = running.stdout.read(limit - len(said))
+                    if not more:
+                        break
+                    said += more
+                stopped = len(said) >= limit and running.poll() is None
+                if stopped:
+                    running.kill()
+                complaint = b"" if stopped else running.stderr.read(4096)
+                code = running.wait(timeout=PATIENCE)
+                if stopped:
+                    return said
     except (OSError, subprocess.TimeoutExpired) as failed:
         raise GitFailed(f"git could not be run: {failed}") from None
-    if ran.returncode != 0:
-        said = ran.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise GitFailed(said[-1] if said else f"git exited {ran.returncode}")
-    return ran.stdout if limit is None else ran.stdout[:limit]
+    if code != 0:
+        lines = complaint.decode("utf-8", "replace").strip().splitlines()
+        raise GitFailed(lines[-1] if lines else f"git exited {code}")
+    return said
 
 
 def root_of(path: Path) -> Path:
@@ -176,11 +203,45 @@ def blob(root: Path, oid: str, at_most: int) -> bytes:
         raise Unavailable(f"{oid}: {failed}") from None
 
 
+def _no_filters(root: Path) -> tuple[str, ...]:
+    """Settings that take away each filter program the checkout's configuration names."""
+    try:
+        said = _run(
+            root,
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process|required)$",
+        )
+    except GitFailed:
+        return ()  # nothing matches
+    names = sorted(
+        {line[len("filter.") :].rsplit(".", 1)[0] for line in said.decode().splitlines()}
+    )
+    without: list[str] = []
+    for name in names:
+        for what, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+            without += ["-c", f"filter.{name}.{what}={value}"]
+    return tuple(without)
+
+
 def changed(root: Path) -> list[Changed]:
     """The tracked paths that differ from the commit, in the index or the working tree,
     by path. Git decides what differs, and may read a working file to do so; nothing is
-    written, the index included (I-2.2). Bounded by the index, not by the working tree."""
-    said = _run(root, "status", "--porcelain=v2", "-z", "--untracked-files=no", "--no-renames")
+    written, the index included (I-2.2). Bounded by the index, not by the working tree.
+
+    A checkout's own configuration can name a program to pass a file through before it
+    is compared. None is run: every such filter is asked for as no filter at all, so a
+    file that only a filter would make equal is reported as changed (I-1-B1.4)."""
+    said = _run(
+        root,
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=no",
+        "--no-renames",
+        before=_no_filters(root),
+    )
     found = []
     for record in said.split(b"\0"):
         if not record or record[:1] not in (b"1", b"u"):
@@ -204,30 +265,6 @@ def changed(root: Path) -> list[Changed]:
             )
         )
     return sorted(found, key=lambda each: os.fsencode(each.path))
-
-
-def untracked(root: Path, directory: str = "") -> tuple[list[str], list[str]]:
-    """What is untracked and not ignored in one directory: its files, and the directories
-    in it that are untracked whole. Not recursive (I-3.2). Git does not look inside a
-    directory that is untracked whole, and neither does this: asked about one, it
-    reports nothing in it. Relay lists such a directory itself, and only where it is to
-    read what is in it."""
-    asked = ["ls-files", "-z", "--others", "--exclude-standard", "--directory"]
-    said = _run(root, *asked, "--", f"{directory}/" if directory else ".")
-    files, directories = [], []
-    for name in said.split(b"\0"):
-        if not name:
-            continue
-        path = os.fsdecode(name)
-        if directory and path.rstrip("/") == directory:
-            continue  # the directory asked about, itself untracked whole
-        inside = path[len(directory) + 1 :] if directory else path
-        if path.endswith("/"):
-            if "/" not in inside.rstrip("/"):
-                directories.append(path.rstrip("/"))
-        elif "/" not in inside:
-            files.append(path)
-    return sorted(files, key=os.fsencode), sorted(directories, key=os.fsencode)
 
 
 def ignored(root: Path, paths: list[str]) -> set[str]:

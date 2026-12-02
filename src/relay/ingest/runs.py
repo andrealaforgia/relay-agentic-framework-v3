@@ -67,6 +67,12 @@ class Source:
     project: str
     on_trunk: bool
     scopes: tuple[str, ...]
+    # The branch the project was chosen by: a snapshot is pinned on that branch or not
+    # at all (I-1-B1.5).
+    branch: str | None = None
+    # Which directory the root was when it was resolved (I-1-B1.6).
+    identity: tuple[int, int] | None = None
+    sensitive: tuple[str, ...] = inventory.SENSITIVE
 
 
 @dataclass
@@ -115,6 +121,7 @@ async def source_of(pool: Pool, asked: Asked, environ_project: str | None = None
     except git.GitFailed as failed:
         raise Refused(f"{path}: Git could not say what is checked out there: {failed}") from None
     root = root.resolve()
+    identity = inventory.identity_of(root)
     known = {str(root)}
     for address in addresses:
         if "://" not in address and ":" not in address.split("/", 1)[0]:
@@ -174,7 +181,8 @@ async def source_of(pool: Pool, asked: Asked, environ_project: str | None = None
     if resolved != root:
         scopes.add(resolved.relative_to(root).as_posix())
     scopes.discard(".")
-    return Source(root, project, trunk, tuple(sorted(scopes)))
+    rules = tuple(dict.fromkeys((*asked.sensitive, *inventory.project_rules(root))))
+    return Source(root, project, trunk, tuple(sorted(scopes)), head.branch, identity, rules)
 
 
 def configuration_of(asked: Asked, source: Source) -> dict[str, Any]:
@@ -186,7 +194,7 @@ def configuration_of(asked: Asked, source: Source) -> dict[str, Any]:
         "depth": asked.depth,
         "budget": asked.budget,
         "limits": asdict(asked.limits),
-        "sensitive": list(asked.sensitive),
+        "sensitive": list(source.sensitive),
     }
 
 
@@ -200,14 +208,24 @@ def pin(asked: Asked, source: Source) -> tuple[git.Head, inventory.Taken]:
     was not of that commit, and the pin is begun again (I-3.1)."""
     for _ in range(PINS):
         before = git.head(source.root)
-        taken = inventory.take(
-            source.root,
-            before.commit,
-            scopes=source.scopes,
-            limits=asked.limits,
-            include_dirty=asked.include_dirty,
-            sensitive=asked.sensitive,
-        )
+        if before.branch != source.branch:
+            raise Conflict(
+                f"the checkout at {source.root} was on {source.branch or 'no branch'} when its "
+                f"project was told, and is now on {before.branch or 'no branch'}: nothing was "
+                "recorded"
+            )
+        try:
+            taken = inventory.take(
+                source.root,
+                before.commit,
+                scopes=source.scopes,
+                limits=asked.limits,
+                include_dirty=asked.include_dirty,
+                sensitive=source.sensitive,
+                identity=source.identity,
+            )
+        except inventory.Moved as moved:
+            raise Conflict(f"{moved}: nothing was recorded") from None
         if git.head(source.root) == before:
             return before, taken
     raise Conflict(
@@ -366,7 +384,9 @@ async def latest_of(pool: Pool, project: str) -> str | None:
     return None if row is None else str(row["run_id"])
 
 
-async def publish(pool: Pool, run: str, root: Path) -> Outcome:
+async def publish(
+    pool: Pool, run: str, root: Path, identity: tuple[int, int] | None = None
+) -> Outcome:
     """Publish what is recorded of a run: its own files, then its completion, then the
     project's manifest if this is its latest run. Each step looks at what is there
     first, so that doing it again after an interruption finishes it and repeats nothing
@@ -377,7 +397,7 @@ async def publish(pool: Pool, run: str, root: Path) -> Outcome:
     texts = projections.render(found)
     notes = []
     try:
-        place = projections.Place(root)
+        place = projections.Place(root, identity)
     except projections.Boundary as refused:
         raise BoundaryRefused(str(refused)) from None
     with place:
@@ -420,8 +440,10 @@ async def _advance_latest(
     pool: Pool, held: int, run: dict[str, Any], manifest: bytes
 ) -> str | None:
     """`.relay/ingest/manifest.yaml` is the manifest of the project's latest run: one
-    file, replaced in one rename, under the project's lock, and only by a later run than
-    the one it is of, and only while it is as Relay left it."""
+    file, under the project's lock, replaced only by a later run than the one it is of,
+    and only while it is a manifest Relay published for this project. Which manifests
+    those are is durable, so an advance interrupted after the file was written is
+    known for Relay's own by whichever run comes next (I-1-B1.7)."""
     mine = projections.digest(manifest)
     async with pool.connection() as connection, connection.transaction():
         await _lock(connection, run["project_id"])
@@ -433,24 +455,21 @@ async def _advance_latest(
         ).fetchone()
         if recorded is not None and recorded["run_order"] > run["run_order"]:
             return None  # a later run is the latest; this one has its own files
-        there = projections.existing(held, projections.MANIFEST)
-        as_left = (
-            there is None
-            or (isinstance(there, bytes) and projections.digest(there) == mine)
-            or (
-                recorded is not None
-                and isinstance(there, bytes)
-                and projections.digest(there) == recorded["digest"]
+        published = await (
+            await connection.execute(
+                "SELECT p.digest FROM ingest_projections p JOIN ingestion_runs r USING (run_id) "
+                "WHERE r.project_id = %s AND p.name = %s",
+                (run["project_id"], projections.MANIFEST),
             )
+        ).fetchall()
+        left = projections.advance(
+            held, projections.MANIFEST, manifest, {each["digest"] for each in published} | {mine}
         )
-        if not as_left:
+        if left:
             return (
-                ".relay/ingest/manifest.yaml is not as Relay wrote it: it has been edited, or "
-                "is not Relay's. It is left as it is, and does not show this run. This run's "
-                f"own manifest is at .relay/ingest/runs/{run['run_id']}/manifest.yaml"
+                f".relay/ingest/{left}. This run's own manifest is at "
+                f".relay/ingest/runs/{run['run_id']}/manifest.yaml"
             )
-        if there is None or projections.digest(there) != mine:  # type: ignore[arg-type]
-            projections.replace(held, projections.MANIFEST, manifest)
         await connection.execute(
             "INSERT INTO ingest_latest (project_id, run_id, run_order, digest) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id) DO UPDATE SET "
@@ -464,7 +483,7 @@ async def start(pool: Pool, asked: Asked, environ_project: str | None = None) ->
     source = await source_of(pool, asked, environ_project)
     try:
         # Before anything is recorded: where the projections go must be inside the checkout.
-        projections.Place(source.root).close()
+        projections.Place(source.root, source.identity).close()
     except projections.Boundary as refused:
         raise BoundaryRefused(str(refused)) from None
     try:
@@ -472,7 +491,7 @@ async def start(pool: Pool, asked: Asked, environ_project: str | None = None) ->
     except git.GitFailed as failed:
         raise Refused(f"Git could not be asked about {source.root}: {failed}") from None
     run = await record(pool, asked, source, head, taken)
-    outcome = await publish(pool, run, source.root)
+    outcome = await publish(pool, run, source.root, source.identity)
     outcome.summary = summary_of(head, taken, source)
     return outcome
 
@@ -503,6 +522,7 @@ async def resume(pool: Pool, run: str, path: Path) -> Outcome:
         head = await asyncio.to_thread(git.head, root)
     except git.GitFailed as failed:
         raise Refused(f"{path}: Git could not say what is checked out there: {failed}") from None
+    identity = inventory.identity_of(root)
     if str(root) != found["root"]:
         raise Conflict(
             f"run {run} is of the checkout at {found['root']}, and this is {root}: nothing "
@@ -514,13 +534,19 @@ async def resume(pool: Pool, run: str, path: Path) -> Outcome:
             f"{head.commit}: nothing was written. `relay ingest report --run {run}` still "
             "gives that run's report; a new `relay ingest` pins the commit that is there now"
         )
+    if head.branch != found["branch"]:
+        # The same commit on another branch may be another project's trunk (I-1-B1.5).
+        raise Conflict(
+            f"run {run} is of {found['project_id']} on {found['branch'] or 'no branch'}, and "
+            f"the checkout is now on {head.branch or 'no branch'}: nothing was written"
+        )
     if found["classifier_version"] != classify.VERSION:
         raise Conflict(
             f"run {run} was classified by version {found['classifier_version']} of the "
             f"classifier, and this is version {classify.VERSION}: nothing was written"
         )
     was = found["state"]
-    outcome = await publish(pool, run, root)
+    outcome = await publish(pool, run, root, identity)
     outcome.summary = {"was": was, "commit": found["commit_hash"], "project": found["project_id"]}
     return outcome
 

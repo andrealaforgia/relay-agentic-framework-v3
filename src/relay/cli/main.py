@@ -1918,7 +1918,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     starting.add_argument("--request-id", help=repeat)
     ingesting.add_parser(commands, which)
     given = list(sys.argv[1:] if argv is None else argv)
-    asked = parser.parse_args(given)
+    try:
+        asked = parser.parse_args(given)
+    except SystemExit as wrong:
+        # An invocation that cannot be read is answered in the form that was asked for
+        # (I-1-B1.8).
+        if given[:1] == ["ingest"] and "--json" in given and wrong.code:
+            status = {"schema": ingesting.SCHEMA, "status": "refused", "exit": 2,
+                      "message": "the command could not be read: see `relay ingest --help`"}  # fmt: skip
+            print(json.dumps(status, indent=2))
+            return 2
+        raise
     try:
         if asked.command == "ingest":
             try:

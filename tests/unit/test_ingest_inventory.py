@@ -119,9 +119,12 @@ def test_with_dirty_content_included_the_working_version_is_the_row_and_its_byte
     for path in (".env.local", "web/settings.pem"):
         assert rows[path].state == "omitted" and "not opened, and not kept" in rows[path].reason
     assert not [each for each in taken.kept.values() if b"secret" in each or b"BEGIN KEY" in each]
-    assert set(taken.kept_by_path) == {"billing/vat.py", "notes.txt"}
+    # A directory with nothing tracked in it is entered, since working files are read.
+    assert set(taken.kept_by_path) == {"billing/vat.py", "notes.txt", "scratch/a.py"}
     # Every path the clean commit had is still there once, and the new ones once.
-    assert set(rows) == set(clean) | {"notes.txt", ".env.local", "web/settings.pem", "locked.py"}
+    assert set(rows) == set(clean) | {
+        "notes.txt", ".env.local", "web/settings.pem", "locked.py", "scratch/a.py",
+    }  # fmt: skip
     unchanged = set(clean) - {"billing/vat.py", "README.md"}
     assert all(rows[path].version == "commit" for path in unchanged)
     os.chmod(repository / "locked.py", 0o644)
@@ -223,19 +226,34 @@ def test_relays_own_output_and_a_submodule_are_not_inventoried_or_entered(
 def test_a_parent_directory_that_has_become_a_link_is_not_read_through(
     repository: Path, tmp_path: Path
 ) -> None:
-    """I-2.6: the open itself refuses, whatever was checked before it."""
+    """I-2.6, I-1-B1.6: the open itself refuses, whatever was checked before it; and the
+    root is the directory that was resolved, not whatever is at its path now."""
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "app.ts").write_text("export const stolen = 1;\n")
-    assert inventory._read_inside(repository, "web/app.ts", 1000)[0] == b"export const app = 1;\n"
-    os.rename(repository / "web", repository / "web-moved")
-    os.symlink(outside, repository / "web")
-
-    with pytest.raises(OSError):
-        inventory._read_inside(repository, "web/app.ts", 1000)
-    os.symlink(outside / "app.ts", repository / "direct.ts")
-    with pytest.raises(OSError):
-        inventory._read_inside(repository, "direct.ts", 1000)
+    identity = inventory.identity_of(repository)
+    held = inventory.open_root(repository, identity)
+    try:
+        assert inventory._read_inside(held, "web/app.ts", 1000)[0] == b"export const app = 1;\n"
+        os.rename(repository / "web", repository / "web-moved")
+        os.symlink(outside, repository / "web")
+        with pytest.raises(OSError):
+            inventory._read_inside(held, "web/app.ts", 1000)
+        os.symlink(outside / "app.ts", repository / "direct.ts")
+        with pytest.raises(OSError):
+            inventory._read_inside(held, "direct.ts", 1000)
+        # The checkout itself replaced at its path: what was held is still what is read.
+        os.rename(repository, tmp_path / "the-real-one")
+        os.rename(outside, repository)
+        assert inventory._read_inside(held, "pyproject.toml", 1000)[0].startswith(b"[project]")
+        with pytest.raises(OSError):
+            inventory._read_inside(held, "app.ts", 1000)
+    finally:
+        os.close(held)
+    with pytest.raises(inventory.Moved):
+        inventory.open_root(repository, identity)
+    with pytest.raises(inventory.Moved):
+        inventory.take(repository, "0" * 40, identity=identity)
 
 
 def test_a_committed_file_of_a_sensitive_name_is_listed_and_not_read(repository: Path) -> None:
@@ -276,3 +294,146 @@ def test_an_object_that_is_not_there_is_unavailable_and_is_not_fetched(
     assert row.state == "unexamined" and "was not fetched" in row.reason
     assert not (repository / ".git" / "objects" / wanted.oid[:2] / wanted.oid[2:]).exists()
     assert not list((repository / ".git" / "objects" / "pack").glob("*.pack"))
+
+
+def test_what_is_staged_is_the_working_version_too_when_dirty_content_is_included(
+    repository: Path,
+) -> None:
+    """I-1-B1.1: a staged edit, a staged addition, a staged deletion, and a staged
+    deletion with another file put at the same path."""
+    commit = git.head(repository).commit
+    (repository / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.5\n")
+    (repository / "added.py").write_text("ADDED = 1\n")
+    (repository / "newdir").mkdir()
+    (repository / "newdir" / "deep.py").write_text("DEEP = 1\n")
+    run(repository, "rm", "-q", "README.md")
+    run(repository, "rm", "-q", "--cached", "run")
+    (repository / "run").write_text("#!/bin/sh\necho replaced\n")
+    run(repository, "add", "billing/vat.py", "added.py", "newdir/deep.py")
+
+    by_default = inventory.take(repository, commit)
+    taken = inventory.take(repository, commit, include_dirty=True)
+    rows = by_path(taken)
+
+    # By default: the commit's versions, and nothing the commit does not have.
+    assert "added.py" not in by_path(by_default) and "newdir/deep.py" not in by_path(by_default)
+    assert by_path(by_default)["README.md"].version == "commit"
+    assert {each.path: each.change for each in by_default.dirty} == {
+        "README.md": "staged", "added.py": "staged", "billing/vat.py": "staged",
+        "newdir/deep.py": "staged", "run": "staged",
+    }  # fmt: skip
+    # Included: what is in the working tree now.
+    edited = rows["billing/vat.py"]
+    assert edited.version == "working" and taken.kept[
+        edited.content.removeprefix("sha256:")
+    ].endswith(b"1.5\n")
+    assert (rows["added.py"].version, rows["added.py"].state) == ("working", "classified")
+    assert rows["newdir/deep.py"].state == "classified"
+    assert (rows["README.md"].version, rows["README.md"].state) == ("working", "absent")
+    replaced = rows["run"]
+    assert (replaced.version, replaced.language) == ("working", "shell")
+    # One entry a path in what Git said, whatever was done at it.
+    assert len({each.path for each in taken.dirty}) == len(taken.dirty) == 5
+    assert "read and kept" in {each.path: each for each in taken.dirty}["run"].working
+
+
+def test_no_limit_is_passed_by_a_working_file(repository: Path) -> None:
+    """I-1-B1.2: with no file allowed, nothing is opened and nothing kept, changed or
+    untracked; and the bytes read for classification are one allowance."""
+    commit = git.head(repository).commit
+    (repository / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.5\n")
+    (repository / "notes.py").write_text("NOTE = 1\n")
+
+    none = inventory.take(repository, commit, include_dirty=True, limits=Limits(files=0))
+
+    assert none.rows == [] and none.kept == {} and none.read == 0
+    assert [each.what for each in none.gaps] == ["unexamined"]
+    assert "limit of 0 files" in none.gaps[0].reason
+    assert {each.path: each.working for each in none.dirty}["billing/vat.py"].startswith("not read")
+
+    # The same where a working file is the first path the limit meets.
+    only = inventory.take(
+        repository,
+        commit,
+        include_dirty=True,
+        limits=Limits(files=0),
+        scopes=("billing/vat.py", "notes.py"),
+    )
+    assert only.rows == [] and only.kept == {} and only.read == 0 and len(only.gaps) == 1
+
+    tight = inventory.take(repository, commit, include_dirty=True, limits=Limits(read=5))
+    rows = by_path(tight)
+    assert tight.kept == {} and tight.read <= 5
+    assert rows["notes.py"].state == "omitted" and "bytes read" in rows["notes.py"].reason
+    # In path order: the limit falls where the order says, whatever version a path is of.
+    two = inventory.take(repository, commit, include_dirty=True, limits=Limits(files=2))
+    everything = sorted(
+        by_path(inventory.take(repository, commit, include_dirty=True)), key=os.fsencode
+    )
+    assert [each.path for each in two.rows] == everything[:2]
+    assert everything[2] in two.gaps[0].reason
+
+
+def test_only_the_directory_reached_is_looked_into_for_what_is_untracked(
+    repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1-B1.3: untracked files are found a directory at a time; a component that is
+    untracked whole supplies its files when dirty content is included, and is said to
+    have been left when it is not."""
+    commit = git.head(repository).commit
+    (repository / "component" / "inner").mkdir(parents=True)
+    (repository / "component" / "a.py").write_text("A = 1\n")
+    (repository / "component" / "inner" / "b.py").write_text("B = 1\n")
+    (repository / "component" / ".env").write_text("SECRET=1\n")
+    (repository / "build").mkdir()
+    (repository / "build" / "out.js").write_text("ignored\n")
+    asked = []
+    real = git.ignored
+    monkeypatch.setattr(
+        git, "ignored", lambda root, paths: asked.append(sorted(paths)) or real(root, paths)
+    )
+
+    left = inventory.take(repository, commit, scopes=("component",))
+
+    assert left.rows == []
+    assert [(each.path, each.change) for each in left.dirty] == [
+        ("component", "untracked directory")
+    ]
+    assert asked == [[".env", "build", "component"]] or asked == [["build", "component"]]
+    asked.clear()
+
+    taken = inventory.take(repository, commit, scopes=("component",), include_dirty=True)
+
+    assert sorted(by_path(taken)) == ["component/a.py", "component/inner/b.py"]
+    # Asked about the root, the component and the directory in it, and nowhere else.
+    assert len(asked) == 3 and not [
+        paths for paths in asked if any("billing" in each for each in paths)
+    ]
+    assert not [each for each in taken.kept.values() if b"SECRET" in each or b"ignored" in each]
+
+
+def test_a_project_adds_its_own_sensitive_names(repository: Path) -> None:
+    """I-1-B1.10."""
+    (repository / ".relay").mkdir()
+    (repository / ".relay" / "sensitive-files").write_text("# ours\ncustomers-*.csv\nlocal/*\n")
+    (repository / "customers-2026.csv").write_text("name,card\n")
+    (repository / "local").mkdir()
+    (repository / "local" / "notes.py").write_text("LOCAL = 1\n")
+    (repository / "fine.py").write_text("FINE = 1\n")
+    rules = inventory.project_rules(repository)
+    assert rules == ("customers-*.csv", "local/*")
+
+    taken = inventory.take(
+        repository,
+        git.head(repository).commit,
+        include_dirty=True,
+        sensitive=inventory.SENSITIVE + rules,
+    )
+    rows = by_path(taken)
+
+    assert rows["customers-2026.csv"].state == rows["local/notes.py"].state == "omitted"
+    assert set(taken.kept_by_path) == {"fine.py"}
+    os.symlink("/etc/passwd", repository / ".relay" / "linked")
+    (repository / ".relay" / "sensitive-files").unlink()
+    os.symlink("/etc/passwd", repository / ".relay" / "sensitive-files")
+    assert inventory.project_rules(repository) == ()

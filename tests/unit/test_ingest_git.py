@@ -74,7 +74,6 @@ def test_what_differs_is_as_git_reports_it_and_asking_writes_nothing(repository:
     index = (repository / ".git" / "index").read_bytes()
 
     differs = git.changed(repository)
-    files, directories = git.untracked(repository)
 
     assert (repository / ".git" / "index").read_bytes() == index
     assert [(each.path, each.staged, each.unstaged) for each in differs] == [
@@ -84,18 +83,76 @@ def test_what_differs_is_as_git_reports_it_and_asking_writes_nothing(repository:
     ]
     staged = differs[2]
     assert staged.head_oid != staged.index_oid and staged.head_oid and staged.index_oid
-    assert files == ["notes.txt"] and directories == ["scratch"]  # .env is ignored
-    # Git does not look inside a directory that is untracked whole.
-    assert git.untracked(repository, "scratch") == ([], [])
-    assert git.untracked(repository, "web") == ([], [])
-    (repository / "web" / "draft.ts").write_text("x\n")
-    assert git.untracked(repository, "web") == (["web/draft.ts"], [])
     assert git.ignored(repository, [".env", "notes.txt", "build/out.js", "scratch/a.py"]) == {
         ".env",
         "build/out.js",
     }
     assert git.ignored(repository, ["notes.txt"]) == set() and git.ignored(repository, []) == set()
     assert (repository / ".git" / "index").read_bytes() == index
+
+
+def test_no_more_is_taken_from_git_than_was_asked_for(repository: Path) -> None:
+    """I-1-B1.3: a large blob is not read whole to have its first bytes."""
+    (repository / "large.bin").write_bytes(os.urandom(8 * 1024 * 1024))
+    run(repository, "add", "large.bin")
+    run(repository, "commit", "-q", "-m", "large")
+    entry = next(
+        each
+        for each in git.listed(repository, git.head(repository).commit)
+        if each.path == "large.bin"
+    )
+    taken = []
+    real = git.subprocess.Popen
+
+    class Counting(real):  # type: ignore[type-arg]
+        def __init__(self, *args: object, **more: object) -> None:
+            super().__init__(*args, **more)  # type: ignore[arg-type]
+            read = self.stdout.read  # type: ignore[union-attr]
+
+            def counted(size: int = -1) -> bytes:
+                got = read(size)
+                taken.append(len(got))
+                return got
+
+            self.stdout.read = counted  # type: ignore[union-attr,method-assign]
+
+    git.subprocess.Popen = Counting  # type: ignore[misc]
+    try:
+        first = git.blob(repository, entry.oid, 1000)
+    finally:
+        git.subprocess.Popen = real  # type: ignore[misc]
+
+    assert len(first) == 1000 and sum(taken) == 1000
+
+
+def test_a_filter_the_checkout_configures_is_not_run(repository: Path, tmp_path: Path) -> None:
+    """I-1-B1.4: asking what changed runs no program the repository names."""
+    marker = tmp_path / "the-filter-ran"
+    helper = tmp_path / "helper.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n")
+    helper.chmod(0o755)
+    (repository / ".gitattributes").write_text("*.py filter=spy\n")
+    run(repository, "add", ".gitattributes")
+    run(repository, "commit", "-q", "-m", "attributes")
+    for what in ("clean", "smudge"):
+        run(repository, "config", f"filter.spy.{what}", str(helper))
+    run(repository, "config", "filter.spy.required", "true")
+    (repository / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.3\n")
+    # Git itself, asked as a person would ask, does run it.
+    run(repository, "status", "--porcelain")
+    assert marker.exists()
+    marker.unlink()
+
+    differs = git.changed(repository)
+
+    assert not marker.exists()
+    assert [each.path for each in differs] == ["billing/vat.py"]
+    # A long-running filter process is taken away with the rest.
+    run(repository, "config", "filter.other.process", str(helper))
+    without = git._no_filters(repository)
+    assert "filter.other.process=" in without and "filter.spy.required=false" in without
+    git.changed(repository)
+    assert not marker.exists()
 
 
 def test_a_file_is_classified_by_its_name_its_place_and_its_first_bytes() -> None:

@@ -205,7 +205,7 @@ async def test_a_resume_checks_where_the_checkout_is_and_a_report_does_not(
     assert refused.value.code == 7 and not (shop / ".relay").exists()
     assert first in await runs.report(database, interrupted)
     assert "ingest.completed" not in await events(database)
-    run(shop, "checkout", "-q", "--detach", first)
+    run(shop, "reset", "-q", "--hard", first)
     resumed = await runs.resume(database, interrupted, shop)
     assert resumed.summary["was"] == "inventoried"
     assert (await events(database)).count("ingest.completed") == 1
@@ -521,3 +521,214 @@ async def test_the_command_as_it_is_advertised(
     forgotten = at_a_terminal(["ingest", "forget", said["run"]], [PASSPHRASE], shell, shop)
     assert forgotten.code == 0, forgotten.printed
     assert "kept" in forgotten.shown and await count(database, "ingest_kept") == 0
+
+
+async def test_the_project_is_the_one_the_snapshot_was_pinned_for(
+    database: AsyncConnectionPool, shop: Path
+) -> None:
+    """I-1-B1.5: a branch changed after the project was told; and two trunks at one commit."""
+    await register(database, "release", shop, trunk="release")
+    asked = runs.Asked(shop)
+    source = await runs.source_of(database, asked)
+    run(shop, "checkout", "-q", "-b", "release")
+
+    with pytest.raises(runs.Conflict, match="was on main when its project was told"):
+        runs.pin(asked, source)
+
+    run(shop, "checkout", "-q", "main")
+    interrupted = await recorded_only(database, shop)
+    run(shop, "checkout", "-q", "release")  # the same commit, and another project's trunk
+    with pytest.raises(runs.Conflict, match="is of shop on main") as refused:
+        await runs.resume(database, interrupted, shop)
+    assert refused.value.code == 7 and not (shop / ".relay").exists()
+    assert "ingest.completed" not in await events(database)
+    theirs = await runs.start(database, runs.Asked(shop))
+    assert theirs.summary["project"] == "release"
+
+
+async def test_another_directory_at_the_checkouts_path_is_not_read_or_written(
+    database: AsyncConnectionPool, shop: Path, tmp_path: Path
+) -> None:
+    """I-1-B1.6."""
+    asked = runs.Asked(shop, include_dirty=True)
+    source = await runs.source_of(database, asked)
+    impostor = tmp_path / "impostor"
+    impostor.mkdir()
+    other = make_repository(impostor)
+    (other / "private.py").write_text("PRIVATE = 'of another checkout'\n")
+    os.rename(shop, tmp_path / "the-real-shop")
+    os.rename(other, shop)
+
+    with pytest.raises(runs.Conflict, match="no longer the directory"):
+        runs.pin(asked, source)
+    with pytest.raises(projections.Boundary):
+        projections.Place(shop, source.identity)
+
+    assert not (shop / ".relay").exists() and await count(database, "ingest_kept") == 0
+
+
+async def test_a_manifest_written_and_not_recorded_is_still_known_for_relays(
+    database: AsyncConnectionPool, shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1-B1.7: the file is in place, the record of it failed, and a different run
+    comes next; and an edit made while the file is being replaced is kept."""
+    first = await runs.start(database, runs.Asked(shop))
+    real = projections.advance
+
+    def written_then_killed(*given: Any) -> str | None:
+        real(*given)
+        raise OSError("killed after the rename")
+
+    monkeypatch.setattr(projections, "advance", written_then_killed)
+    with pytest.raises(OSError, match="killed after the rename"):
+        await runs.start(database, runs.Asked(shop))
+    monkeypatch.setattr(projections, "advance", real)
+    second = await runs.latest_of(database, "shop")
+    manifest = shop / ".relay/ingest/manifest.yaml"
+    assert f'run: "{second}"' in manifest.read_text()
+    async with database.connection() as connection:
+        row = await (await connection.execute("SELECT run_id FROM ingest_latest")).fetchone()
+    assert row is not None and str(row["run_id"]) == first.run  # the record is behind the file
+
+    third = await runs.start(database, runs.Asked(shop))
+
+    assert third.notes == [] and f'run: "{third.run}"' in manifest.read_text()
+
+    # A person saves an edit between Relay's look at the file and its replacement.
+    rename = os.rename
+
+    def edited_meanwhile(source: Any, target: Any, **more: Any) -> None:
+        if str(source) == "manifest.yaml":
+            manifest.write_text("my own manifest\n")
+        rename(source, target, **more)
+
+    monkeypatch.setattr(projections.os, "rename", edited_meanwhile)
+    fourth = await runs.start(database, runs.Asked(shop))
+    monkeypatch.setattr(projections.os, "rename", rename)
+
+    assert manifest.read_text() == "my own manifest\n"
+    assert [note for note in fourth.notes if "does not show this run" in note]
+    assert sorted(each.name for each in (shop / ".relay/ingest").iterdir()) == [
+        "manifest.yaml",
+        "runs",
+    ]
+    async with database.connection() as connection:
+        row = await (await connection.execute("SELECT run_id FROM ingest_latest")).fetchone()
+    assert row is not None and str(row["run_id"]) == third.run
+
+    # A file Relay moved aside and never dealt with: removed if Relay's, kept if not.
+    manifest.unlink()
+    aside = shop / ".relay/ingest/.manifest.yaml.abc.aside"
+    aside.write_bytes((shop / f".relay/ingest/runs/{third.run}/manifest.yaml").read_bytes())
+    edited = shop / ".relay/ingest/.manifest.yaml.def.aside"
+    edited.write_text("an edit that was moved aside\n")
+    fifth = await runs.start(database, runs.Asked(shop))
+    assert not aside.exists() and not edited.exists()
+    # The person's file went back to its name, and so the run's manifest was not put there.
+    assert manifest.read_text() == "an edit that was moved aside\n" and fifth.notes
+
+
+async def test_the_report_names_what_an_operator_looks_for(
+    database: AsyncConnectionPool, shop: Path
+) -> None:
+    """I-1-B1.9."""
+    (shop / ".github" / "workflows").mkdir(parents=True)
+    (shop / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    (shop / "Makefile").write_text("check:\n\ttrue\n")
+    (shop / "uv.lock").write_text("version = 1\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "ci and build")
+
+    done = await runs.start(database, runs.Asked(shop))
+    report = (shop / f".relay/ingest/runs/{done.run}/report.md").read_text()
+
+    for title, path in (
+        ("## Manifests", "- `pyproject.toml`"),
+        ("## Lockfiles", "- `uv.lock`"),
+        ("## Build files", "- `Makefile`"),
+        ("## Continuous integration", "- `.github/workflows/ci.yml`"),
+        ("## Directories that hold tests", "- `billing/tests`"),
+    ):
+        assert report.index(title) < report.index(path)
+    assert await runs.report(database, done.run) == report
+
+
+async def test_what_the_command_refuses_and_what_a_project_keeps_out(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-1-B1.1, B1.2, B1.8, B1.10, at the command."""
+    (shop / ".relay").mkdir()
+    (shop / ".relay" / "sensitive-files").write_text("customers-*.csv\n")
+    (shop / "customers-2026.csv").write_text("name,card\n")
+    (shop / "ledger.txt").write_text("private ledger\n")
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.5\n")
+    run(shop, "add", "billing/vat.py")  # staged, and nothing unstaged
+
+    none = with_no_terminal(
+        ["ingest", ".", "--include-dirty", "--max-files", "0", "--json"], shell, shop
+    )
+    said = json.loads(none.out)
+    assert (none.code, said["summary"]["paths"], said["summary"]["bytes_kept"]) == (0, 0, 0)
+    assert await count(database, "ingest_kept") == 0
+
+    ran = with_no_terminal(
+        ["ingest", ".", "--include-dirty", "--sensitive", "ledger.*", "--json"], shell, shop
+    )
+    done = json.loads(ran.out)
+    assert ran.code == 0, ran.printed
+    found = await runs.read(database, done["run"])
+    assert found is not None
+    rows = {each["path"]: each for each in found["rows"]}
+    assert (rows["billing/vat.py"]["version"], rows["billing/vat.py"]["state"]) == (
+        "working",
+        "classified",
+    )
+    async with database.connection() as connection:
+        kept = await (
+            await connection.execute(
+                "SELECT k.bytes FROM ingest_kept k JOIN ingest_kept_of o USING (digest) "
+                "WHERE o.run_id = %s AND o.path = 'billing/vat.py'",
+                (found["run_id"],),
+            )
+        ).fetchone()
+        everything = await (await connection.execute("SELECT bytes FROM ingest_kept")).fetchall()
+    assert kept is not None and bytes(kept["bytes"]).endswith(b"1.5\n")
+    assert rows["customers-2026.csv"]["state"] == rows["ledger.txt"]["state"] == "omitted"
+    assert not [
+        each
+        for each in everything
+        if b"card" in bytes(each["bytes"]) or b"ledger" in bytes(each["bytes"])
+    ]
+    assert {"customers-*.csv", "ledger.*"} <= set(found["configuration"]["sensitive"])
+    plain = await runs.start(database, runs.Asked(shop))
+    other = await runs.read(database, plain.run)
+    assert other is not None and other["configuration_hash"] != found["configuration_hash"]
+
+    dry = with_no_terminal(["ingest", ".", "--dry-run", "--include-dirty"], shell, shop)
+    assert "copy the bytes read into Relay's store" in dry.printed
+    assert projections.SENSITIVE_SENTENCE in dry.printed
+
+    # Options that mean nothing to what was asked: refused, and nothing done.
+    interrupted = await recorded_only(database, shop)
+    resumed = with_no_terminal(
+        ["ingest", "resume", interrupted, "--dry-run", "--json"], shell, shop
+    )
+    assert (resumed.code, json.loads(resumed.out)["status"]) == (2, "refused")
+    assert "--dry-run" in json.loads(resumed.out)["message"]
+    assert not (shop / f".relay/ingest/runs/{interrupted}").exists()
+    await authority.set_first(database, PASSPHRASE)
+    forgetting = at_a_terminal(
+        ["ingest", "forget", done["run"], "--dry-run"], [PASSPHRASE], shell, shop
+    )
+    assert forgetting.code == 2 and "passphrase" not in forgetting.shown.lower()
+    assert await count(database, "ingest_kept_of") == 1
+    for wrong in (
+        ["--max-files", "bad"],
+        ["--verify"],
+        ["--no-such-option"],
+        ["--max-files", "-1"],
+    ):
+        answered = with_no_terminal(["ingest", ".", "--json", *wrong], shell, shop)
+        assert (answered.code, json.loads(answered.out)["exit"]) == (2, 2), wrong
+        assert json.loads(answered.out)["schema"] == "relay.ingest.status/1"
+    assert with_no_terminal(["ingest", "status", "--scope", "billing"], shell, shop).code == 2
