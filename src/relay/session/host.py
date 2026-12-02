@@ -167,7 +167,9 @@ class Abandon:
     def now(self) -> None:
         self.asked = True
         if self.group:
-            with contextlib.suppress(ProcessLookupError):
+            # A group whose leader has exited and is not yet reaped cannot be signalled
+            # on macOS, and says so as a refusal: it is gone all the same.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.group, signal.SIGKILL)
 
 
@@ -284,7 +286,7 @@ async def call(
         except TimeoutError:
             ended_for = f"the call ran longer than {launch.timeout:g}s and was ended"
     finally:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
         with contextlib.suppress(Exception):
             await process.wait()
