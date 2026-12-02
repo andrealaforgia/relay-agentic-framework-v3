@@ -644,14 +644,23 @@ async def forget(pool: Pool, run: str) -> dict[str, Any]:
     except ValueError:
         raise Refused(f"there is no ingestion run {run}") from None
     async with pool.connection() as connection, connection.transaction():
+        whose = await (
+            await connection.execute(
+                "SELECT project_id FROM ingestion_runs WHERE run_id = %s", (identity,)
+            )
+        ).fetchone()
+        if whose is None:
+            raise Refused(f"there is no ingestion run {run}")
+        # The lock every change of what a run's claims show takes, and every writer of
+        # their file: a forget is wholly before one of those or wholly after (I-2-B1.6).
+        await _lock(connection, whose["project_id"])
         row = await (
             await connection.execute(
                 "SELECT project_id, forgotten_at FROM ingestion_runs WHERE run_id = %s FOR UPDATE",
                 (identity,),
             )
         ).fetchone()
-        if row is None:
-            raise Refused(f"there is no ingestion run {run}")
+        assert row is not None
         if row["forgotten_at"] is not None:
             return {"run": run, "files": 0, "contents_removed": 0, "already": True}
         await _lock_kept(connection)

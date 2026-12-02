@@ -125,21 +125,31 @@ def _text(outcome: dict[str, Any]) -> str:
     return "\n".join(said)
 
 
+def _line(indent: str, text: str) -> str:
+    """One line of what Relay says, whatever is in the text an author or a repository
+    supplied: a key, a scope, a reason, a file's name (I-2-B1.9)."""
+    return indent + claims._plain(text)
+
+
 def _claim_text(claim: dict[str, Any]) -> str:
     said = [
-        f"{claim['claim']}  [{claim['kind']}, scope {claim['scope']}]",
-        f"  {claims._plain(claim['statement'])}",
-        (
-            f"  asserted: {claim['asserted_status']}, by {claims._plain(claim['asserted_by'])}; "
-            f"confidence as asserted: {claim['confidence']}"
+        _line("", f"{claim['claim']}  [{claim['kind']}, scope {claim['scope']}]"),
+        _line("  ", claim["statement"]),
+        _line("  ", f"asserted: {claim['asserted_status']}, by {claim['asserted_by']}"),
+        _line(
+            "  ",
+            f"confidence as asserted: {claim['confidence']} ({claim['confidence_rationale']})",
         ),
     ]
     if claim["disputed"]:
-        said.append("  disputed by: " + "; ".join(claim["disputed_by"]))
+        said.append(_line("  ", "disputed by: " + "; ".join(claim["disputed_by"])))
     for cited in claim["citations"]:
         said.append(
-            f"  Relay checked the citation ({cited['relationship']}): {cited['citation']}"
-            + ("" if cited["bytes_available"] else " (these bytes are no longer kept)")
+            _line(
+                "  ",
+                f"Relay checked the citation ({cited['relationship']}) at "
+                f"{cited['citations_checked_at']}: {cited['citation']}. Its bytes: {cited['bytes']}",
+            )
         )
     for relation in claim["relations"]:
         said.append(
@@ -161,7 +171,9 @@ async def _claims(
         if len(words) != 2:
             return ended(2, "refused", "`relay ingest claims propose FILE` takes one file")
         try:
-            data = Path(words[1]).read_bytes()
+            # No more of it is read than a proposal may be, and one byte (I-2-B1.10).
+            with open(words[1], "rb") as handed:  # noqa: ASYNC230, PTH123 - one bounded read
+                data = handed.read(claims.LARGEST_PROPOSAL + 1)
         except OSError as cannot:
             return ended(2, "refused", f"{words[1]} could not be read: {cannot.strerror}")
         receipt = await claims.propose(
@@ -183,11 +195,11 @@ async def _claims(
                 f"{receipt['claims_revision']}"
             )
             for each in receipt["recorded"]:
-                print(f"  recorded {each['key']}: {each['claim']}")
+                print(_line("  ", f"recorded {each['key']}: {each['claim']}"))
                 for dropped in each["dropped_relations"]:
-                    print(f"    relation dropped: {dropped}")
+                    print(_line("    ", f"relation dropped: {dropped}"))
             for each in receipt["refused"]:
-                print(f"  refused {each['key']} ({each['check']}): {each['reason']}")
+                print(_line("  ", f"refused {each['key']} ({each['check']}): {each['reason']}"))
             print(
                 "Relay checked that each citation exists. It did not check that any of them "
                 "supports its claim."
@@ -252,7 +264,12 @@ async def _claims(
                     f"{len(each['recorded'])} recorded, {len(each['refused'])} refused"
                 )
                 for refused in each["refused"]:
-                    print(f"  refused {refused['key']} ({refused['check']}): {refused['reason']}")
+                    print(
+                        _line(
+                            "  ",
+                            f"refused {refused['key']} ({refused['check']}): {refused['reason']}",
+                        )
+                    )
             if not receipts:
                 print(f"run {run} has had no proposal")
         return ended(0, "listed", None, run=run, proposals=receipts)
@@ -394,6 +411,10 @@ async def run(
                 try:
                     project = await select_project(pool, asked.project, os.environ, Path.cwd())
                 except NoProject as none:
+                    if asked.project or os.environ.get("RELAY_PROJECT"):
+                        # A project was named, and is not one: that is the answer, and
+                        # the checkout is not asked instead (I-2-B1.5).
+                        return ended(2, "refused", str(none))
                     try:
                         here = runs.Asked(Path.cwd(), at_this_commit=True)
                         project = (await runs.source_of(pool, here)).project

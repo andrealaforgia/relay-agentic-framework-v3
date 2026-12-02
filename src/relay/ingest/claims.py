@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import posixpath
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,12 @@ EXAMPLE = """{"schema": "relay.ingest.proposal/1",
                  "relationship": "supports", "rationale": "defines vat()"}]}]}"""
 
 
+def _utc(at: datetime) -> str:
+    """An instant as text, the same whatever time zone the session that read it is in:
+    what is rendered from it has one digest (I-2-B1.7)."""
+    return at.astimezone(UTC).isoformat()
+
+
 def _plain(text: str) -> str:
     """Text an author wrote, on one line and with nothing a terminal or a page would obey."""
     return " ".join("".join(each if each.isprintable() else " " for each in text).split())
@@ -69,6 +77,10 @@ class Decision:
     evidence: list[tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=list)
     refused: tuple[str, str] | None = None
     dropped: list[str] = field(default_factory=list)
+    # The relations that are well formed, and whose target can be one: the only ones
+    # the graph is made of (I-2-B1.1).
+    relations: list[dict[str, Any]] = field(default_factory=list)
+    scope: str = "."
 
     def refuse(self, failed: str, reason: str) -> None:
         if self.refused is None:
@@ -244,6 +256,9 @@ def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> No
     scope = said.get("scope")
     if not isinstance(scope, str) or not scope or scope.startswith("/") or ".." in scope.split("/"):
         return decision.refuse("scope", '"scope" is a path of the checkout, or "."')
+    # One spelling of a scope: the coverage rule is asked of it, and it is what is
+    # stored (I-2-B1.4).
+    scope = decision.scope = posixpath.normpath(scope)
     if scope == ".":
         if scopes or run["gaps"]:
             covered = ", ".join(scopes) or "the checkout, with parts not listed"
@@ -251,10 +266,11 @@ def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> No
                 "scope",
                 f'this run does not cover the whole checkout ({covered}), so no claim of scope "." is taken from it',
             )
-    elif scopes and not inventory._selects(scopes, scope.rstrip("/")):
+    elif scopes and not inventory._selects(scopes, scope):
         return decision.refuse(
             "scope", f"the scope {scope} is outside the run's ({', '.join(scopes)})"
         )
+    relations = []
     for relation in said.get("relations", []):
         if not isinstance(relation, dict) or relation.get("type") not in RELATIONS:
             return decision.refuse(
@@ -264,35 +280,43 @@ def _judge_claim(decision: Decision, run: dict[str, Any], known: set[str]) -> No
         if (by_key is None) == (by_claim is None) or not isinstance(by_key or by_claim, str):
             return decision.refuse(
                 "relations",
-                'a relation names its target by "key", of this proposal, or by "claim", of this run: one of them',
+                'a relation names its target by "key", of this proposal, or by "claim", of '
+                "this run: one of them",
             )
         if by_key == decision.key:
             return decision.refuse("relations", "a claim is not related to itself")
         if by_claim is not None and by_claim not in known:
-            return decision.refuse("relations", f"there is no claim {by_claim} in this run")
+            # The same rule for a target named either way: what rests on a claim that is
+            # not there is refused, and any other relation to it is dropped (I-2-B1.2).
+            if relation["type"] in RESTS_ON:
+                return decision.refuse(
+                    "relations", f"it rests on claim {by_claim}, and there is none in this run"
+                )
+            decision.dropped.append(f"{relation['type']} {by_claim}: no such claim in this run")
+            continue
+        relations.append(relation)
+    decision.relations = relations
     return None
 
 
 def _settle_graph(decisions: dict[str, Decision]) -> None:
     """What the relations between a proposal's claims decide, whatever order the claims
-    came in (I-2.5, I-2-R2.7)."""
+    came in: each decision, and each reason, is a function of the set of claims
+    (I-2.5, I-2-R2.7, I-2-B1.3)."""
 
     def rests_on(decision: Decision) -> list[str]:
-        return [
+        return sorted(
             each["key"]
-            for each in decision.said.get("relations", [])
-            if each.get("type") in RESTS_ON and each.get("key") is not None
-        ]
+            for each in decision.relations
+            if each["type"] in RESTS_ON and each.get("key") is not None
+        )
 
     for decision in decisions.values():
-        if decision.refused is None:
-            for target in rests_on(decision):
-                if target not in decisions:
-                    decision.refuse(
-                        "relations", f"it rests on {target}, which is not in this proposal"
-                    )
+        missing = [each for each in rests_on(decision) if each not in decisions]
+        if decision.refused is None and missing:
+            decision.refuse("relations", f"it rests on {missing[0]}, which is not in this proposal")
     # A claim that rests on itself, by any path: every claim of such a cycle.
-    for key, decision in sorted(decisions.items()):
+    for key, decision in decisions.items():
         seen, ahead = set(), [each for each in rests_on(decision) if each in decisions]
         while ahead:
             at = ahead.pop()
@@ -304,23 +328,26 @@ def _settle_graph(decisions: dict[str, Decision]) -> None:
             if at not in seen:
                 seen.add(at)
                 ahead += [each for each in rests_on(decisions[at]) if each in decisions]
-    # Refusal spreads to what rests on a refused claim, until nothing more is refused.
+    # Refusal spreads to what rests on a refused claim. First which claims, to a fixed
+    # point; then why, from the settled set, naming the first such claim by key.
+    refused = {key for key, each in decisions.items() if each.refused is not None}
     spreading = True
     while spreading:
         spreading = False
-        for decision in decisions.values():
-            if decision.refused is not None:
-                continue
-            for target in sorted(rests_on(decision)):
-                if decisions[target].refused is not None:
-                    decision.refuse("relations", f"it rests on {target}, which was refused")
-                    spreading = True
-                    break
+        for key, decision in decisions.items():
+            if key not in refused and any(each in refused for each in rests_on(decision)):
+                refused.add(key)
+                spreading = True
+    for key in sorted(refused):
+        decision = decisions[key]
+        if decision.refused is None:
+            first = next(each for each in rests_on(decision) if each in refused)
+            decision.refuse("relations", f"it rests on {first}, which was refused")
     # Any other relation to a claim that is not recorded is dropped, and the claim kept.
     for decision in decisions.values():
         if decision.refused is not None:
             continue
-        for relation in decision.said.get("relations", []):
+        for relation in decision.relations:
             target = relation.get("key")
             if target is None or relation["type"] in RESTS_ON:
                 continue
@@ -445,7 +472,7 @@ async def propose(
             "run": said["run"],
             "commit": found["commit_hash"],
             "handed_in_by": by,
-            "judged_at": now["at"].isoformat(),
+            "judged_at": _utc(now["at"]),
             "claims_revision": revision,
             "recorded": [
                 {
@@ -482,7 +509,7 @@ async def propose(
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     claim, found["run_id"], proposal, decision.position, decision.key, told["kind"],
-                    told["statement"].strip(), told["scope"], told["status"], by, told["confidence"],
+                    told["statement"].strip(), decision.scope, told["status"], by, told["confidence"],
                     told["confidence_rationale"].strip(),
                 ),
             )  # fmt: skip
@@ -491,28 +518,31 @@ async def propose(
                 evidence = await (
                     await connection.execute(
                         "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, "
-                        "first_line, last_line, content, checked_at) VALUES (%s, %s, 'file', %s, "
-                        "%s, %s, %s, %s, %s) ON CONFLICT (run_id, path, version, first_line, "
+                        "first_line, last_line, content) VALUES (%s, %s, 'file', %s, "
+                        "%s, %s, %s, %s) ON CONFLICT (run_id, path, version, first_line, "
                         "last_line, content) DO UPDATE SET path = EXCLUDED.path RETURNING evidence_id",
                         (uuid.uuid7(), found["run_id"], row["path"], row["version"], first, last,
-                         row["content"], now["at"]),
+                         row["content"]),
                     )
                 ).fetchone()  # fmt: skip
                 assert evidence is not None
                 await connection.execute(
-                    "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale) "
-                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale, "
+                    "checked_at) VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                     (
                         claim,
                         evidence["evidence_id"],
                         given["relationship"],
                         given.get("rationale", ""),
+                        # When Relay read it for this claim: a location two proposals
+                        # cite was read for each (I-2-B1.8).
+                        now["at"],
                     ),
                 )
         for decision in decisions.values():
             if decision.refused is not None:
                 continue
-            for relation in decision.said.get("relations", []):
+            for relation in decision.relations:
                 target = relation.get("claim") or recorded.get(relation["key"])
                 if target is None:
                     continue  # dropped, and said so on the receipt
@@ -609,7 +639,7 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
         "ORDER BY p.revision, c.position"
     )
     found["support"] = await rows(
-        "SELECT s.claim_id, s.relationship, s.rationale, e.* FROM ingest_support s "
+        "SELECT s.claim_id, s.relationship, s.rationale, s.checked_at, e.* FROM ingest_support s "
         "JOIN ingest_evidence e USING (evidence_id) WHERE e.run_id = %s "
         'ORDER BY s.claim_id, e.path COLLATE "C", e.first_line NULLS FIRST, e.last_line, s.relationship'
     )
@@ -679,9 +709,14 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                         "citation": citation(found, each),
                         "relationship": each["relationship"],
                         "rationale": each["rationale"],
-                        "citations_checked_at": each["checked_at"].isoformat(),
-                        "bytes_available": each["version"] == inventory.COMMIT
-                        or found["forgotten_at"] is None,
+                        "citations_checked_at": _utc(each["checked_at"]),
+                        # What can be said now of the bytes that were checked then. Of a
+                        # committed version Relay keeps nothing, and has not looked since.
+                        "bytes": "in the repository when checked; not looked for since"
+                        if each["version"] == inventory.COMMIT
+                        else "kept by Relay"
+                        if found["forgotten_at"] is None
+                        else "no longer kept: cannot be checked again",
                     }
                     for each in by_claim.get(identity, [])
                 ],
@@ -715,7 +750,7 @@ LEGEND = (
 def render(found: dict[str, Any]) -> bytes:
     """`claims.md` of a run's current revision, from the store and nothing else."""
     revision = found["claims_revision"]
-    made = found["revisions"][-1]["made_at"].isoformat() if found["revisions"] else ""
+    made = _utc(found["revisions"][-1]["made_at"]) if found["revisions"] else ""
     run = str(found["run_id"])
     text = [
         (
@@ -745,16 +780,12 @@ def render(found: dict[str, Any]) -> bytes:
                 f"- Confidence, as asserted: {claim['confidence']} ({_plain(claim['confidence_rationale'])})",
             ]
             if claim["disputed"]:
-                text.append("- **Disputed** by " + "; ".join(claim["disputed_by"]))
+                text.append("- **Disputed** by " + _plain("; ".join(claim["disputed_by"])))
             for cited in claim["citations"]:
                 text.append(
-                    f"- Relay checked the citation ({cited['relationship']}): `{cited['citation']}`, "
-                    f"at {cited['citations_checked_at']}"
-                    + (
-                        ""
-                        if cited["bytes_available"]
-                        else ". These bytes are no longer kept, and cannot be checked again"
-                    )
+                    f"- Relay checked the citation ({cited['relationship']}): "
+                    f"`{_plain(cited['citation'])}`, at {cited['citations_checked_at']}. "
+                    f"Its bytes: {cited['bytes']}"
                     + (f". {_plain(cited['rationale'])}" if cited["rationale"] else "")
                 )
             if not claim["citations"]:
@@ -788,13 +819,20 @@ async def read(pool: Pool, run: str) -> dict[str, Any]:
         identity = uuid.UUID(run)
     except ValueError:
         raise Refused(f"there is no ingestion run {run}") from None
-    async with pool.connection() as connection, connection.transaction():
-        exists = await (
-            await connection.execute("SELECT 1 FROM ingestion_runs WHERE run_id = %s", (identity,))
-        ).fetchone()
-        if exists is None:
-            raise Refused(f"there is no ingestion run {run}")
-        return await _read(connection, identity)
+    async with pool.connection() as connection:
+        # One snapshot: the claims shown are those of the revision shown (I-2-B1.6).
+        await connection.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        try:
+            exists = await (
+                await connection.execute(
+                    "SELECT 1 FROM ingestion_runs WHERE run_id = %s", (identity,)
+                )
+            ).fetchone()
+            if exists is None:
+                raise Refused(f"there is no ingestion run {run}")
+            return await _read(connection, identity)
+        finally:
+            await connection.execute("ROLLBACK")
 
 
 async def publish(
@@ -818,11 +856,17 @@ async def publish(
             raise BoundaryRefused(str(refused)) from None
         async with pool.connection() as connection, connection.transaction():
             await _lock(connection, found["project_id"])
+            # Under the lock every change of revision takes, proposals and `forget`
+            # alike: what is read here is current until the file is in place.
             now = await _read(connection, found["run_id"])
-            if now["claims_revision"] != found["claims_revision"]:
-                # Another revision was made since this one was read: its writer writes it.
-                found = now
-            text = render(found)
-            ours = {each["digest"] for each in found["revisions"]}
+            text = render(now)
+            ours = {each["digest"] for each in now["revisions"]}
+            if projections.digest(text) != now["revisions"][-1]["digest"]:
+                # What would be written is not what this revision was recorded as: it
+                # is not written, since a later writer could not know it for Relay's.
+                return (
+                    f".relay/ingest/runs/{run}/{CLAIMS} was not written: revision "
+                    f"{now['claims_revision']} does not render as it was recorded"
+                )
             left = projections.advance(mine, CLAIMS, text, ours)
     return f".relay/ingest/runs/{run}/{left}" if left else None

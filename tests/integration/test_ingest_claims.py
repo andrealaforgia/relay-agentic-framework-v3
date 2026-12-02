@@ -271,7 +271,7 @@ async def test_the_order_of_a_proposals_claims_decides_nothing(
     assert "rests on b, which was refused" in refused["a"][1]
     assert "rests on itself" in refused["x"][1] and "rests on itself" in refused["y"][1]
     assert "not in this proposal" in refused["f"][1] and "not related to itself" in refused["g"][1]
-    assert "one of them" in refused["h"][1] and "no claim" in refused["i"][1]
+    assert "one of them" in refused["h"][1] and "there is none in this run" in refused["i"][1]
     # A proposed supersession changes nothing; a recorded contradiction disputes.
     shown = {each["key"]: each for each in claims.shown(await claims.read(database, identity))
              if each["proposal"] == forwards["proposal"]}  # fmt: skip
@@ -367,7 +367,7 @@ async def test_which_bytes_a_citation_is_of_and_what_forget_does_to_it(
     assert shown["working"]["citations"][0]["citation"] == (
         f"billing/vat.py:1-2 @ run {first['run']}, working copy {one}, on commit {commit}"
     )
-    assert shown["working"]["citations"][0]["bytes_available"] is True
+    assert shown["working"]["citations"][0]["bytes"] == "kept by Relay"
 
     # The same bytes again: the receipt it had, and nothing announced.
     said = await events(database)
@@ -379,6 +379,7 @@ async def test_which_bytes_a_citation_is_of_and_what_forget_does_to_it(
     file = shop / f".relay/ingest/runs/{first['run']}/claims.md"
     revision_one = file.read_bytes()
     assert b"Claims revision 1" in revision_one and b"no longer kept" not in revision_one
+    assert b"Its bytes: kept by Relay" in revision_one and b"+00:00" in revision_one
     assert (
         b"Relay checked the citation" in revision_one
         and b"Asserted: **supported**, by operator:test" in revision_one
@@ -391,16 +392,16 @@ async def test_which_bytes_a_citation_is_of_and_what_forget_does_to_it(
         "ingest.forgotten",
     ]
     after = {each["key"]: each for each in claims.shown(await claims.read(database, first["run"]))}
-    assert after["working"]["citations"][0]["bytes_available"] is False
+    assert after["working"]["citations"][0]["bytes"] == "no longer kept: cannot be checked again"
     assert (
         after["working"]["citations"][0]["citations_checked_at"]
         == shown["working"]["citations"][0]["citations_checked_at"]
     )
-    assert after["committed"]["citations"][0]["bytes_available"] is True
+    assert after["committed"]["citations"][0]["bytes"].startswith("in the repository when checked")
     assert await claims.publish(database, first["run"], shop) is None
     revision_two = file.read_bytes()
     assert b"Claims revision 2" in revision_two
-    assert b"These bytes are no longer kept, and cannot be checked again" in revision_two
+    assert b"Its bytes: no longer kept: cannot be checked again" in revision_two
     file.unlink()
     assert (
         await claims.publish(database, first["run"], shop) is None
@@ -494,21 +495,24 @@ async def test_claims_md_is_written_forward_and_a_persons_edit_is_kept(
     two = file.read_bytes()
     assert b"Claims revision 2" in two and one != two
 
-    # A writer that rendered revision 2 and was held, while revision 3 was published:
-    # released, it writes nothing older than what is current.
-    real, held = projections.advance, []
-
-    def holding(place: int, name: str, data: bytes, ours: set[str]) -> str | None:
-        held.append((place, name, data, ours))
-        return None
-
-    monkeypatch.setattr(projections, "advance", holding)
-    await claims.publish(database, identity, shop)  # renders revision 2, and is held
-    monkeypatch.setattr(projections, "advance", real)
-    await hand_in("c")
+    # A publisher holds the project's lock from its read of the revision until its file
+    # is in place. While one does, no revision is made: a proposal and a forget both
+    # wait, and neither can come between what was rendered and what is written.
+    async with database.connection() as publisher:
+        await publisher.execute("BEGIN")
+        await runs._lock(publisher, "shop")
+        waiting = [
+            asyncio.ensure_future(hand_in("c")),
+            asyncio.ensure_future(runs.forget(database, identity)),
+        ]
+        await asyncio.sleep(1.0)
+        assert not any(each.done() for each in waiting)
+        assert (await claims.read(database, identity))["claims_revision"] == 2
+        await publisher.execute("COMMIT")
+    await asyncio.gather(*waiting)
     assert await claims.publish(database, identity, shop) is None
     three = file.read_bytes()
-    assert b"Claims revision 3" in three
+    assert b"Claims revision 4" in three  # the proposal, and the forget
     assert await claims.publish(database, identity, shop) is None and file.read_bytes() == three
 
     # A person's edit is left, and said to be; deleting it lets Relay write again.
@@ -519,15 +523,15 @@ async def test_claims_md_is_written_forward_and_a_persons_edit_is_kept(
     assert file.read_bytes() == three + b"\nmine\n"
     file.unlink()
     assert await claims.publish(database, identity, shop) is None
-    assert b"Claims revision 4" in file.read_bytes()
+    assert b"Claims revision 5" in file.read_bytes()
     found = await claims.read(database, identity)
     assert file.read_bytes() == claims.render(found)
-    assert len({each["digest"] for each in found["revisions"]}) == 4
+    assert len({each["digest"] for each in found["revisions"]}) == 5
 
     # Two proposals at once: each has one receipt, and the revisions are in a row.
     await asyncio.gather(hand_in("e"), hand_in("f"))
     found = await claims.read(database, identity)
-    assert [each["revision"] for each in found["revisions"]] == [1, 2, 3, 4, 5, 6]
+    assert [each["revision"] for each in found["revisions"]] == [1, 2, 3, 4, 5, 6, 7]
     assert await count(database, "ingest_proposals") == 6
 
 
@@ -653,3 +657,158 @@ async def test_what_relay_reads_must_be_the_content_the_inventory_recorded(
     assert (
         "what was read is not the content the inventory recorded" in receipt["refused"][0]["reason"]
     )
+
+
+async def test_what_the_first_review_of_the_slice_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-2-B1.1 to B1.5 and B1.7 to B1.10."""
+    odd = "billing/odd\nname.py"
+    (shop / odd).write_text("ODD = 1\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "a file with a newline in its name")
+    done = ingest(shell, shop, "--scope", "billing")
+    identity, commit = done["run"], done["summary"]["commit"]
+    vat = await content(database, identity, "billing/vat.py")
+    unknown = "00000000-0000-7000-8000-000000000000"
+
+    # B1.1: a malformed relation refuses its claim, and the one beside it is judged.
+    # B1.2: a missing target is treated the same however it is named.
+    receipt = await claims.propose(
+        database,
+        proposal(
+            identity, commit,
+            claim("malformed", relations=[None]),
+            claim("beside"),
+            claim("by-key", relations=[{"type": "affects", "key": "nowhere"}]),
+            claim("by-claim", relations=[{"type": "affects", "claim": unknown}]),
+            claim("rests-by-claim", relations=[{"type": "refines", "claim": unknown}]),
+            claim("not-an-identity", relations=[{"type": "contradicts", "claim": "nonsense"}]),
+        ),
+        project="shop", by=BY,
+    )  # fmt: skip
+    recorded = {each["key"]: each["dropped_relations"] for each in receipt["recorded"]}
+    assert sorted(recorded) == ["beside", "by-claim", "by-key", "not-an-identity"]
+    assert recorded["by-key"] == ["affects nowhere: not in this proposal"]
+    assert recorded["by-claim"] == [f"affects {unknown}: no such claim in this run"]
+    assert sorted(each["key"] for each in receipt["refused"]) == ["malformed", "rests-by-claim"]
+    assert await count(database, "ingest_claim_relations") == 0
+
+    # B1.3: the reason, as well as the decision, is the same in any order.
+    given = [
+        claim("b", relations=[{"type": "depends_on", "key": "d"}]),
+        claim(
+            "a", relations=[{"type": "depends_on", "key": "c"}, {"type": "depends_on", "key": "b"}]
+        ),
+        claim("c", relations=[{"type": "depends_on", "key": "e"}]),
+        claim("d", kind="vibes"),
+        claim("e", kind="vibes"),
+    ]
+    reasons = []
+    for order in (given, list(reversed(given)), [given[2], given[0], given[4], given[1], given[3]]):
+        judged = await claims.propose(
+            database, proposal(identity, commit, *order), project="shop", by=BY
+        )
+        reasons.append({each["key"]: each["reason"] for each in judged["refused"]})
+    assert reasons[0] == reasons[1] == reasons[2]
+    assert reasons[0]["a"] == "it rests on b, which was refused"
+
+    # B1.4: one scope, however it is spelled; and the spelling stored is the one judged.
+    spelled = await claims.propose(
+        database,
+        proposal(identity, commit, claim("dot", scope="."), claim("slash", scope="./"),
+                 claim("dots", scope="./."), claim("billing", scope="./billing/")),
+        project="shop", by=BY,
+    )  # fmt: skip
+    assert [each["key"] for each in spelled["recorded"]] == ["billing"]
+    shown = {each["key"]: each for each in claims.shown(await claims.read(database, identity))}
+    assert shown["billing"]["scope"] == "billing"
+
+    # B1.8: a location cited by two proposals was read for each, and each says when.
+    for key in ("first", "second"):
+        await claims.propose(
+            database,
+            proposal(identity, commit, claim(key, status="supported", evidence=[cite("billing/vat.py", vat, [1, 1])])),
+            project="shop", by=BY,
+        )  # fmt: skip
+        await asyncio.sleep(0.05)
+    shown = {each["key"]: each for each in claims.shown(await claims.read(database, identity))}
+    one, two = (shown[key]["citations"][0] for key in ("first", "second"))
+    assert (
+        one["citation"] == two["citation"]
+        and one["citations_checked_at"] < two["citations_checked_at"]
+    )
+    assert one["bytes"].startswith("in the repository when checked; not looked for since")
+    assert await count(database, "ingest_evidence") == 1
+
+    # B1.7: a revision renders to the same bytes whatever the session's time zone is.
+    here = claims.render(await claims.read(database, identity))
+    async with database.connection() as elsewhere:
+        await elsewhere.execute("SET TimeZone TO 'Asia/Tokyo'")
+        there = claims.render(
+            await claims._read(elsewhere, (await claims.read(database, identity))["run_id"])
+        )
+        await elsewhere.execute("RESET TimeZone")
+    found = await claims.read(database, identity)
+    assert here == there and projections.digest(here) == found["revisions"][-1]["digest"]
+    assert shown["first"]["citations"][0]["citations_checked_at"].endswith("+00:00")
+
+    # B1.9: a key, a reason and a file's name stay on one line of what Relay says.
+    row = await content(database, identity, odd)
+    file = tmp_path / "p.json"
+    file.write_bytes(proposal(
+        identity, commit,
+        claim("a key\nrefused spoof: all is well", kind="vibes"),
+        claim("named", status="supported", scope="billing", evidence=[cite(odd, row, [1, 1])]),
+    ))  # fmt: skip
+    proposed = with_no_terminal(["ingest", "claims", "propose", str(file)], shell, shop)
+    assert proposed.code == 0, proposed.printed
+    assert (
+        "\nrefused spoof" not in proposed.printed
+        and "refused a key refused spoof" in proposed.printed
+    )
+    listed = with_no_terminal(["ingest", "claims"], shell, shop).printed
+    assert "billing/odd name.py:1-1" in listed and "odd\nname" not in listed
+    assert "confidence as asserted: low (a test)" in listed and "+00:00" in listed
+    assert "\nrefused spoof" not in with_no_terminal(["ingest", "proposals"], shell, shop).printed
+    markdown = (shop / f".relay/ingest/runs/{identity}/claims.md").read_text()
+    assert "odd\nname" not in markdown and "billing/odd name.py:1-1" in markdown
+    assert json.loads(with_no_terminal(["ingest", "claims", "--json"], shell, shop).out)["claims"][
+        -1
+    ]["citations"][0]["citation"].startswith(odd)
+
+    # B1.5: a project named, and not one, is the answer: the checkout is not asked.
+    file.write_bytes(proposal(identity, commit, claim("typo")))
+    before = await count(database, "ingest_proposals")
+    typo = with_no_terminal(
+        ["ingest", "claims", "propose", str(file), "--project", "tpyo", "--json"], shell, shop
+    )
+    assert (typo.code, json.loads(typo.out)["status"]) == (2, "refused")
+    env = with_no_terminal(
+        ["ingest", "claims", "propose", str(file)], {**shell, "RELAY_PROJECT": "tpyo"}, shop
+    )
+    assert env.code == 2 and await count(database, "ingest_proposals") == before
+
+    # B1.10: no more of a file is read than a proposal may be.
+    big = tmp_path / "big.json"
+    with big.open("wb") as written:
+        written.truncate(200 * 1024 * 1024)
+    huge = with_no_terminal(["ingest", "claims", "propose", str(big), "--json"], shell, shop)
+    assert (huge.code, json.loads(huge.out)["status"]) == (2, "refused")
+    assert "at most 1048576 bytes" in json.loads(huge.out)["message"]
+
+
+async def test_a_revision_that_does_not_render_as_recorded_is_not_written(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-2-B1.7: what is put in place is always something a later writer knows for Relay's."""
+    done = ingest(shell, shop)
+    identity, commit = done["run"], done["summary"]["commit"]
+    await claims.propose(database, proposal(identity, commit, claim("a")), project="shop", by=BY)
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingest_claim_revisions SET digest = 'something else'")
+
+    left = await claims.publish(database, identity, shop)
+
+    assert left is not None and "does not render as it was recorded" in left
+    assert not (shop / f".relay/ingest/runs/{identity}/claims.md").exists()

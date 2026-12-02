@@ -60,7 +60,6 @@ CREATE TABLE ingest_evidence (
     first_line  integer,
     last_line   integer,
     content     text NOT NULL,
-    checked_at  timestamptz NOT NULL,
     UNIQUE NULLS NOT DISTINCT (run_id, path, version, first_line, last_line, content),
     CHECK ((first_line IS NULL) = (last_line IS NULL))
 );
@@ -70,6 +69,8 @@ CREATE TABLE ingest_support (
     evidence_id  uuid NOT NULL REFERENCES ingest_evidence,
     relationship text NOT NULL CHECK (relationship IN ('supports', 'contradicts', 'context')),
     rationale    text NOT NULL,
+    -- When Relay read the location for this claim.
+    checked_at   timestamptz NOT NULL,
     PRIMARY KEY (claim_id, evidence_id, relationship)
 );
 

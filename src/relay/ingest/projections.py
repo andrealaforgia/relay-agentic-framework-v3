@@ -16,6 +16,7 @@ import os
 import sys
 import uuid
 from collections import Counter
+from datetime import UTC
 from pathlib import Path
 from typing import Any, Self
 
@@ -57,7 +58,7 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
     kinds = Counter(each["kind"] or "unknown" for each in rows)
     languages = Counter(each["language"] for each in rows if each["language"])
     identity = str(run["run_id"])
-    generated = run["generated_at"].isoformat()
+    generated = run["generated_at"].astimezone(UTC).isoformat()
     configuration = run["configuration"]
     head = (
         f"# Written by Relay Ingest. Run {identity}.\n"
@@ -217,7 +218,7 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
             "## Forgotten",
             "",
             (
-                f"The bytes this run kept were removed on {run['forgotten_at'].isoformat()}. "
+                f"The bytes this run kept were removed on {run['forgotten_at'].astimezone(UTC).isoformat()}. "
                 f"The content of {len(gone)} path(s) can no longer be reproduced:"
             ),
             "",
