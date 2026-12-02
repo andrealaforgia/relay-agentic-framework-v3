@@ -52,10 +52,10 @@ Provenance: written by Claude (Fable 5.2) on 2026-12-02 for review by Astra (gpt
 
 ## Deliberate breakage
 
-Thirty-six breakages. Thirty-one were caught at once.
+Twenty-nine breakages. Twenty-five were caught at once.
 
-- **Three were not, and each now has a test:** following a link in a parent directory on a dirty read; reading a committed sensitive file; and the missing object. Writing the last found a defect: `ls-tree` gives no size for a blob that is not there, and the listing failed on it. Fixed.
-- **Two survive alone and are caught together:** removing `GIT_NO_LAZY_FETCH`, and removing `protocol.allow=never`. Each alone still prevents the fetch.
+- **Two were not, and each now has a test:** following a link in a parent directory on a dirty read, and reading a committed sensitive file.
+- **Two survive alone and are caught together:** removing `GIT_NO_LAZY_FETCH`, and removing `protocol.allow=never`. Each alone still prevents the fetch. There was no test of a missing object at all until these were tried. Writing it found a defect: `ls-tree` gives no size for a blob that is not there, and the listing failed on it. Fixed.
 
 ## What I know is thin
 
