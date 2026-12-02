@@ -647,10 +647,15 @@ async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_prop
     # Given only a document, it proposes a behaviour for billing; a sibling is refused,
     # one for a nested component is recorded, and one has no usable component.
     documents = await ask(standing.StandIn(answering(
-        [cited("doc", DOC)],
+        [cited("doc", DOC, scope="docs")],
         [{**behaviour("for-billing", [part("x", "doc")]), "component": "billing"}],
     )), "docs")  # fmt: skip
     assert documents["state"] == "applied"
+    assert [each["key"] for each in documents["receipt"]["recorded"]] == ["doc"]
+    [outside] = documents["receipt"]["behaviours"]["refused"]
+    assert (
+        outside["check"] == "component" and "outside what this call was asked" in outside["reason"]
+    )
     # Its component is outside what the call was asked: refused, for that component.
     view = await view_of(handing)
     by_name = {each["component"]: each for each in view["components"]}
@@ -851,11 +856,9 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
         in with_no_terminal(["ingest", "behaviours", "--disputed"], shell, root).printed
     )
     assert with_no_terminal(["ingest", "behaviours", "--stage", "behaviour"], shell, root).code == 2
-    assert (
-        "## Behaviours" in (root / ".relay" / "ingest" / identity / "claims.md").read_text()
-        if (root / ".relay" / "ingest" / identity / "claims.md").exists()
-        else True
-    )
+    published = root / ".relay" / "ingest" / "runs" / identity / "claims.md"
+    assert "## Behaviours" in published.read_text()
+    assert "outcome 1: VAT is added. **inferred**" in published.read_text()
 
     # An architecture reply paid for and waiting; the behaviour stage asked for next.
     with pytest.raises(Killed):
