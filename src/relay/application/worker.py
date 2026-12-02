@@ -101,9 +101,11 @@ class Provider(Protocol):
         *,
         on_result: Callable[[ProviderResult], None] | None = None,
         on_start: Callable[[int], None] | None = None,
+        on_event: Callable[[Any], None] | None = None,
     ) -> ProviderResult:
         """`on_start` is called when the provider has launched the call, and not before;
-        `on_result` when it knows how the call ended, as it classified it."""
+        `on_result` when it knows how the call ended, as it classified it; `on_event` for
+        each event of its stream as it arrives, for a worker that watches for a tail."""
         ...
 
 
@@ -126,6 +128,7 @@ class Worker:
         boundaries: Shown,
         runtime: Callable[[], Mapping[str, str]],
         then: Callable[[str], Awaitable[None]] | None = None,
+        capture: Any = None,
         may_launch: Callable[[Connection | None], Awaitable[str | None]] | None = None,
         stated: Callable[[Connection], Awaitable[str | None]] | None = None,
         stopping: Callable[[], bool] | None = None,
@@ -157,6 +160,9 @@ class Worker:
         # What the control plane does by itself once something has been applied: the
         # pass, which publishes a candidate, observes a red, takes up an integration.
         self._then = then
+        # The log tail's capture, if this worker has one: it watches each call and can
+        # never change it (slice 8).
+        self._capture = capture
         self._session = session
         for task in tasks.values():
             # A task that says what this worker cannot do is told which worker it is.
@@ -709,6 +715,18 @@ class Worker:
                 call,
                 ProviderResult(Outcome.NOT_STARTED, reason=STOPPED_BEFORE_THE_CALL),
             )
+        # Watched, if this worker captures for a tail: only then is the adapter given an
+        # observer at all.
+        about = (
+            str(assignment["project_id"]),
+            self._session.role,
+            str(self._session.worker_id),
+            str(invocation_id),
+        )
+        watched: dict[str, Any] = {}
+        if self._capture is not None:
+            watched["on_event"] = self._capture.observer(*about)
+            self._capture.note(*about, "call.launched", asked_for=str(call.prepared.model))
         try:
             result = await self._provider.invoke(
                 Request(
@@ -727,6 +745,7 @@ class Worker:
                 ),
                 on_result=heard.append,
                 on_start=launched.append,
+                **watched,
             )
         except ProviderUnavailable as unavailable:
             # Established before anything was launched: nothing was spent.
@@ -759,6 +778,8 @@ class Worker:
             raise
         # The call is on record first: what is said of this worker after it cannot lose it.
         state = await self._recorded(invocation_id, task, assignment, call, result)
+        if self._capture is not None:
+            self._capture.note(*about, "call.ended", outcome=result.outcome.value, recorded=state)
         if result.outcome is Outcome.NOT_STARTED:
             # Admitted, and it could not even be started here: the CLI, the place it runs,
             # the files it is handed. Said of this worker, which the control plane then does

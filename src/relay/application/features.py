@@ -25,7 +25,13 @@ from relay.application.integration import (
 from relay.application.invocations import Invocations
 from relay.application.owed import owe_what_is_needed
 from relay.application.reviews import Reviews
-from relay.application.stories import Stories, close_feature, set_autonomy, set_budget
+from relay.application.stories import (
+    Stories,
+    close_feature,
+    set_autonomy,
+    set_budget,
+    set_logs,
+)
 from relay.domain.story import ActionRefused, HumanAction, Receipt
 from relay.git.checkout import CheckoutFailed
 from relay.persistence.database import Pool
@@ -124,6 +130,10 @@ class Features:
         """Turn a feature's policy on or off. It decides no gate already open: only gates
         that open after it (S6-1.7)."""
         return await set_autonomy(self._pool, project_id, action)
+
+    async def logs(self, project_id: str, action: HumanAction) -> Receipt:
+        """Enable or disable the project's log tail."""
+        return await set_logs(self._pool, project_id, action)
 
     async def start(self) -> None:
         """Run when the control plane starts. Every worker of the process that ended is

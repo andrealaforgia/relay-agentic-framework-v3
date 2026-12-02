@@ -875,6 +875,97 @@ async def _require_made_here(pool: Pool, request_id: str) -> None:
             )
 
 
+async def _logs(asked: argparse.Namespace) -> int:
+    """Read the project's log tail: its lines, as they were redacted where they were
+    made; or how the tail stands. It reads, and changes nothing."""
+    from relay.application import tail
+    from relay.application.leadership import installation_of
+
+    narrowed = {name: getattr(asked, name) for name in ("role", "worker", "call", "search")}
+    async with _opened() as (pool, broker):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+        except NoProject as none:
+            print(f"relay: {none}", file=sys.stderr)
+            return 1
+        async with pool.connection() as connection:
+            installation = await installation_of(connection)
+        found = await tail.read(pool, broker, installation, project, **narrowed)
+        if asked.doing == "status":
+            print(json.dumps(_tail_status(found), indent=2) if asked.json else _tail_text(found))
+            return 0
+        if found["state"] != "on":
+            print(f"relay: {_tail_text(found)}", file=sys.stderr)
+            return 1
+        if asked.export:
+            try:
+                written = tail.export(Path(asked.export), found["lines"])
+            except FileExistsError:
+                print(
+                    f"relay: {asked.export} exists: an export is written to a new file, and "
+                    "nothing was written",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"{written} line(s) written to {asked.export}, which only you can read")
+            return 0
+
+        def show(lines: list[dict[str, Any]]) -> None:
+            for line in lines:
+                print(json.dumps(line, ensure_ascii=False) if asked.json else tail.line_text(line))
+            sys.stdout.flush()
+
+        show(found["lines"])
+        stop = _until_told_to_stop() if asked.follow else None
+        while stop is not None and not stop.is_set():
+            # A bounded wait, and then the session is asked about afresh: that read is
+            # when a batch is authorised (S8-3.4).
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), tail.WAIT)
+            found = await tail.read(
+                pool, broker, installation, project, cursor=found["cursor"], **narrowed
+            )
+            if found["state"] != "on":
+                print(f"relay: {_tail_text(found)}", file=sys.stderr)
+                return 0
+            if found["replaced"]:
+                print(
+                    "relay: the tail's session or its Redis changed, or lines were trimmed "
+                    "past where this was: part of the tail is not shown, and what follows "
+                    "is what there is now",
+                    file=sys.stderr,
+                )
+            show(found["lines"])
+    return 0
+
+
+def _tail_status(found: dict[str, Any]) -> dict[str, Any]:
+    return {name: found.get(name) for name in ("state", "session", "kept", "why")}
+
+
+def _tail_text(found: dict[str, Any]) -> str:
+    session = found["session"]
+    if found["state"] == "off":
+        last = (
+            ""
+            if session is None
+            else f" The last, session {session['revision']}, "
+            + ("ran out" if session["standing"] == "ended" else f"was {session['ended_because']}")
+            + f" (it was to end {session['ends_at']})."
+        )
+        return (
+            "the log tail is off: nothing is captured. Turn it on with "
+            "`relay logs on [--level activity|text] [--minutes N]`." + last
+        )
+    on = (
+        f"the log tail is on at the {session['level']} level, as session "
+        f"{session['revision']}, enabled by {session['enabled_by']}, until {session['ends_at']}"
+    )
+    if found["state"] == "unreadable":
+        return f"{on}; its lines could not be read: {found['why']}"
+    return f"{on}; {found['kept']} line(s) kept"
+
+
 async def _dashboard(asked: argparse.Namespace) -> int:
     """Serve one project's dashboard until told to stop. It needs the `dashboard` extra,
     which nothing else of Relay needs (D-25)."""
@@ -1530,6 +1621,41 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     extending.add_argument("--request-id", help=repeat)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
+    tailing = commands.add_parser(
+        "logs",
+        help="what this project's calls are doing, while you have its log tail turned on",
+    )
+    tailing.add_argument(
+        "doing",
+        nargs="?",
+        choices=("on", "off", "status"),
+        help="turn the tail on or off, or say how it stands (default: read its lines)",
+    )
+    tailing.add_argument(
+        "--level",
+        choices=("activity", "text"),
+        default="activity",
+        help="on: what happens (activity, the default), or also what is written (text)",
+    )
+    tailing.add_argument("--minutes", default="30", help="on: for how long (default: 30)")
+    tailing.add_argument("--follow", action="store_true", help="stay, and print new lines")
+    tailing.add_argument("--role", help="only this role's lines")
+    tailing.add_argument("--worker", help="only this worker's lines")
+    tailing.add_argument("--call", help="only this call's lines")
+    tailing.add_argument("--search", metavar="TEXT", help="only lines containing this")
+    tailing.add_argument(
+        "--export",
+        metavar="FILE",
+        help="write the lines kept now to a new file that only you can read",
+    )
+    tailing.add_argument("--json", action="store_true", help="each line as JSON")
+    tailing.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+    )
+    tailing.add_argument(
+        "--request-id", help="repeat a request: what it did is returned, nothing is done again"
+    )
+    tailing.set_defaults(verb="logs", reason=None, target="logs")
     showing_all = commands.add_parser(
         "dashboard",
         help="serve this project's roadmap and ledger to a browser (reads; decides nothing)",
@@ -1791,6 +1917,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_passphrase(asked, given))
         if asked.command == "policy":
             return asyncio.run(_policy(asked, given))
+        if asked.command == "logs" and asked.doing in ("on", "off"):
+            asked.text = (
+                "off" if asked.doing == "off" else f"on|{asked.level}|{asked.minutes.strip()}"
+            )
+            return asyncio.run(_decide(asked, given))
+        if asked.command == "logs":
+            return asyncio.run(_logs(asked))
         if asked.command == "dashboard":
             return asyncio.run(_dashboard(asked))
         if asked.command == "autonomy" and asked.doing == "show":

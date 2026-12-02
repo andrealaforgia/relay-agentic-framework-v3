@@ -43,7 +43,9 @@ from relay.runtime import Relay
 PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 
 # The verbs that carry words of the person's own, and which.
-TAKES_TEXT = ("answer", "replace-decision", "start", "extend", "budget", "raise", "autonomy")
+TAKES_TEXT = (
+    "answer", "replace-decision", "start", "extend", "budget", "raise", "autonomy", "logs",
+)  # fmt: skip
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
 VERBS = (
@@ -156,6 +158,8 @@ async def resolve(
         return await _on_a_budget(relay, project_id, target, text)
     if verb == "autonomy":
         return await _on_autonomy(relay, project_id, target, text)
+    if verb == "logs":
+        return await _on_logs(relay, project_id, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if verb == "raise":
         # A budget that is used up, raised from its item: bound to that exhaustion, by its
@@ -405,6 +409,106 @@ async def _on_autonomy(
         f"autonomy:{feature_id}:{as_shown}", carry_out, feature_id,
         f"turn autonomy {'on' if turning_on else 'off'} for {feature_id} in {project_id}",
     )  # fmt: skip
+
+
+async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision:
+    """Enable the project's log tail, at a level and for a time, or turn it off. `asked` is
+    `off`, or `on`, the level and the minutes. Said in full before it is confirmed: what
+    will be captured, who can read it, until when, and what turning it off does and does
+    not undo (D-26 to D-28)."""
+    from relay.application import tail
+
+    typed = (asked or "").split("|")
+    turning_on = typed[0] == "on" and len(typed) == 3
+    if not turning_on and typed != ["off"]:
+        raise CannotDecide("a tail is turned `on`, at a level and for a time, or `off`")
+    async with relay.pool.connection() as connection:
+        # Read once: what is shown and what the decision is held to are of the same row.
+        last = await tail.latest(connection, project_id)
+    shown_as = tail.as_shown(last)
+    active = last if last is not None and last["standing"] == "active" else None
+    if not turning_on:
+        if active is None:
+            raise CannotDecide(f"no tail is on for {project_id}")
+        shown = (
+            f"In {project_id}, you are about to turn the log tail off.\n\n"
+            f"Session {active['revision']}, at the {active['level']} level, would have run "
+            f"until {active['ends_at']:%Y-%m-%d %H:%M:%S %Z}.\n\n"
+            "What this does: workers stop capturing within ten seconds, and from now no "
+            "command or dashboard of this installation returns this session's lines. Its "
+            "lines are deleted from the Redis Relay uses.\n\n"
+            "What it does not undo: lines already shown in a terminal or a browser, or "
+            "written by `relay logs --export`, stay with whoever has them. A Redis that "
+            "Relay used before and no longer uses keeps what it had until this session's "
+            "original end.\n"
+        )
+        action, payload = "logs_off", {"as_shown": shown_as}
+    else:
+        level, minutes = typed[1], typed[2]
+        if level not in tail.LEVELS:
+            raise CannotDecide(f"a tail's level is one of {', '.join(tail.LEVELS)}")
+        try:
+            lasting = int(minutes)
+        except ValueError:
+            raise CannotDecide("--minutes is a whole number") from None
+        if not 0 < lasting <= tail.LONGEST:
+            raise CannotDecide(f"a tail is enabled for between 1 and {tail.LONGEST} minutes")
+        shown = (
+            f"In {project_id}, you are about to turn the log tail on for {lasting} minute(s), "
+            f"at the {level} level.\n\n"
+            + (
+                "It will show what happens in each call, and nothing anyone wrote: that a "
+                "call was launched and ended, that a tool was called and whether it "
+                "succeeded, how many characters the model said, a limit notice.\n"
+                if level == tail.ACTIVITY
+                else "It will show what happens in each call AND WHAT IS WRITTEN IN IT: what "
+                "the model says, each tool's input and each tool's output. That can include "
+                "source code, the contents of files, and the output of commands.\n\n"
+                "Relay masks what it knows to be secret and what has the shape of a secret, "
+                "in the worker, before a line leaves it. This is best effort: a secret of no "
+                "known shape, written out by a model or a tool, will be shown.\n"
+            )
+            + "\nWho can read it, until it ends: anyone who can run `relay logs` against "
+            "this installation, and anyone who can open this project's dashboard, a "
+            "published one included.\n\n"
+            "It ends by itself. A call already running takes up to ten seconds to notice. "
+            "A provider's error output and a worker's own diagnostics are never in it.\n"
+            + (
+                f"\nThis replaces session {active['revision']}, at the {active['level']} "
+                "level, whose lines are deleted.\n"
+                if active
+                else ""
+            )
+        )
+        action = "logs_on"
+        payload = {"level": level, "minutes": str(lasting), "as_shown": shown_as}
+
+    async def carry_out(request_id: str) -> Receipt:
+        receipt = await relay.features.logs(
+            project_id, HumanAction(PRODUCT_OWNER, request_id, "logs", action, payload)
+        )
+        # The close of what is now over is this command's to try, and the control
+        # plane's pass's if Redis cannot be told now (S8-3.3).
+        await _close_tails(relay)
+        return receipt
+
+    return Decision(
+        "logs", shown, f"{project_id}:logs:{asked}", f"logs:{shown_as}", carry_out, "logs",
+        f"turn the log tail {'on' if turning_on else 'off'} in {project_id}",
+    )  # fmt: skip
+
+
+async def _close_tails(relay: Relay) -> None:
+    import contextlib
+
+    from relay.application import tail
+
+    with contextlib.suppress(Exception):
+        async with relay.pool.connection() as connection:
+            row = await (await connection.execute("SELECT term FROM installation")).fetchone()
+        await tail.close_what_is_owed(
+            relay.pool, relay.streams.client, relay.installation, int(row["term"]) if row else 0
+        )
 
 
 def _most(limit: Any) -> Decimal:
@@ -839,6 +943,8 @@ async def receipt_on_record(
             )
         elif verb == "autonomy":
             same_target = recorded == f"{project_id}/{typed}"
+        elif verb == "logs":
+            same_target = recorded == f"{project_id}/logs"
         elif verb == "budget":
             # A scope, with its type, under its project; and set as a `set`, not raised.
             same_target = recorded == f"{project_id}/{typed}" and said.get("as") == "budget"
@@ -910,6 +1016,9 @@ async def receipt_on_record(
             str(said.get(each, ""))
             for each in ("stories", "hours", "cost_usd", "retries", "findings")
         )
+    if verb == "logs":
+        action = "logs_off" if text == "off" else "logs_on"
+        same_words = action == "logs_off" or text == f"on|{said.get('level')}|{said.get('minutes')}"
     if row["action"] != action or not same_target or not same_words:
         raise CannotDecide(
             f"request {request_id} is a request for something else: a request's identity is "

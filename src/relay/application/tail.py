@@ -1,0 +1,662 @@
+"""The log tail (slice 8): what a project's calls are doing, as lines a person may read
+while a capture session of theirs is open (D-26), redacted where they are made (D-27),
+and kept only as transport (D-28).
+
+Three parts. **Sessions**, in PostgreSQL: the permission, with a revision and an end.
+**Capture**, in the worker: an observer on every call, which makes a line only inside a
+session, hands it off without waiting, and can never change the call it watches.
+**Reading**: the current session's lines, and nothing of a session that has ended."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from relay.application.redaction import Unclassifiable, redact, visible
+from relay.persistence.database import Connection
+from relay.persistence.ledger import append_event
+from relay.providers.stream import Limit, Said, Started, ToolCall, ToolOutcome
+
+ACTIVITY, TEXT = "activity", "text"
+LEVELS = (ACTIVITY, TEXT)
+# The longest a session may be enabled for, in minutes: a day.
+LONGEST = 24 * 60
+# How long what a worker learned of a session is good for, from when it asked (S8-3.1).
+GOOD_FOR = 10.0
+# How often a worker asks: often enough that permission does not lapse between asks.
+EVERY = 3.0
+# Everything capture retains in a worker, in bytes: queued, being redacted, and waiting
+# to be published (S8-3.5).
+BUDGET = 4 * 1024 * 1024
+# The largest value considered for text, and the most lines one value becomes.
+LARGEST, MOST_LINES = 64 * 1024, 200
+# The most lines a session's stream keeps, and the longest a line is.
+KEPT, LONGEST_LINE = 5000, 2000
+# How long a closed session's marker lasts in Redis: longer than any session.
+MARKED_FOR_MS = 2 * LONGEST * 60 * 1000
+# How long a follower waits before it asks again whether its session is current.
+WAIT = 2.0
+
+# The tools Relay knows by name. Another's name is not shown at the activity level: a
+# name is text somebody chose.
+KNOWN_TOOLS = frozenset(
+    {
+        "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch",
+        "Task", "TodoWrite", "NotebookEdit", "StructuredOutput",
+        "command_execution", "file_change", "mcp_tool_call", "web_search",
+    }
+)  # fmt: skip
+KNOWN_WINDOWS = frozenset({"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"})
+
+_APPEND = """
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('XADD', KEYS[1], 'MAXLEN', ARGV[1], '*', 'line', ARGV[3])
+redis.call('PEXPIREAT', KEYS[1], ARGV[2])
+return 1
+"""
+_CLOSE = """
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[1])
+redis.call('DEL', KEYS[1])
+return 1
+"""
+
+
+def stream_of(installation: str, project_id: str, revision: int) -> str:
+    return f"{installation}:logs:{project_id}:{revision}"
+
+
+def closed_marker(installation: str, project_id: str, revision: int) -> str:
+    return f"{installation}:logs-closed:{project_id}:{revision}"
+
+
+# --- Sessions ----------------------------------------------------------------------
+
+
+class TailRefused(ValueError):
+    """A session that cannot be: said before anything is changed."""
+
+
+async def latest(
+    connection: Connection, project_id: str, *, lock: bool = False
+) -> dict[str, Any] | None:
+    """The project's latest session, with how it stands now by the database's clock:
+    `active`, `ended` (it ran out) or `off` (it was turned off or replaced)."""
+    return await (
+        await connection.execute(
+            "SELECT *, CASE WHEN ended_at IS NOT NULL THEN 'off' "
+            "WHEN ends_at <= clock_timestamp() THEN 'ended' ELSE 'active' END AS standing, "
+            "extract(epoch FROM ends_at - clock_timestamp()) AS remaining, "
+            "(extract(epoch FROM ends_at) * 1000)::bigint AS ends_at_ms "
+            "FROM capture_sessions WHERE project_id = %s ORDER BY revision DESC LIMIT 1"
+            + (" FOR UPDATE" if lock else ""),
+            (project_id,),
+        )
+    ).fetchone()
+
+
+def as_shown(session: Mapping[str, Any] | None) -> str:
+    """What a decision is held to: the latest revision and how it stood when shown. One
+    that has run out since has the same revision, and is not as it was (S8-2.7)."""
+    return "0" if session is None else f"{session['revision']}:{session['standing']}"
+
+
+def facts(session: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "revision": session["revision"],
+        "level": session["level"],
+        "standing": session["standing"],
+        "enabled_by": session["enabled_by"],
+        "enabled_at": session["enabled_at"].isoformat(timespec="seconds"),
+        "ends_at": session["ends_at"].isoformat(timespec="seconds"),
+        "ended_because": session["ended_because"],
+    }
+
+
+async def enable(
+    connection: Connection, project_id: str, level: str, minutes: int, by: str
+) -> dict[str, Any]:
+    """A new session, from now. One still active is ended by it, and is not continued:
+    a change of level is another session. The caller holds the project's lock."""
+    if level not in LEVELS:
+        raise TailRefused(f"a tail's level is one of {', '.join(LEVELS)}")
+    if not 0 < minutes <= LONGEST:
+        raise TailRefused(f"a tail is enabled for between 1 and {LONGEST} minutes")
+    before = await latest(connection, project_id, lock=True)
+    if before is not None and before["standing"] == "active":
+        await connection.execute(
+            "UPDATE capture_sessions SET ended_at = clock_timestamp(), "
+            "ended_because = 'replaced' WHERE project_id = %s AND revision = %s",
+            (project_id, before["revision"]),
+        )
+    await connection.execute(
+        "INSERT INTO capture_sessions (project_id, revision, level, enabled_by, ends_at) "
+        "VALUES (%s, %s, %s, %s, clock_timestamp() + make_interval(mins => %s))",
+        (project_id, (before["revision"] if before else 0) + 1, level, by, minutes),
+    )
+    now = await latest(connection, project_id)
+    assert now is not None
+    await append_event(connection, project_id, "logs.enabled", payload={"by": by, **facts(now)})
+    return now
+
+
+async def disable(connection: Connection, project_id: str, by: str) -> dict[str, Any] | None:
+    """The active session is off from now. None if none was active."""
+    before = await latest(connection, project_id, lock=True)
+    if before is None or before["standing"] != "active":
+        return None
+    await connection.execute(
+        "UPDATE capture_sessions SET ended_at = clock_timestamp(), ended_because = 'turned off' "
+        "WHERE project_id = %s AND revision = %s",
+        (project_id, before["revision"]),
+    )
+    now = await latest(connection, project_id)
+    assert now is not None
+    await append_event(connection, project_id, "logs.disabled", payload={"by": by, **facts(now)})
+    return now
+
+
+async def close_what_is_owed(pool: Any, broker: Any, installation: str, term: int) -> int:
+    """Delete, from the broker the installation uses now, the stream of every session that
+    is over and not yet closed there; and say so of that broker, by its term. Done by the
+    deciding command and the control plane's pass, never by a reader (S8-3.3). A broker
+    used before and no longer is left to the expiry set on it (S8-3.2)."""
+    async with pool.connection() as connection:
+        owed = await (
+            await connection.execute(
+                "SELECT project_id, revision FROM capture_sessions "
+                "WHERE (ended_at IS NOT NULL OR ends_at <= clock_timestamp()) "
+                "AND closed_in_broker IS DISTINCT FROM %s ORDER BY project_id, revision",
+                (term,),
+            )
+        ).fetchall()
+    closed = 0
+    for each in owed:
+        await broker.eval(
+            _CLOSE,
+            2,
+            stream_of(installation, each["project_id"], each["revision"]),
+            closed_marker(installation, each["project_id"], each["revision"]),
+            MARKED_FOR_MS,
+        )
+        async with pool.connection() as connection:
+            await connection.execute(
+                "UPDATE capture_sessions SET closed_in_broker = %s "
+                "WHERE project_id = %s AND revision = %s",
+                (term, each["project_id"], each["revision"]),
+            )
+        closed += 1
+    return closed
+
+
+# --- What an event is as a line ------------------------------------------------------
+
+
+def projected(event: Any, provider: str) -> tuple[str, dict[str, Any], Any] | None:
+    """An event as a kind of line, its facts, and the value that may become text, if it
+    has one. Cheap, and of named kinds only: an event no mapping names is omitted at both
+    levels (S8-2.5). Never reasoning, a session's identity, an envelope or an error's
+    text (S8-1.4)."""
+    if provider == "codex":
+        return _of_codex(event)
+    if isinstance(event, Started):
+        return "provider.started", {}, None
+    if isinstance(event, ToolCall):
+        return "tool.called", {"tool": _known(event.name)}, event.input
+    if isinstance(event, ToolOutcome):
+        outcome = "failed" if event.is_error else "succeeded"
+        return "tool.answered", {"outcome": outcome}, event.content
+    if isinstance(event, Said):
+        # Only what the model said: a user block's text is somebody else's (S8-2.5).
+        if event.by != "assistant":
+            return None
+        return "model.said", {"characters": len(event.text)}, event.text
+    if isinstance(event, Limit):
+        window = event.info.get("rateLimitType")
+        return (
+            "limit.noticed",
+            {
+                "window": window if window in KNOWN_WINDOWS else "unknown",
+                "status": "rejected" if event.info.get("status") == "rejected" else "allowed",
+            },
+            None,
+        )
+    return None
+
+
+def _of_codex(event: Any) -> tuple[str, dict[str, Any], Any] | None:
+    if not isinstance(event, dict) or not str(event.get("type", "")).startswith("item."):
+        return None
+    item = event.get("item")
+    if not isinstance(item, dict):
+        return None
+    kind, stage = item.get("type"), event["type"]
+    if kind == "agent_message":
+        text = item.get("text")
+        if stage != "item.completed" or not isinstance(text, str):
+            return None
+        return "model.said", {"characters": len(text)}, text
+    if kind in ("reasoning", "error") or kind not in KNOWN_TOOLS:
+        return None
+    if stage == "item.started":
+        return "tool.called", {"tool": kind}, item.get("command")
+    if stage == "item.completed":
+        outcome = "failed" if item.get("status") in ("failed", "declined") else "succeeded"
+        # A start is no evidence of an answer: only a completion that is seen is one.
+        return "tool.answered", {"outcome": outcome}, item.get("aggregated_output")
+    return None
+
+
+def _known(name: str) -> str:
+    return name if name in KNOWN_TOOLS else "unknown"
+
+
+def _within(value: Any, limit: int) -> int | None:
+    """The size of a value in characters, walked no further than `limit` allows; None if
+    it is larger. The work is bounded by the limit, whatever the value is (S8-2.4)."""
+    seen, pending = 0, [value]
+    while pending:
+        each = pending.pop()
+        if isinstance(each, str):
+            seen += len(each)
+        elif isinstance(each, Mapping):
+            seen += 2 * len(each)
+            pending.extend(each.keys())
+            pending.extend(each.values())
+        elif isinstance(each, list | tuple):
+            seen += len(each)
+            pending.extend(each)
+        else:
+            seen += 8
+        if seen > limit:
+            return None
+    return seen
+
+
+def lines_of(value: Any, secrets: tuple[str, ...]) -> tuple[list[str], str | None]:
+    """A value's text as lines, redacted whole and then split and cut; or no lines and why
+    its text is omitted. Run off the loop a provider's deadline runs on."""
+    try:
+        shown = redact(value, secrets)
+    except Unclassifiable as cannot:
+        return [], f"text omitted: it could not be classified ({cannot})"
+    text = visible(shown if isinstance(shown, str) else json.dumps(shown, ensure_ascii=False))
+    lines = [_cut(each) for each in text.split("\n")]
+    if len(lines) > MOST_LINES:
+        return lines[:MOST_LINES] + [f"… {len(lines) - MOST_LINES} more line(s) not shown"], None
+    return lines, None
+
+
+def _cut(line: str) -> str:
+    if len(line) <= LONGEST_LINE:
+        return line
+    kept = line[:LONGEST_LINE]
+    # Never through a mask: a cut inside one moves to before it.
+    opened = kept.rfind("[redacted")
+    if opened != -1 and "]" not in kept[opened:]:
+        kept = kept[:opened]
+    return kept + " … (cut)"
+
+
+# --- Capture, in the worker ----------------------------------------------------------
+
+
+@dataclass
+class _View:
+    """What a worker last learned of a project's session, and until when it may act on
+    it, by its own clock and from when it asked."""
+
+    revision: int
+    level: str
+    ends_at_ms: int
+    asked_at: float
+    good_until: float
+    broker_is_ours: bool
+
+
+class Capture:
+    """A worker's capture. `observer` gives a call the function its adapter calls for each
+    event. That function makes nothing outside a session, never waits, and lets nothing it
+    raises reach the adapter. `run` refreshes what the worker knows and publishes."""
+
+    def __init__(
+        self,
+        pool: Any,
+        broker: Any,
+        installation: str,
+        secrets: tuple[str, ...],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        every: float = EVERY,
+    ) -> None:
+        self._pool, self._broker, self._installation = pool, broker, installation
+        self._secrets, self._clock, self._every = secrets, clock, every
+        self._views: dict[str, _View | None] = {}
+        self._asked: dict[str, float] = {}
+        self._queue: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
+        self._held = 0
+        self._dropped: dict[tuple[str, int], int] = {}
+        self._wanted = asyncio.Event()
+        self.failures = 0
+
+    @property
+    def held(self) -> int:
+        return self._held
+
+    def _view(self, project_id: str) -> _View | None:
+        if project_id not in self._views:
+            # Served for the first time: asked about at once, and nothing until then.
+            self._views[project_id] = None
+            self._wanted.set()
+        view = self._views[project_id]
+        # Past what it learned is good for, it knows of no session (S8-2.1).
+        return view if view is not None and self._clock() < view.good_until else None
+
+    def observer(self, project_id: str, role: str, worker: str, call: str) -> Callable[[Any], None]:
+        who = {"role": role, "worker": worker, "call": call}
+        # Asked about from when the call is watched, not from its first event: a session
+        # already on is known by the time anything arrives.
+        self._view(project_id)
+
+        def on_event(event: Any) -> None:
+            try:
+                view = self._view(project_id)
+                if view is None:
+                    return
+                # Codex's adapter gives its events as it read them; Claude's as what it
+                # made of them.
+                line = projected(event, "codex" if isinstance(event, dict) else "claude")
+                if line is not None:
+                    self._hand_off(project_id, view, who, *line)
+            except Exception:  # noqa: BLE001 - nothing of capture reaches the call
+                self.failures += 1
+
+        return on_event
+
+    def note(
+        self, project_id: str, role: str, worker: str, call: str, kind: str, **said: Any
+    ) -> None:
+        """A line of the worker's own making about a call: it was launched, it ended."""
+        try:
+            view = self._view(project_id)
+            if view is not None:
+                who = {"role": role, "worker": worker, "call": call}
+                self._hand_off(project_id, view, who, kind, said, None)
+        except Exception:  # noqa: BLE001
+            self.failures += 1
+
+    def _hand_off(
+        self,
+        project_id: str,
+        view: _View,
+        who: dict[str, str],
+        kind: str,
+        said: dict[str, Any],
+        value: Any,
+    ) -> None:
+        omitted = None
+        size = 256
+        if view.level != TEXT or value is None:
+            value = None
+        else:
+            measured = _within(value, LARGEST)
+            if measured is None:
+                value, omitted = None, "text omitted: it is larger than a tail shows"
+            else:
+                size += measured
+        if self._held + size > BUDGET:
+            key = (project_id, view.revision)
+            self._dropped[key] = self._dropped.get(key, 0) + 1
+            return
+        self._held += size
+        base = {"at": time.time(), "revision": view.revision, "level": view.level, **who,
+                "kind": kind, **said}  # fmt: skip
+        if omitted:
+            base["note"] = omitted
+        self._queue.put_nowait((project_id, view.revision, base, value, size))
+
+    async def refresh(self) -> None:
+        """Ask what session each project served has, and date the answer from when it was
+        asked: a reply that comes after it is good for authorises nothing (S8-3.1)."""
+        projects = sorted(self._views)
+        if not projects:
+            return
+        asked_at = self._clock()
+        try:
+            async with self._pool.connection() as connection:
+                rows = await (
+                    await connection.execute(
+                        "SELECT DISTINCT ON (project_id) project_id, revision, level, "
+                        "ended_at IS NULL AND ends_at > clock_timestamp() AS active, "
+                        "extract(epoch FROM ends_at - clock_timestamp()) AS remaining, "
+                        "(extract(epoch FROM ends_at) * 1000)::bigint AS ends_at_ms, "
+                        "(SELECT term FROM installation) AS term "
+                        "FROM capture_sessions WHERE project_id = ANY(%s) "
+                        "ORDER BY project_id, revision DESC",
+                        (projects,),
+                    )
+                ).fetchall()
+            ours = await self._broker_is_ours(rows[0]["term"]) if rows else False
+        except Exception:  # noqa: BLE001 - what it knew lapses by itself
+            self.failures += 1
+            return
+        found = {each["project_id"]: each for each in rows}
+        now = self._clock()
+        for project_id in projects:
+            if self._asked.get(project_id, float("-inf")) > asked_at:
+                continue  # something newer is already known
+            self._asked[project_id] = asked_at
+            row = found.get(project_id)
+            if row is None or not row["active"]:
+                self._views[project_id] = None
+                continue
+            good_until = asked_at + min(GOOD_FOR, float(row["remaining"]))
+            self._views[project_id] = (
+                _View(row["revision"], row["level"], row["ends_at_ms"], asked_at, good_until, ours)
+                if now < good_until
+                else None
+            )
+
+    async def _broker_is_ours(self, term: int) -> bool:
+        marked = await asyncio.wait_for(self._broker.get(f"{self._installation}:control"), 2.0)
+        return marked is not None and int(marked) >= int(term)
+
+    async def publish_one(self) -> None:
+        """Take one handed-off line, and publish it if its session is still the one this
+        worker knows of. Redaction is done in a thread; a failure loses this line only."""
+        project_id, revision, base, value, size = await self._queue.get()
+        try:
+            view = self._view(project_id)
+            if view is None or view.revision != revision or not view.broker_is_ours:
+                return
+            lines = [base]
+            if value is not None:
+                texts, omitted = await asyncio.to_thread(lines_of, value, self._secrets)
+                if omitted:
+                    base["note"] = omitted
+                lines = [base] + [
+                    {**base, "kind": f"{base['kind']}.text", "text": each} for each in texts
+                ]
+            lost = self._dropped.pop((project_id, revision), 0)
+            if lost:
+                lines.insert(0, {**base, "kind": "lines.dropped", "count": lost})
+            stream = stream_of(self._installation, project_id, revision)
+            marker = closed_marker(self._installation, project_id, revision)
+            for line in lines:
+                await asyncio.wait_for(
+                    self._broker.eval(
+                        _APPEND, 2, stream, marker, KEPT, view.ends_at_ms,
+                        json.dumps(line, ensure_ascii=False),
+                    ),
+                    2.0,
+                )  # fmt: skip
+        except Exception:  # noqa: BLE001
+            self.failures += 1
+        finally:
+            self._held -= size
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Until told to stop: refresh, and publish what is handed off."""
+
+        async def refreshing() -> None:
+            while not stop.is_set():
+                await self.refresh()
+                self._wanted.clear()
+                waits = [asyncio.create_task(stop.wait()), asyncio.create_task(self._wanted.wait())]
+                await asyncio.wait(waits, timeout=self._every, return_when=asyncio.FIRST_COMPLETED)
+                for each in waits:
+                    each.cancel()
+
+        async def publishing() -> None:
+            while not stop.is_set():
+                await self.publish_one()
+
+        tasks = [asyncio.create_task(refreshing()), asyncio.create_task(publishing())]
+        await stop.wait()
+        for each in tasks:
+            each.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# --- Reading -------------------------------------------------------------------------
+
+
+def _matches(line: Mapping[str, Any], narrowed: Mapping[str, str | None]) -> bool:
+    for name in ("role", "worker", "call"):
+        if narrowed.get(name) and line.get(name) != narrowed[name]:
+            return False
+    wanted = narrowed.get("search")
+    return not wanted or wanted in json.dumps(line, ensure_ascii=False)
+
+
+async def read(
+    pool: Any,
+    broker: Any,
+    installation: str,
+    project_id: str,
+    *,
+    cursor: str | None = None,
+    **narrowed: str | None,
+) -> dict[str, Any]:
+    """The lines of the project's current session, after a cursor if one is given, and how
+    the tail stands. The session is read from PostgreSQL here, afresh: this is the moment
+    a batch is authorised, and no line of a session that is not current is returned
+    (S8-2.3, S8-3.4). It changes nothing anywhere (S8-3.3).
+
+    `state` is one of: `off` (no session is active); `on` (lines may follow, perhaps
+    none yet); `unreadable` (the session is active and its lines could not be read, with
+    why). A cursor is of a session and a broker as well as an entry: one of another is
+    said to be replaced, and reading starts from what there is."""
+    async with pool.connection() as connection:
+        session = await latest(connection, project_id)
+        row = await (await connection.execute("SELECT term FROM installation")).fetchone()
+    term = int(row["term"]) if row else 0
+    said: dict[str, Any] = {
+        "session": None if session is None else facts(session),
+        "lines": [],
+        "cursor": cursor,
+        "replaced": False,
+        "kept": None,
+    }
+    if session is None or session["standing"] != "active":
+        return {**said, "state": "off", "cursor": None}
+    try:
+        marked = await asyncio.wait_for(broker.get(f"{installation}:control"), WAIT)
+        if marked is None or int(marked) < term:
+            return {
+                **said,
+                "state": "unreadable",
+                "why": "this Redis is not the one the control plane uses now",
+            }
+        mine = f"{session['revision']}:{int(marked)}:"
+        after = "-"
+        if cursor is not None:
+            if cursor.startswith(mine):
+                after = "(" + cursor[len(mine) :]
+            else:
+                # Of another session, or of another broker: what it pointed into is gone.
+                said["replaced"] = True
+        stream = stream_of(installation, project_id, session["revision"])
+        if after != "-":
+            # Whether the entry this reader had got to is still there. If the oldest kept
+            # is later, the stream was trimmed past it: part of the tail is not to be
+            # had, and reading starts from what there is (S8-1.8).
+            oldest = await asyncio.wait_for(broker.xrange(stream, count=1), WAIT)
+            if oldest and _later(oldest[0][0], after[1:]):
+                said["replaced"], after = True, "-"
+        entries = await asyncio.wait_for(
+            broker.xrange(stream, min=after, max="+", count=1000), WAIT
+        )
+        kept = await asyncio.wait_for(broker.xlen(stream), WAIT)
+    except Exception as failed:  # noqa: BLE001
+        return {
+            **said,
+            "state": "unreadable",
+            "why": f"Redis could not be asked: {type(failed).__name__}",
+        }
+    lines = []
+    for entry, fields in entries:
+        try:
+            line = json.loads(fields["line"])
+        except KeyError, ValueError:
+            continue
+        if _matches(line, narrowed):
+            lines.append(line)
+    return {
+        **said,
+        "state": "on",
+        "lines": lines,
+        "cursor": mine + entries[-1][0] if entries else (cursor if not said["replaced"] else None),
+        "kept": kept,
+    }
+
+
+def _later(entry: str, than: str) -> bool:
+    def parts(identity: str) -> tuple[int, int]:
+        left, _, right = identity.partition("-")
+        return int(left), int(right or 0)
+
+    try:
+        return parts(entry) > parts(than)
+    except ValueError:
+        return True
+
+
+def line_text(line: Mapping[str, Any]) -> str:
+    """A line for a terminal: when, who, what; and its text, if it has one."""
+    at = time.strftime("%H:%M:%S", time.gmtime(float(line.get("at", 0))))
+    who = f"{line.get('role', '?')} {str(line.get('call', ''))[:8]}"
+    if "text" in line:
+        return f"{at}  {who}  | {line['text']}"
+    more = "  ".join(
+        f"{name}={value}"
+        for name, value in line.items()
+        if name not in ("at", "revision", "level", "role", "worker", "call", "kind")
+    )
+    return f"{at}  {who}  {line.get('kind')}" + (f"  {more}" if more else "")
+
+
+def export(destination: Any, lines: list[dict[str, Any]]) -> int:
+    """Write lines, as they are kept, to a new file only its owner can read, one JSON
+    object a line. Refuses a destination that exists, at the moment it is published and
+    not only when it is first looked at; and leaves no partial file under the name asked
+    for (S8-1.9, S8-2.8)."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    destination = Path(destination)
+    # Owner-only from the moment it is created, beside where it is to go.
+    handle, temporary = tempfile.mkstemp(prefix=".relay-logs-", dir=destination.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as writing:
+            for line in lines:
+                writing.write(json.dumps(line, ensure_ascii=False) + "\n")
+        # A link to it under the name asked for: this fails if the name is taken.
+        os.link(temporary, destination)
+    finally:
+        os.unlink(temporary)
+    return len(lines)

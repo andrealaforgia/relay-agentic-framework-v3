@@ -2968,6 +2968,62 @@ async def set_autonomy(pool: Pool, project_id: str, action: HumanAction) -> Rece
         return receipt
 
 
+# What the Product Owner turns a tail on or off with: its level and how long, as strings,
+# and the latest session as shown, by its revision and how it stood (S8-2.7).
+ON_LOGS = {
+    "logs_on": frozenset({"level", "minutes", "as_shown"}),
+    "logs_off": frozenset({"as_shown"}),
+}
+
+
+async def set_logs(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
+    """Enable a capture session for the project's log tail, or turn the active one off.
+    Held to the latest session as it was shown. A request sent again is answered as before
+    and extends nothing (D-26)."""
+    from relay.application import tail  # it imports nothing of this module
+
+    require_human(action.principal)
+    require_well_formed(action, ON_LOGS)
+    said = action.payload
+    try:
+        minutes = int(said["minutes"]) if action.action == "logs_on" else 0
+    except ValueError:
+        raise ActionRefused("a tail is enabled for a whole number of minutes") from None
+    action = replace(action, target=f"{project_id}/logs")
+    async with pool.connection() as connection, connection.transaction():
+        await lock_gate(connection, project_id)
+        await _locked_project(connection, project_id)
+        if (seen := answer_again(action, await _recorded(connection, action))) is not None:
+            return seen
+        now = await tail.latest(connection, project_id, lock=True)
+        if tail.as_shown(now) != said["as_shown"]:
+            receipt = Receipt(
+                "stale", "nothing changed: this project's tail has changed since it was shown"
+            )
+        elif action.action == "logs_off":
+            off = await tail.disable(connection, project_id, action.principal.identity)
+            receipt = (
+                Receipt("effective", "the tail is off: nothing more is captured, and no "
+                        "command or dashboard of this installation returns its lines")
+                if off
+                else Receipt("stale", "nothing changed: no tail was on")
+            )  # fmt: skip
+        else:
+            try:
+                on = await tail.enable(
+                    connection, project_id, said["level"], minutes, action.principal.identity
+                )
+            except tail.TailRefused as refused:
+                raise ActionRefused(str(refused)) from None
+            receipt = Receipt(
+                "effective",
+                f"the tail is on at the {on['level']} level, as session {on['revision']}, "
+                f"until {on['ends_at']:%Y-%m-%d %H:%M:%S %Z}",
+            )
+        await _record(connection, action, receipt)
+        return receipt
+
+
 async def _after_a_stop_lifts(connection: Connection, project_id: str) -> None:
     """What a resume does, for every feature of the project that is being worked on:
     whatever became ready while a budget stopped it is owed now, with no event left to

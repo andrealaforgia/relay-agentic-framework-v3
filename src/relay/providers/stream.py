@@ -44,6 +44,10 @@ class ToolOutcome:
 @dataclass(frozen=True)
 class Said:
     text: str
+    # Whose words they are: the model's (`assistant`), or what was put to it (`user`).
+    # Both come as text blocks, and a reader that shows what a model said needs to know
+    # which it is (S8-2.5).
+    by: str = "assistant"
 
 
 @dataclass(frozen=True)
@@ -226,7 +230,7 @@ def read_line(line: str) -> list[Event]:
             )
         ]
     if kind in ("assistant", "user"):
-        return [found for block in _blocks(event) for found in _read_block(block)]
+        return [found for block in _blocks(event) for found in _read_block(block, kind)]
     return []
 
 
@@ -238,7 +242,7 @@ def _blocks(event: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
-def _read_block(block: dict[str, Any]) -> list[Event]:
+def _read_block(block: dict[str, Any], by: str = "assistant") -> list[Event]:
     kind = block.get("type")
     if kind == "tool_use":
         return [ToolCall(str(block.get("id", "")), str(block.get("name", "")), block.get("input"))]
@@ -252,7 +256,7 @@ def _read_block(block: dict[str, Any]) -> list[Event]:
             )
         ]
     if kind == "text" and isinstance(block.get("text"), str):
-        return [Said(block["text"])]
+        return [Said(block["text"], by)]
     return []
 
 

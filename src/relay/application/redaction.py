@@ -15,7 +15,9 @@ from typing import Any
 
 # A name that suggests its value is a secret: of an environment variable, of a member of
 # a structure, of an assignment in text.
-SECRET_NAME = re.compile(r"token|secret|password|passphrase|credential|auth|api_?key|private", re.IGNORECASE)
+SECRET_NAME = re.compile(
+    r"token|secret|password|passphrase|credential|auth|api_?key|private", re.IGNORECASE
+)
 # Variables whose values are masked by name, whatever their names suggest.
 ALWAYS = ("RELAY_DASHBOARD_TOKEN", "RELAY_DATABASE_URL", "RELAY_REDIS_URL")
 # A known value shorter than this is not searched for: it would match by chance.

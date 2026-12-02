@@ -122,6 +122,11 @@ class Streams:
             if "BUSYGROUP" not in str(error):
                 raise
 
+    @property
+    def client(self) -> redis.Redis:
+        """The broker itself, for what is not a stream of commands: the log tail's own."""
+        return self._client
+
     def _key(self, stream: str) -> str:
         return f"{self._prefix}:{stream}" if self._prefix else stream
 

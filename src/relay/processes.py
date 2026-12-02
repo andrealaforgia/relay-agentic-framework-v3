@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import redis.asyncio as redis
 
+from relay.application import tail
 from relay.application.leadership import (
     Leadership,
     NotLeader,
@@ -27,6 +29,8 @@ from relay.application.leadership import (
     term_for_share,
 )
 from relay.application.outages import Outages, TransportLedger
+from relay.application.redaction import known_secrets
+from relay.application.tail import Capture
 from relay.application.worker import Provider, Worker
 from relay.application.workers import LostIdentity, WorkerSession
 from relay.persistence.outbox import OutboxPublisher
@@ -158,6 +162,12 @@ async def control_plane(
             try:
                 await mark(broker, relay.installation, leadership.term, int(every * 6))
                 reached = True
+                # A tail that was turned off, or ran out, while this Redis could not be
+                # told: its lines are deleted from it here (S8-2.2, S8-3.3).
+                with contextlib.suppress(Exception):
+                    await tail.close_what_is_owed(
+                        relay.pool, broker, relay.installation, leadership.term
+                    )
             except redis.ResponseError as refused:
                 # Redis answered, and refused the marker: it can be reached, and the
                 # refusal is its own trouble, said as what it is (S5-S2B-3.4).
@@ -331,9 +341,14 @@ async def worker(
                 await asyncio.wait_for(stop.wait(), HEARTBEAT)
 
     beating = asyncio.create_task(heartbeat())
+    # The log tail: this worker watches its calls, and publishes lines only while the
+    # Product Owner has a session open for the project (slice 8).
+    capture = Capture(relay.pool, broker, relay.installation, known_secrets(os.environ))
+    capturing = asyncio.create_task(capture.run(stop))
     serving: Any = Worker(
         session, relay.claims, relay.invocations, provider, relay.tasks[role], relay.boundaries,
-        runtime, then=then, may_launch=may_launch, stated=stated, stopping=stop.is_set,
+        runtime, then=then, capture=capture, may_launch=may_launch, stated=stated,
+        stopping=stop.is_set,
         runtime_for=runtime_for, digest_of=digest_of or boundary_digest,
     )  # fmt: skip
     try:
@@ -387,6 +402,7 @@ async def worker(
                     await asyncio.wait_for(stop.wait(), idle)
     finally:
         beating.cancel()
+        capturing.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await beating
         await session.stop()
