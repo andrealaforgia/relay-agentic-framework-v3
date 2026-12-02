@@ -244,6 +244,31 @@ async def test_a_feature_is_delivered_by_workers_and_a_persons_decisions_alone(
     assert story.manifest["assessment"]["statement"] == "B1 shows 120 for 100, which is AC1"
     on_trunk = world.git("show", f"{world.trunk()}:vat.py", at=world.remote)
     assert on_trunk == VAT_APPLIES_STANDARD_RATE.strip()
+    # The gate keeps the story's costs as they stood when it opened, its feature's own
+    # work apart; a report that arrives later changes the account and not the gate
+    # (S6-1.9, S6-S3-1.6).
+    from relay.application.usage import story_usage
+    from relay.cli import reading
+
+    frozen = story.manifest["costs"]
+    assert "usage" not in story.manifest and frozen["calls"] >= 6
+    assert frozen["of_the_feature_and_no_story"]["calls"] == 1  # the roadmap's proposal
+    assert await story_usage(world.database, PROJECT, "S1") == {
+        each: frozen[each] for each in frozen if each != "as_of"
+    }
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE invocations SET provider_cost_usd = 9 WHERE invocation_id = (SELECT "
+            "v.invocation_id FROM invocations v JOIN assignments a USING (assignment_id) "
+            "WHERE a.story_id = 'S1' AND a.kind = 'build' LIMIT 1)"
+        )
+    now = await story_usage(world.database, PROJECT, "S1")
+    assert now["cost_by_the_budgets_rule"] != frozen["cost_by_the_budgets_rule"]
+    assert now["cost_by_the_budgets_rule"]["by_role"]["builder"]["cost_usd_known"] == "9"
+    assert now["of_the_feature_and_no_story"] == frozen["of_the_feature_and_no_story"]
+    shown = await reading.gate(world.database, PROJECT, str(story.gate_id))
+    assert shown is not None and shown["manifest"]["costs"] == frozen
+    assert shown["manifest_digest"] == story.manifest_digest
     await world.decide(story.gate_id)
     await at.work()
 

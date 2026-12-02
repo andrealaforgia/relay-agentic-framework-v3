@@ -105,7 +105,7 @@ async def test_scenario_9_bounded_autonomy_still_blocks_on_decisions_budgets_and
 
     # A budget used up stops the feature, policy or none.
     await budget(world, calls=0)
-    with pytest.raises(ActionRefused):
+    with pytest.raises(ActionRefused, match="budget"):
         await world.assess("B2 prints hello", story="S2", verdict="met")
     assert await world.story("S2") is StoryState.RELEASED
     await budget(world, calls=50)

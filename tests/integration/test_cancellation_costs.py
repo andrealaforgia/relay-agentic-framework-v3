@@ -71,3 +71,72 @@ async def test_a_call_of_a_cancelled_feature_is_paid_for_once_and_applied_never(
         await calling.world.column("SELECT 1 FROM assignments WHERE state IN ('wanted', 'granted')")
         == []
     )
+
+
+@pytest.mark.parametrize("reply_first", [False, True])
+async def test_cancelling_retires_the_features_policy_and_a_late_charge_says_nothing_of_it(
+    calling: Calling,  # noqa: F811
+    reply_first: bool,
+) -> None:
+    """S6-S3-1.1: with a cost limit the late charge would reach. The project's budget
+    still counts it, once."""
+    from relay.application import budgets
+    from relay.application.budgets import Limits
+    from relay.application.closure import lock_gate
+    from tests.integration.test_autonomy_calls import on
+
+    await on(calling, "a-1", cost_usd="0.000001")
+    async with calling.world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.set_limits(connection, PROJECT, "project", "", Limits(1), "product-owner")
+    worker = await calling.worker()
+    invocation = await calling.admitted(worker)
+
+    if reply_first:
+        await calling.invocations.record(invocation, said(), retained=KEPT)
+        events = await calling.world.column("SELECT event_type FROM events ORDER BY sequence")
+        assert events.count("autonomy.limit_reached") == 1  # in force then: it ended for cost
+        await cancel(calling)
+    else:
+        await cancel(calling)
+        await calling.invocations.record(invocation, said(), retained=KEPT)
+
+    events = await calling.world.column("SELECT event_type FROM events ORDER BY sequence")
+    since = events[events.index("feature.cancelled") + 1 :]
+    assert not [each for each in since if each.startswith("autonomy.")], since
+    assert (
+        await calling.world.column("SELECT state FROM autonomy_policies WHERE state = 'on'") == []
+    )
+    if not reply_first:
+        assert await calling.world.column("SELECT ended_because FROM autonomy_policies") == [
+            "the feature was cancelled"
+        ]
+    async with calling.world.database.connection() as connection:
+        [project] = await budgets.of_project(connection, PROJECT)
+    assert project["used"]["calls"] == 1 and float(project["used"]["cost_usd_known"]) > 0
+    assert project["exhausted"]  # the project's stop stands, whatever became of the feature
+
+
+def test_an_account_tells_a_charge_that_covers_an_estimate_from_one_that_does_not() -> None:
+    """S6-S3-1.2, S6-S3-1.3: call by call, by the budget's rule; and a figure of any size
+    is shown."""
+    from decimal import Decimal
+
+    from relay.application.usage import _by_the_budgets_rule, _usd
+
+    def call(charged: str | None, estimated: str | None) -> dict[str, Any]:
+        return {
+            "role": "builder",
+            "state": "applied",
+            "provider_cost_usd": None if charged is None else Decimal(charged),
+            "estimated_cost_usd": None if estimated is None else Decimal(estimated),
+        }
+
+    apart = _by_the_budgets_rule([call(None, "0.01"), call("0.02", None)])
+    covering = _by_the_budgets_rule([call("0.02", "0.01"), call(None, None)])
+    assert (apart["cost_usd_known"], apart["calls_of_unknown_cost"]) == ("0.03", 0)
+    assert (covering["cost_usd_known"], covering["calls_of_unknown_cost"]) == ("0.02", 1)
+    assert covering["by_role"]["builder"] == {"cost_usd_known": "0.02", "calls_of_unknown_cost": 1}
+    flying = _by_the_budgets_rule([{**call("5", None), "state": "intended"}])
+    assert (flying["cost_usd_known"], flying["calls_of_unknown_cost"]) == ("0", 1)
+    assert _usd(Decimal("1e100")) == "1" + "0" * 100

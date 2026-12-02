@@ -1736,6 +1736,9 @@ async def _cancel(connection: Connection, project_id: str, feature_id: str) -> N
     await exchanges.end_work_overtaken(connection, project_id, feature_id)
     # Nothing of it is left to resume: what its budgets were asking a person is withdrawn.
     await budgets.retire_for_cancelled(connection, project_id, feature_id)
+    # And its policy: there is nothing left for it to approve, and nothing a late result
+    # of the feature's says is said of a policy still in force (S6-S3-1.1).
+    await autonomy.retire_for_cancelled(connection, project_id, feature_id)
     await connection.execute(
         "UPDATE stories SET state = 'cancelled' WHERE project_id = %s AND feature_id = %s "
         "AND state NOT IN ('approved', 'rejected', 'withdrawn')",
@@ -2257,8 +2260,6 @@ async def _story_review(
                 connection, story["project_id"], story["feature_id"], story["story_id"]
             )
         ),
-        # Not measured yet. Unknown is not zero, and is never shown as zero.
-        "usage": "unknown",
     }
 
 

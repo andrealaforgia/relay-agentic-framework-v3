@@ -45,7 +45,10 @@ def _usd(amount: Decimal) -> str:
     # not shown with the noise of one.
     # However large: an absurd amount is shown as it is, and breaks nothing.
     with localcontext() as context:
-        context.prec = 100
+        # Room for every digit of it and the eight after the point, whatever its size:
+        # any finite figure a provider's report can carry is shown, and none stops what
+        # it is shown in (S6-S3-1.3).
+        context.prec = max(100, amount.adjusted() + 20)
         return f"{amount.quantize(Decimal('0.00000001')).normalize():f}"
 
 
@@ -264,11 +267,41 @@ async def _require_feature(connection: Any, project_id: str, feature_id: str) ->
         raise NoSuchFeature(f"there is no feature {feature_id!r} in {project_id}")
 
 
-_CALLS = (
-    "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
-    "v.price_table, v.provider, v.model, v.envelope->'modelUsage' AS billed_by_model "
-    "FROM invocations v JOIN assignments a USING (assignment_id) WHERE a.project_id = %s "
-)
+def _by_the_budgets_rule(calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """What is known of the cost of some calls, call by call, by the rule a budget and a
+    policy use: the provider's figure if it is one that can be, else Relay's estimate,
+    else unknown; and nothing for a call that never started. By role, with how many
+    calls have no cost that is known: the two figures that adding the provider's
+    charges and Relay's estimates apart cannot give (S6-S3-1.2)."""
+    from relay.application.budgets import use_of  # it is imported by this module's callers
+
+    by_role: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        of = by_role.setdefault(str(call["role"]), {"known": Decimal(0), "unknown": 0})
+        if call["state"] in ("intended", "uncertain"):
+            of["unknown"] += 1
+            continue
+        cost = use_of(
+            None,
+            call["provider_cost_usd"],
+            call["estimated_cost_usd"],
+            never_started=call["state"] == "not_started",
+        ).cost_usd
+        if cost is None:
+            of["unknown"] += 1
+        else:
+            of["known"] += cost
+    return {
+        "cost_usd_known": _usd(sum((each["known"] for each in by_role.values()), Decimal(0))),
+        "calls_of_unknown_cost": sum(each["unknown"] for each in by_role.values()),
+        "by_role": {
+            role: {
+                "cost_usd_known": _usd(each["known"]),
+                "calls_of_unknown_cost": each["unknown"],
+            }
+            for role, each in sorted(by_role.items())
+        },
+    }
 
 
 async def story_account(
@@ -277,24 +310,30 @@ async def story_account(
     """A story's account as it is known now, on the caller's connection: its own calls,
     by the work they were admitted for; and, apart, the work of its feature that is of no
     story (the roadmap's proposal and its review), which no story's account includes
-    (S6-1.9)."""
-    own = await (
+    (S6-1.9). Both from one statement, so that they are of one moment (S6-S3-1.4)."""
+    calls = await (
         await connection.execute(
-            _CALLS + "AND a.story_id = %s ORDER BY v.started_at", (project_id, story_id)
+            "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
+            "v.price_table, v.provider, v.model, v.envelope->'modelUsage' AS billed_by_model, "
+            "a.story_id IS NULL AS of_no_story "
+            "FROM invocations v JOIN assignments a USING (assignment_id) "
+            "WHERE a.project_id = %s AND (a.story_id = %s OR (a.feature_id = %s "
+            "AND a.story_id IS NULL)) ORDER BY v.started_at",
+            (project_id, story_id, feature_id),
         )
     ).fetchall()
-    of_the_feature = await (
-        await connection.execute(
-            _CALLS + "AND a.feature_id = %s AND a.story_id IS NULL ORDER BY v.started_at",
-            (project_id, feature_id),
-        )
-    ).fetchall()
+    own = [each for each in calls if not each["of_no_story"]]
+    of_the_feature = [each for each in calls if each["of_no_story"]]
     return {
         "project": project_id,
         "feature": feature_id,
         "story": story_id,
         **account_of(own),
-        "of_the_feature_and_no_story": account_of(of_the_feature),
+        "cost_by_the_budgets_rule": _by_the_budgets_rule(own),
+        "of_the_feature_and_no_story": {
+            **account_of(of_the_feature),
+            "cost_by_the_budgets_rule": _by_the_budgets_rule(of_the_feature),
+        },
     }
 
 

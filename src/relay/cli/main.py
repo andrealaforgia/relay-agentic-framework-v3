@@ -1215,6 +1215,10 @@ async def _costs(asked: argparse.Namespace) -> int:
             # The summary first, and then now: what is frozen can then never know more
             # than what is beside it as the present. And a name that is no feature is
             # refused before either.
+            if asked.story is not None and not asked.story.strip():
+                # Said, and empty: not the same as not said, which is the project's
+                # account (S6-S3-1.5).
+                raise LookupError("--story names a story: it was given nothing")
             if asked.story and (asked.feature or asked.summary):
                 raise LookupError(
                     "a story's account is asked for by itself: `relay costs --story S1`"
@@ -1244,6 +1248,11 @@ async def _costs(asked: argparse.Namespace) -> int:
         return 0
     print(account_text(account))
     if asked.story:
+        known = account["cost_by_the_budgets_rule"]
+        print(
+            f"  cost known, call by call: {known['cost_usd_known']} US dollars at API prices; "
+            f"{known['calls_of_unknown_cost']} call(s) of unknown cost"
+        )
         # Apart, and in no story's own figures: the roadmap's proposal and its review.
         own = account["of_the_feature_and_no_story"]
         print()

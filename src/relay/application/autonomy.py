@@ -183,6 +183,21 @@ async def turn_off(
     return off
 
 
+async def retire_for_cancelled(connection: Connection, project_id: str, feature_id: str) -> None:
+    """The feature is cancelled: its policy in force is off, here, and says why."""
+    policy = await in_force(connection, project_id, feature_id, lock=True)
+    if policy is None:
+        return
+    off = await _end(connection, policy, "off", "the feature was cancelled")
+    await append_event(
+        connection,
+        project_id,
+        "autonomy.changed",
+        subject_id=feature_id,
+        payload={"to": "off", "by": "relay/control-plane", **facts(off)},
+    )
+
+
 async def _end(
     connection: Connection, policy: Mapping[str, Any], state: str, because: str
 ) -> dict[str, Any]:
