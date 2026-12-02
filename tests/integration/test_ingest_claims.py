@@ -630,3 +630,26 @@ async def test_the_claims_commands(
         == (shop / f".relay/ingest/runs/{identity}/report.md").read_text()
     )
     _ = (authority, PASSPHRASE, Limits, os)
+
+
+async def test_what_relay_reads_must_be_the_content_the_inventory_recorded(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-2-R2.2: the identity of what is read is recomputed, and nothing else is used."""
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 3\n")
+    done = ingest(shell, shop, "--include-dirty")
+    identity, commit = done["run"], done["summary"]["commit"]
+    vat = await content(database, identity, "billing/vat.py")
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingest_kept SET bytes = %s", (b"one\ntwo\nthree\nfour\n",))
+
+    receipt = await claims.propose(
+        database,
+        proposal(identity, commit, claim("w", status="supported", evidence=[cite("billing/vat.py", vat, [4, 4])])),
+        project="shop", by=BY,
+    )  # fmt: skip
+
+    assert receipt["recorded"] == []
+    assert (
+        "what was read is not the content the inventory recorded" in receipt["refused"][0]["reason"]
+    )
