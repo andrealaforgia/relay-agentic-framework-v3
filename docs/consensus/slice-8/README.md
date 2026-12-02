@@ -68,4 +68,4 @@ All 60 findings were answered. Each fix is recorded with its test in the reply t
 
 ## The gate
 
-Recorded in the commit that follows this record.
+`make check` on the slice's last commit of code, in a separate checkout on 2026-12-02: lint and types passed; 2007 tests passed, 7 skipped, and 1 failed, in 51 minutes 55 seconds. The failure was in the Codex boundary suite, which this slice does not touch: its tests depended on which addresses the host has, and a lookup of the host's own name fails now and then on this machine. Those tests were then made independent of the host's addresses, and `make check` on `b806bb1`, with that one change to a test file, passed whole: 2008 tests passed, 7 skipped, in 51 minutes 49 seconds.
