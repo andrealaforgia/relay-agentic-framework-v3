@@ -68,10 +68,10 @@ All 92 findings were answered. Each fix is recorded with its test in the reply t
 - **One shared token,** no users and no roles. TLS is the proxy's. Local mode is as private as the machine.
 - **What was written in a conversation is shown as written.** The dashboard excludes fields; it does not search text for secrets.
 
-**Known, and not looked into.**
+**Known, and looked into as far as its symptom.**
 
-- **The Codex boundary suite is flaky.** It failed once in step 2's full gate and once in three runs alone, on different tests. Nothing of this slice touches it. Its cause is not known.
+- **The Codex boundary suite fails intermittently on this machine.** Once in the full gate of step 2 and once in this slice's last, and in two of seven runs alone, each time on a different test. In the one failure read in full, the suite's own check "nothing of its making reached a listener on this host" reported that another address of this host could not be established. The suite looks for a non-loopback address of the host and listens on it. On this machine that address is `10.5.0.2`, on an interface that looks like a tunnel's. The likely cause is that interface coming and going, which is the machine's network and not Relay's code; this is an inference from one failure and is not established. Nothing of this slice touches the suite. The tests depend on the host's network, and that is a weakness of theirs.
 
 ## The gate
 
-Recorded in the commit that follows this record.
+`make check` on `c6275c4`, the slice's last commit of code, in a separate checkout on 2026-12-02: lint and types passed; 1974 tests passed, 7 skipped, and 1 failed, in 50 minutes 43 seconds. The failure was `test_codex_suite.py::test_a_run_that_tried_nothing_does_not_establish_the_bound`, of the flaky suite described above. Run alone four times straight after, that file failed once, on another test, and passed three times. This is recorded as it was, and not as a pass.
