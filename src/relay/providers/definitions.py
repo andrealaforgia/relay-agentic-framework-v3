@@ -25,6 +25,8 @@ DEFAULT_DEFINITIONS = {
     "sentinel": "alf-security-assessor",
     # docs/INGEST.md, section 5: an existing definition where one suffices.
     "archaeologist": "alf-system-explorer",
+    # The brief names this one for behaviour and acceptance-test expertise.
+    "behaviour-archaeologist": "alf-atdd-developer",
 }
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")

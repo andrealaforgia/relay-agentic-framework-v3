@@ -37,7 +37,7 @@ from relay.application.closure import lock_gate
 from relay.application.invocations import use_of
 from relay.application.usage import _room_for
 from relay.domain.schema import problem_with
-from relay.ingest import approvals, claims, package, runs
+from relay.ingest import approvals, behaviours, claims, package, runs
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -50,6 +50,14 @@ from relay.providers.pricing import PRICES, PriceTable
 UNSTORABLE = "could_not_be_stored"
 ROLE = "archaeologist"
 STAGE = "architecture"
+BEHAVIOUR = "behaviour"
+# A stage of ingestion that calls a model: who is asked, and the schema its reply is
+# asked under, which is recorded with the call. A reply is applied by what its call
+# recorded, whatever stage a later command was asked for (I-4.7).
+STAGES = {
+    STAGE: ("archaeologist", "architecture/1"),
+    BEHAVIOUR: ("behaviour-archaeologist", "behaviour/1"),
+}
 PROVIDER = "claude"
 # How often a caller looks to see that the call is still its own.
 WATCH = 2.0
@@ -117,6 +125,8 @@ class Means:
     watch: float = WATCH
     # The runtime as it is at this moment, asked of the same client that is launched.
     runtime_now: Callable[[], Mapping[str, str]] | None = None
+    # Which stage this is the means of: the definition and profile are that stage's role's.
+    stage: str = STAGE
 
 
 _CLAIM = {
@@ -172,7 +182,90 @@ SCHEMA: dict[str, Any] = {
 }
 
 
-def briefing_of(run: dict[str, Any], made: package.Package) -> str:
+_PART = {
+    "type": "object",
+    "properties": {
+        "text": {"type": "string"},
+        "rests_on": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                # By key only: a model's reply names claims of that reply, and no other.
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["text", "rests_on"],
+    "additionalProperties": False,
+}
+# No field says how a behaviour is known: that is Relay's to derive. A reply that carries
+# one is not the reply that was asked for (I-4.5).
+BEHAVIOUR_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "claims": {"type": "array", "items": _CLAIM},
+        "behaviours": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "capability": {"type": "string"},
+                    "component": {"type": "string"},
+                    "stimulus": _PART,
+                    "preconditions": {"type": "array", "items": _PART},
+                    "outcomes": {"type": "array", "items": _PART},
+                    "failure_modes": {"type": "array", "items": _PART},
+                },
+                "required": ["key", "capability", "component", "stimulus", "outcomes"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["claims", "behaviours"],
+    "additionalProperties": False,
+}
+SCHEMAS = {"architecture/1": SCHEMA, "behaviour/1": BEHAVIOUR_SCHEMA}
+
+_FOR_BEHAVIOUR = [
+    "",
+    (
+        "You are asked for BEHAVIOUR, and not for how the software is built: what it does that can "
+        "be seen from outside it. Reply with `behaviours` as well as `claims`."
+    ),
+    "",
+    (
+        "A behaviour has a `key` of your own, a `capability` (a short name for what it is part "
+        "of, such as Pricing), a `component` (the directory it is of), and parts:"
+    ),
+    "- `stimulus`: what comes in, or what is done to it.",
+    "- `preconditions`: what must hold.",
+    "- `outcomes`: what then can be seen: what is returned, written, sent or changed.",
+    "- `failure_modes`: how it fails, and what is seen then.",
+    (
+        "Each part is `text`, and `rests_on`: the claims of this reply, by `key`, that bear it "
+        "out. Put under each part only the claims that are about that part."
+    ),
+    "",
+    (
+        "NOTHING WAS RUN. You have files, and no running system. Report nothing as observed, "
+        "seen or verified. A test in these files says what its author expected; it did not run "
+        "for you."
+    ),
+    "",
+    (
+        "DO NOT INVENT INTENT. Describe what the code and its tests do. Where a document states "
+        "what is meant, report that as a separate claim with `basis` `documented_intent`, citing "
+        "the document. Where the code and a document disagree, report both, relate them with "
+        "`contradicts`, and put both under the part they are about. Do not say which is right, "
+        "and do not describe what the software should do."
+    ),
+]
+
+
+def briefing_of(run: dict[str, Any], made: package.Package, stage: str = STAGE) -> str:
     """What the Archaeologist is told. It holds no source, and names no path at all: not
     of what is in the package, which it can list; not of what was left out, of which it
     is told reasons and counts; and not the scope that was asked for, which may name
@@ -181,8 +274,8 @@ def briefing_of(run: dict[str, Any], made: package.Package) -> str:
     working = sum(each.working for each in made.files)
     said = [
         (
-            "You are asked to describe the architecture of a software project, from the files "
-            "in your working directory."
+            f"You are asked to describe the {'behaviour' if stage == BEHAVIOUR else 'architecture'} "
+            "of a software project, from the files in your working directory."
         ),
         "",
         (
@@ -246,6 +339,8 @@ def briefing_of(run: dict[str, Any], made: package.Package) -> str:
             "lines you cite bear out."
         ),
     ]
+    if stage == BEHAVIOUR:
+        said += _FOR_BEHAVIOUR
     return "\n".join(said) + "\n"
 
 
@@ -290,7 +385,15 @@ def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
             kept.append(claim)
         else:
             kept.append({"key": claims._storable(str(claim.get("key", ""))), UNSTORABLE: True})
-    return {"claims": kept}
+    if "behaviours" not in reply:
+        return {"claims": kept}
+    described = [
+        each
+        if claims._can_store(each)
+        else {"key": claims._storable(str(each.get("key", ""))), UNSTORABLE: True}
+        for each in reply["behaviours"]
+    ]
+    return {"claims": kept, "behaviours": described}
 
 
 def _key(call: uuid.UUID) -> str:
@@ -530,6 +633,26 @@ async def recover(
     return done
 
 
+async def resume(
+    pool: Pool, project: str, packages: Path, run: uuid.UUID
+) -> tuple[dict[str, Any] | None, dict[str, list[str]]]:
+    """Recover a run, and if that applied a reply that was paid for and waiting, the
+    result of that call: which is then what the command did, of whatever stage the reply
+    is and whatever stage the command was asked for. It makes no call and uses no slot
+    (I-3-B2.4, I-4.7). It needs nothing of the stage asked for: not its role, its
+    definition or its client. None where nothing was waiting."""
+    recovered = await recover(pool, project, packages, run)
+    if not (recovered["applied"] or recovered["unusable"]):
+        return None, recovered
+    finished = uuid.UUID((recovered["applied"] or recovered["unusable"])[-1])
+    outcome = await apply(pool, finished)
+    return (
+        {**await account_of(pool, finished), **outcome, "call": str(finished),
+         "recovered": recovered, "resumed": True},
+        recovered,
+    )  # fmt: skip
+
+
 async def _eligible_run(pool: Pool, project: str, run: str | None) -> dict[str, Any]:
     identity = run or await runs.latest_of(pool, project)
     found = await runs.read(pool, identity) if identity else None
@@ -620,7 +743,7 @@ async def discover(
     dry_run: bool = False,
     hold: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
-    """Make one architecture call on a run, and apply what it returns. Or, with
+    """Make one call of the means' stage on a run, and apply what it returns. Or, with
     `dry_run`, say what would be given and to whom: nothing is written, recovered,
     removed or called. `hold` is for tests: awaited at named points on the way."""
 
@@ -630,16 +753,13 @@ async def discover(
 
     found = await _eligible_run(pool, project, run)
     # What earlier commands left of this run is put right first, and of no other run: a
-    # command about one run changes nothing of another (I-3-B1.7).
-    recovered = None if dry_run else await recover(pool, project, means.packages, found["run_id"])
-    if recovered is not None and (recovered["applied"] or recovered["unusable"]):
-        # A reply that was paid for and never applied has now been applied. That is what
-        # this command did: its result is that call's, and no other call is made
-        # (I-3-B2.4).
-        finished = uuid.UUID((recovered["applied"] or recovered["unusable"])[-1])
-        outcome = await apply(pool, finished)
-        return {**await account_of(pool, finished), **outcome, "call": str(finished),
-                "recovered": recovered, "resumed": True}  # fmt: skip
+    # command about one run changes nothing of another (I-3-B1.7). A dry run recovers
+    # nothing, at whichever stage (I-4-R3.4).
+    recovered = None
+    if not dry_run:
+        finished, recovered = await resume(pool, project, means.packages, found["run_id"])
+        if finished is not None:
+            return finished
     run_id = str(found["run_id"])
     selectors = {_selector(each) for each in scopes}
     # Scopes are a union, and `.` is everything the run has: with it, nothing narrows
@@ -666,7 +786,7 @@ async def discover(
         )  # fmt: skip
     call = uuid.uuid7()
     tree, _ = package.place_of(means.packages, str(call))
-    bounds = confinement_for(ROLE, tree)
+    bounds = confinement_for(STAGES[means.stage][0], tree)
     boundary = means.digest_of(bounds, means.runtime)
     if not await means.boundaries.holds(boundary):
         raise NotBounded(
@@ -679,7 +799,7 @@ async def discover(
             + (f" in {', '.join(asked)}" if asked else "")
             + ": " + "; ".join(f"{count} {why}" for why, count in made.counts().items())
         )  # fmt: skip
-    briefing = briefing_of(found, made)
+    briefing = briefing_of(found, made, means.stage)
     if len(briefing.encode()) > package.BRIEFING:
         raise Refused("the briefing would be larger than Relay sends")
     plan = {
@@ -723,7 +843,8 @@ async def discover(
         await at("returned")
         outcome = await apply(pool, call)
     # What was admitted to be given is one thing; what a provider had is another.
-    return {**plan, **outcome, "call": str(call), "recovered": recovered, "launched": launched,
+    return {**plan, **outcome, "stage": means.stage, "call": str(call), "recovered": recovered,
+            "launched": launched,
             "files_supplied": supplied(plan["files_given"], launched), "resumed": False}  # fmt: skip
 
 
@@ -802,17 +923,19 @@ async def _admit(
             "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
             "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
             "remote_policy, briefing_digest, package_digest, package_bytes, process_host, "
-            "gives_up_at) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "reply_schema, gives_up_at) VALUES "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
             "clock_timestamp() + make_interval(secs => %s))",
             (
-                call, run["run_id"], project, STAGE, ROLE, token, Jsonb(list(asked)), PROVIDER,
+                call, run["run_id"], project, means.stage, STAGES[means.stage][0], token,
+                Jsonb(list(asked)), PROVIDER,
                 means.model,
                 Jsonb({"name": means.definition.name, "sha256": means.definition.sha256,
                        "effective_agent_sha256": effective_agent_sha256(means.definition, bounds.tools)}),
                 approval["revision"], passed, boundary, policy,
                 hashlib.sha256(briefing.encode()).hexdigest(), made.digest,
-                made.size + len(briefing.encode()), HOST, means.timeout + 120,
+                made.size + len(briefing.encode()), HOST, STAGES[means.stage][1],
+                means.timeout + 120,
             ),
         )  # fmt: skip
         async with connection.cursor() as cursor:
@@ -830,7 +953,7 @@ async def _admit(
         await budgets.draw(connection, project, None, None, call)
         await append_event(
             connection, project, "ingest.call_intended", subject_id=str(run["run_id"]),
-            payload={"call": str(call), "run": str(run["run_id"]), "stage": STAGE,
+            payload={"call": str(call), "run": str(run["run_id"]), "stage": means.stage,
                      "provider": PROVIDER, "model": means.model, "package": made.digest,
                      "files": len(made.files), "approval_revision": approval["revision"]},
         )  # fmt: skip
@@ -975,7 +1098,8 @@ async def _carry_out(
             provider.invoke(
                 Request(
                     invocation_id=call, definition=means.definition, model=means.model,
-                    briefing=briefing, schema=SCHEMA, workdir=written.directory,
+                    briefing=briefing, schema=SCHEMAS[STAGES[means.stage][1]],
+                    workdir=written.directory,
                     confinement=bounds, timeout=means.timeout, effort=means.effort,
                     budget_usd=means.budget_usd, cli_version=means.runtime.get("cli"),
                 ),
@@ -1020,7 +1144,7 @@ async def _carry_out(
             problem = (
                 "the reply did not carry the structured answer it was asked for"
                 if reply is None
-                else problem_with(reply, SCHEMA)
+                else problem_with(reply, SCHEMAS[STAGES[means.stage][1]])
             )
             state, reason = ("gave_nothing", problem) if problem else ("returned", None)
         else:
@@ -1083,8 +1207,10 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             )
         ).fetchall()
         identity = {each["path"]: each["identity"] for each in files}
+        with_behaviours = row["reply_schema"] == "behaviour/1"
         said = {
-            "schema": claims.SCHEMA,
+            # By the schema the call recorded, and not by anything asked for since.
+            "schema": behaviours.SCHEMA if with_behaviours else claims.SCHEMA,
             "run": str(found["run_id"]),
             "commit": found["commit_hash"],
             "claims": [
@@ -1101,6 +1227,12 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                 for claim in row["reply"]["claims"]
             ],
         }
+        if with_behaviours:
+            # One that could not be kept stands as its key: refused, for having nothing.
+            said["behaviours"] = [
+                {"key": each["key"]} if each.get(UNSTORABLE) else each
+                for each in row["reply"].get("behaviours", [])
+            ]
         unkept = {
             claim["key"]: (
                 "text",
@@ -1169,7 +1301,7 @@ async def account_of(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
         row = await (
             await connection.execute(
                 "SELECT run_id, provider, model, approval_revision, scopes, package_digest, "
-                "package_bytes, launched_at, state FROM ingest_calls WHERE call_id = %s",
+                "package_bytes, launched_at, state, stage FROM ingest_calls WHERE call_id = %s",
                 (call,),
             )
         ).fetchone()
@@ -1187,6 +1319,7 @@ async def account_of(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
     launched = launched_of(row)
     return {
         "run": str(row["run_id"]),
+        "stage": row["stage"],
         "provider": row["provider"],
         "model": row["model"],
         "approval_revision": row["approval_revision"],
@@ -1221,7 +1354,8 @@ async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
-                "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, launched_at, "
+                "SELECT call_id, stage, state, provider, model, reason, started_at, ended_at, "
+                "launched_at, "
                 "provider_cost_usd, estimated_cost_usd, package_bytes, proposal_id, scopes, "
                 "(SELECT count(*) FROM ingest_call_files f WHERE f.call_id = c.call_id AND f.given) "
                 "AS files_given FROM ingest_calls c WHERE run_id = %s ORDER BY started_at",
@@ -1242,4 +1376,20 @@ async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
         call["left_out"] = {
             each["reason"]: each["n"] for each in left if each["call_id"] == call["call_id"]
         }
+    return found
+
+
+async def given_of(pool: Pool, run: str) -> dict[str, list[str]]:
+    """The paths each call of a run was admitted with, by call."""
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT f.call_id, f.path FROM ingest_call_files f JOIN ingest_calls c "
+                "USING (call_id) WHERE c.run_id = %s AND f.given ORDER BY f.path",
+                (uuid.UUID(run),),
+            )
+        ).fetchall()
+    found: dict[str, list[str]] = {}
+    for each in rows:
+        found.setdefault(str(each["call_id"]), []).append(each["path"])
     return found

@@ -533,3 +533,200 @@ def section(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[str]:
         ]
         said.append("")
     return said
+
+
+NO_COMPONENT = "refused, with no usable component"
+# How a call stands, where that is not an applied reply: never shown as a reply that
+# proposed nothing (I-4-R3.1).
+STANDING = {
+    "intended": "under way",
+    "returned": "a reply is recorded and not yet applied",
+    "applied": "its reply was applied",
+    "unusable": "its reply could not be used",
+    "gave_nothing": "it gave no reply",
+    "not_started": "it never started",
+    "uncertain": "how it ended is not known",
+}
+
+
+def _within(path: str, component: str) -> bool:
+    """Whether a path is of a component. `.` is the files at the top of the checkout,
+    which are under no directory: so every file is of one top-level entry, and of one."""
+    if component == ".":
+        return "/" not in path
+    return path == component or path.startswith(component + "/")
+
+
+def catalogue(
+    found: dict[str, Any], everything: list[dict[str, Any]], calls: list[dict[str, Any]],
+    given: dict[str, list[str]], paths: list[str],
+) -> dict[str, Any]:  # fmt: skip
+    """What is recorded of a run's behaviour, by component, and what was looked at for
+    it. A component is a path as declared; the catalogue starts from the top-level
+    directories of the run, and a declared path below one is its own entry, shown under
+    it. What a call received and what it proposed are counted apart (I-4-R3.2): its
+    files under the components they are under, its behaviours each once under the
+    component each declares. `everything` is the behaviours as shown; `paths`, the
+    run's recorded paths."""
+    of_stage = [each for each in calls if each.get("stage") == "behaviour"]
+    top = sorted({each.split("/", 1)[0] if "/" in each else "." for each in paths})
+    declared = {each["component"] for each in everything} | {
+        each["component"] for each in found["behaviour_refusals"] if each["component"]
+    }
+    names = sorted(set(top) | declared)
+    refusals = found["behaviour_refusals"]
+    components = []
+    for name in names:
+        listed = []
+        for call in of_stage:
+            identity = str(call["call_id"])
+            files = sum(_within(each, name) for each in given.get(identity, []))
+            proposed = sum(
+                each["call"] == identity and each["component"] == name for each in everything
+            )
+            refused = sum(
+                str(each["origin_call"]) == identity and each["component"] == name
+                for each in refusals
+            )
+            if not (files or proposed or refused):
+                continue
+            launched = (
+                True
+                if call.get("launched_at") is not None
+                else False
+                if call["state"] == "not_started"
+                else None
+            )
+            listed.append(
+                {
+                    "call": identity,
+                    "stands": STANDING[call["state"]],
+                    "files_admitted_of_it": files,
+                    "supplied": "not known" if launched is None else "yes" if launched else "no",
+                    "behaviours_recorded_for_it": proposed,
+                    "behaviours_refused_for_it": refused,
+                }
+            )
+        mine = [each for each in everything if each["component"] == name]
+        parent = max(
+            (each for each in names if each not in (name, ".") and _within(name, each)),
+            key=len,
+            default=None,
+        )
+        components.append(
+            {
+                "component": name,
+                "under": parent,
+                "behaviours": [each["behaviour"] for each in mine],
+                "handed_in_by_a_person": sum(each["call"] is None for each in mine),
+                "calls": listed,
+                # Said only where no call was admitted with any file of it.
+                "no_call_was_admitted_with_any_file_of_it": not any(
+                    each["files_admitted_of_it"] for each in listed
+                ),
+            }
+        )
+    totals = []
+    for call in of_stage:
+        identity = str(call["call_id"])
+        totals.append(
+            {
+                "call": identity,
+                "stands": STANDING[call["state"]],
+                "asked": list(call["scopes"]) or ["the whole checkout"],
+                "files_admitted": len(given.get(identity, [])),
+                "behaviours_recorded": sum(each["call"] == identity for each in everything),
+                "behaviours_refused": sum(
+                    str(each["origin_call"]) == identity for each in refusals
+                ),
+                NO_COMPONENT: sum(
+                    str(each["origin_call"]) == identity and not each["component"]
+                    for each in refusals
+                ),
+            }
+        )
+    return {
+        "run": str(found["run_id"]),
+        "commit": found["commit_hash"],
+        "claims_revision": found["claims_revision"],
+        "nothing_was_run": True,
+        "note": NOTHING_RAN + " Supplied means a provider was launched with the files: "
+        "nothing records that a file was examined.",
+        "behaviours": everything,
+        "components": components,
+        "calls": totals,
+        "refused": [
+            {"proposal": str(each["proposal_id"]), "key": each["key"],
+             "component": each["component"], "check": each["failed"], "reason": each["reason"]}
+            for each in refusals
+        ],
+    }  # fmt: skip
+
+
+def catalogue_text(view: dict[str, Any], only: list[dict[str, Any]]) -> str:
+    """The catalogue, to be read in a terminal. `only` is the behaviours to list."""
+    said = [f"Behaviours of run {view['run']}, at claims revision {view['claims_revision']}.",
+            view["note"], ""]  # fmt: skip
+    if not only:
+        said += ["No behaviour is listed.", ""]
+    for capability in sorted({each["capability"] for each in only}):
+        said.append(_one_line(capability))
+        for each in sorted(
+            (each for each in only if each["capability"] == capability),
+            key=lambda each: (each["component"], each["behaviour"]),
+        ):
+            counts = "; ".join(f"{n} {state}" for state, n in each["parts_by_state"].items() if n)
+            marks = "".join(
+                f" [{mark}]"
+                for mark, is_so in (("a document says otherwise", each["conflict"]),
+                                    ("disputed", each["disputed"] and not each["conflict"]))
+                if is_so
+            )  # fmt: skip
+            said.append(f"  {_one_line(each['component'])}: {each['behaviour']}{marks}")
+            said.append(f"    parts: {counts}")
+            for part in each["parts"]:
+                said.append(
+                    f"    {part['kind'].replace('_', ' ')} {part['position']}: "
+                    f"{_one_line(part['text'])} ({part['state']})"
+                )
+                for otherwise in part["a_document_says_otherwise"]:
+                    said.append(
+                        f"      a document says otherwise. Inferred: "
+                        f"{_one_line(otherwise['inferred']['statement'])} "
+                        f"[{', '.join(otherwise['inferred']['citations'])}]. The document: "
+                        f"{_one_line(otherwise['document']['statement'])} "
+                        f"[{', '.join(otherwise['document']['citations'])}]"
+                    )
+                for contradiction in part["contradictions"]:
+                    if "claims" in contradiction:
+                        both = " against ".join(
+                            f"{_one_line(claim['statement'])} (claim {claim['claim']})"
+                            for claim in contradiction["claims"]
+                        )
+                        said.append(f"      reported as contradicting: {both}")
+                    else:
+                        said.append(
+                            f"      claim {contradiction['claim']['claim']} is reported as "
+                            f"contradicted at {contradiction['citation']}"
+                        )
+        said.append("")
+    said.append("What was looked at, by component:")
+    for component in view["components"]:
+        under = f" (under {component['under']})" if component["under"] else ""
+        said.append(
+            f"  {_one_line(component['component'])}{under}: "
+            f"{len(component['behaviours'])} behaviour(s) recorded"
+        )
+        if component["no_call_was_admitted_with_any_file_of_it"]:
+            said.append("    no call was admitted with any file of it")
+        for call in component["calls"]:
+            said.append(
+                f"    call {call['call']} ({call['stands']}): admitted with "
+                f"{call['files_admitted_of_it']} file(s) of it, supplied: {call['supplied']}; "
+                f"{call['behaviours_recorded_for_it']} behaviour(s) recorded for it, "
+                f"{call['behaviours_refused_for_it']} refused"
+            )
+    for call in view["calls"]:
+        if call[NO_COMPONENT]:
+            said.append(f"  call {call['call']}: {call[NO_COMPONENT]} {NO_COMPONENT}")
+    return "\n".join(said)

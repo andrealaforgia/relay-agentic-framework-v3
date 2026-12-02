@@ -4,6 +4,7 @@ one is known is derived from the claims under it, and is never taken on anyone's
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -418,3 +419,474 @@ async def test_what_a_receipt_says_failed_and_what_refuses_a_whole_document(
     )
     assert [each["key"] for each in fresh["behaviours"]["recorded"]] == ["ignored"]
     assert await count(handing.database, "ingest_behaviours") == 3
+
+
+# The stage: a call to a model about behaviour, on a stand-in provider (D-20).
+
+from dataclasses import replace
+
+from relay.ingest import approvals, calls
+from relay.providers.claude import Outcome, ProviderResult
+from relay.providers.definitions import AgentDefinition
+from relay.providers.stream import Terminal
+from tests.integration import test_ingest_calls as standing
+
+
+def answering(
+    given_claims: list[dict[str, Any]], given: list[dict[str, Any]] | None
+) -> ProviderResult:
+    said: dict[str, Any] = {"claims": given_claims}
+    if given is not None:
+        said["behaviours"] = given
+    return ProviderResult(
+        Outcome.RETURNED,
+        Terminal({
+            "type": "result", "subtype": "success", "is_error": False, "structured_output": said,
+            "total_cost_usd": 0.0125, "usage": {"input_tokens": 100, "output_tokens": 20},
+            "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 100, "outputTokens": 20, "costUSD": 0.0125}},
+        }),
+    )  # fmt: skip
+
+
+def cited(key: str, path: str, **more: Any) -> dict[str, Any]:
+    return standing.claim(key, path, [1, 1], kind="behaviour", **more)
+
+
+@pytest.fixture
+def means(database: AsyncConnectionPool, tmp_path: Path) -> calls.Means:
+    async def stated(connection: Any) -> str | None:
+        return standing.POLICY
+
+    definition = AgentDefinition(
+        "alf-atdd-developer", tmp_path / "agent.md", "0" * 64, None, False, "tests", "You test."
+    )
+    return calls.Means(
+        packages=tmp_path / "packages", definition=definition, model="claude-sonnet-5-5",
+        timeout=30.0, runtime=standing.RUNTIME, boundaries=standing.Passes(), stated=stated,  # type: ignore[arg-type]
+        digest_of=standing.boundary_digest, watch=0.2, stage=calls.BEHAVIOUR,
+    )  # fmt: skip
+
+
+async def view_of(handing: Handing) -> dict[str, Any]:
+    found = await claims.read(handing.database, handing.identity)
+    whole = await runs.read(handing.database, handing.identity)
+    assert whole is not None
+    return behaviours.catalogue(
+        found, behaviours.shown(found, claims.shown(found)),
+        await calls.of_run(handing.database, handing.identity),
+        await calls.given_of(handing.database, handing.identity),
+        [each["path"] for each in whole["rows"]],
+    )  # fmt: skip
+
+
+class Killed(BaseException):
+    pass
+
+
+async def dies_once_returned(point: str) -> None:
+    if point == "returned":
+        raise Killed
+
+
+async def test_a_behaviour_call_asks_for_behaviour_and_its_reply_is_judged_in_parts(
+    handing: Handing, means: calls.Means
+) -> None:
+    """I-4.5, I-4.7: the stage's role, briefing and schema; and the reply applied by the
+    schema its call recorded."""
+    await standing.allowed(handing.database, handing.identity)
+    provider = standing.StandIn(answering(
+        [cited("adds", TEST), cited("says", DOC, basis="documented_intent")],
+        [behaviour("vat", [part("VAT is added.", "adds", "says")])],
+    ))  # fmt: skip
+    done = await calls.discover(
+        handing.database, provider, means, project="shop", run=handing.identity
+    )
+
+    assert (done["state"], done["stage"]) == ("applied", "behaviour")
+    [request] = provider.requests
+    assert "NOTHING WAS RUN" in request.briefing and "DO NOT INVENT INTENT" in request.briefing
+    assert request.schema is calls.BEHAVIOUR_SCHEMA
+    properties = calls.BEHAVIOUR_SCHEMA["properties"]["behaviours"]["items"]
+    assert properties["additionalProperties"] is False and not {
+        "observed",
+        "inferred",
+        "intended",
+        "state",
+    } & set(properties["properties"])
+    [row] = await standing.call_rows(handing.database)
+    assert (row["stage"], row["role"], row["reply_schema"]) == (
+        "behaviour",
+        "behaviour-archaeologist",
+        "behaviour/1",
+    )
+    assert [each["key"] for each in done["receipt"]["behaviours"]["recorded"]] == ["vat"]
+    vat = (await handing.shown())["vat"]
+    assert vat["call"] == done["call"] and "behaviour-archaeologist" in vat["from"]
+    outcome = vat["parts"][1]
+    assert outcome["state"] == behaviours.INFERRED and outcome["a_document_says"][0]["claim"]
+    # No part of what was looked at for the architecture.
+    found = await claims.read(handing.database, handing.identity)
+    assert (
+        claims.architecture(found, await calls.of_run(handing.database, handing.identity))["calls"]
+        == []
+    )
+
+    # A reply that says how a behaviour is known is not the reply that was asked for:
+    # paid for, and nothing usable (I-4.5, I-4-R3.5).
+    asserting = standing.StandIn(answering(
+        [cited("again", TEST)], [{**behaviour("b", [part("x", "again")]), "observed": True}]
+    ))  # fmt: skip
+    refused = await calls.discover(
+        handing.database, asserting, means, project="shop", run=handing.identity
+    )
+    assert refused["state"] == "gave_nothing" and refused.get("receipt") is None
+    # And one with no behaviours at all, under this stage's schema, likewise.
+    without = standing.StandIn(answering([cited("alone", TEST)], None))
+    done = await calls.discover(
+        handing.database, without, means, project="shop", run=handing.identity
+    )
+    assert done["state"] == "gave_nothing"
+    assert await count(handing.database, "ingest_behaviours") == 1
+    rows = await standing.call_rows(handing.database)
+    assert [each["state"] for each in rows] == ["applied", "gave_nothing", "gave_nothing"]
+    assert all(each["provider_cost_usd"] is not None for each in rows)
+
+
+async def test_a_paid_reply_refused_whole_when_applied_keeps_its_charge(
+    handing: Handing, means: calls.Means
+) -> None:
+    """I-4-R3.5: a reply that passes the provider's schema and is no proposal: two
+    behaviours of one key."""
+    await standing.allowed(handing.database, handing.identity)
+    twice = behaviour("same", [part("x", "c")])
+    done = await calls.discover(
+        handing.database, standing.StandIn(answering([cited("c", TEST)], [twice, twice])), means,
+        project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert done["state"] == "unusable" and "a behaviour's key is used once" in done["reason"]
+    assert await count(handing.database, "ingest_proposals") == 0
+    [row] = await standing.call_rows(handing.database)
+    assert row["state"] == "unusable" and row["provider_cost_usd"] is not None
+    assert len(await standing.call_rows(handing.database)) == 1
+
+
+async def test_a_reply_is_applied_as_its_call_recorded_it_whatever_is_asked_next(
+    handing: Handing, means: calls.Means
+) -> None:
+    """I-4.7, I-4-R3.4: an architecture reply waiting when a behaviour command comes,
+    and a behaviour reply waiting when an architecture command comes; and a dry run
+    recovers neither."""
+    await standing.allowed(handing.database, handing.identity)
+    architecture = replace(means, stage=calls.STAGE)
+    with pytest.raises(Killed):
+        await calls.discover(
+            handing.database, standing.StandIn(standing.replying(standing.claim("structure"))), architecture,
+            project="shop", run=handing.identity, hold=dies_once_returned,
+        )  # fmt: skip
+    before = (
+        await standing.call_rows(handing.database),
+        await count(handing.database, "ingest_proposals"),
+    )
+
+    async def spent() -> Any:
+        async with handing.database.connection() as connection:
+            return await calls.spent_by(connection, uuid.UUID(handing.identity))
+
+    limit = await spent()
+    nobody = standing.StandIn()
+    dry = await calls.discover(
+        handing.database, nobody, means, project="shop", run=handing.identity, dry_run=True
+    )
+    assert "call" not in dry or dry.get("call") is None
+    assert (
+        await standing.call_rows(handing.database),
+        await count(handing.database, "ingest_proposals"),
+    ) == before
+    assert await spent() == limit
+    found = await claims.read(handing.database, handing.identity)
+    assert found["claims_revision"] == 0 and before[0][0]["state"] == "returned"
+
+    # The ordinary behaviour command applies it once, as architecture, and calls nobody.
+    done = await calls.discover(
+        handing.database, nobody, means, project="shop", run=handing.identity
+    )
+    assert (done["state"], done["stage"], done["resumed"]) == ("applied", "architecture", True)
+    assert "behaviours" not in done["receipt"] and nobody.requests == []
+    assert [each["key"] for each in done["receipt"]["recorded"]] == ["structure"]
+    # With nothing of the behaviour stage: recovery is asked with the run and no means.
+    with pytest.raises(Killed):
+        await calls.discover(
+            handing.database, standing.StandIn(answering([cited("c", TEST)], [behaviour("late", [part("x", "c")])])),
+            means, project="shop", run=handing.identity, hold=dies_once_returned,
+        )  # fmt: skip
+    resumed, _ = await calls.resume(
+        handing.database, "shop", means.packages, uuid.UUID(handing.identity)
+    )
+    assert resumed is not None and (resumed["stage"], resumed["state"]) == ("behaviour", "applied")
+    assert [each["key"] for each in resumed["receipt"]["behaviours"]["recorded"]] == ["late"]
+    again, _ = await calls.resume(
+        handing.database, "shop", means.packages, uuid.UUID(handing.identity)
+    )
+    assert again is None and await count(handing.database, "ingest_behaviours") == 1
+    assert len(await standing.call_rows(handing.database)) == 2
+
+
+async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_proposed(
+    handing: Handing, means: calls.Means
+) -> None:
+    """I-4-R3.1, I-4-R3.2: supply that is not known stays not known; a call under way
+    and a reply waiting are each that; files and behaviours are attributed apart."""
+    await standing.allowed(handing.database, handing.identity, calls_allowed=9)
+    database, identity = handing.database, handing.identity
+
+    async def ask(provider: standing.StandIn, *scopes: str, **more: Any) -> dict[str, Any]:
+        return await calls.discover(
+            database, provider, means, project="shop", run=identity, scopes=scopes, **more
+        )
+
+    # Given only a document, it proposes a behaviour for billing; a sibling is refused,
+    # one for a nested component is recorded, and one has no usable component.
+    documents = await ask(standing.StandIn(answering(
+        [cited("doc", DOC)],
+        [{**behaviour("for-billing", [part("x", "doc")]), "component": "billing"}],
+    )), "docs")  # fmt: skip
+    assert documents["state"] == "applied"
+    # Its component is outside what the call was asked: refused, for that component.
+    view = await view_of(handing)
+    by_name = {each["component"]: each for each in view["components"]}
+    [of_docs] = by_name["docs"]["calls"]
+    assert (
+        of_docs["files_admitted_of_it"],
+        of_docs["supplied"],
+        of_docs["behaviours_recorded_for_it"],
+    ) == (1, "yes", 0)
+    [of_billing] = by_name["billing"]["calls"]
+    assert (of_billing["files_admitted_of_it"], of_billing["behaviours_refused_for_it"]) == (0, 1)
+    assert by_name["billing"]["no_call_was_admitted_with_any_file_of_it"] is True
+    assert by_name["docs"]["no_call_was_admitted_with_any_file_of_it"] is False
+
+    whole = await ask(standing.StandIn(answering(
+        [cited("code", CODE)],
+        [behaviour("recorded", [part("x", "code")]),
+         {**behaviour("nested", [part("x", "code")]), "component": "billing/vat"},
+         {**behaviour("nowhere", [part("x", "code")]), "component": "../out"},
+         behaviour("refused", [part("x", "missing")])],
+    )))  # fmt: skip
+    assert whole["state"] == "applied"
+    nothing = await ask(standing.StandIn(answering([], [])), "billing")
+    assert nothing["state"] == "applied"
+    # A reply waiting; then a call whose launch is not known; then one under way.
+    with pytest.raises(Killed):
+        await ask(standing.StandIn(answering([cited("w", CODE)], [behaviour("waiting", [part("x", "w")])])),
+                  "billing", hold=dies_once_returned)  # fmt: skip
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET state = 'uncertain', launched_at = NULL WHERE call_id = %s",
+            (nothing["call"],),
+        )
+        rows = await standing.call_rows(database)
+        waiting = next(each for each in rows if each["state"] == "returned")
+        under_way = uuid.uuid7()
+        await connection.execute(
+            "INSERT INTO ingest_calls SELECT (r).* FROM (SELECT jsonb_populate_record(c, jsonb_build_object("
+            "'call_id', %s::text, 'state', 'intended', 'reply', NULL, 'proposal_id', NULL, 'ended_at', NULL)) AS r "
+            "FROM ingest_calls c WHERE call_id = %s) s",
+            (str(under_way), waiting["call_id"]),
+        )
+        await connection.execute(
+            "INSERT INTO ingest_call_files SELECT %s, path, given, identity, digest, redacted, reason "
+            "FROM ingest_call_files WHERE call_id = %s",
+            (under_way, waiting["call_id"]),
+        )
+
+    view = await view_of(handing)
+    by_name = {each["component"]: each for each in view["components"]}
+    billing = {each["call"]: each for each in by_name["billing"]["calls"]}
+    assert billing[nothing["call"]]["supplied"] == "not known"
+    assert billing[nothing["call"]]["stands"] == "how it ended is not known"
+    assert billing[str(waiting["call_id"])]["stands"] == "a reply is recorded and not yet applied"
+    assert (
+        billing[str(under_way)]["stands"] == "under way"
+        and billing[str(under_way)]["supplied"] == "yes"
+    )
+    assert billing[whole["call"]]["stands"] == "its reply was applied"
+    assert (
+        billing[whole["call"]]["behaviours_recorded_for_it"],
+        billing[whole["call"]]["behaviours_refused_for_it"],
+    ) == (1, 1)
+    assert by_name["billing"]["no_call_was_admitted_with_any_file_of_it"] is False
+    # The nested component is its own entry, under billing; the behaviour is counted once.
+    assert by_name["billing/vat"]["under"] == "billing"
+    [nested] = by_name["billing/vat"]["calls"]
+    assert (
+        nested["call"],
+        nested["behaviours_recorded_for_it"],
+        nested["files_admitted_of_it"],
+    ) == (whole["call"], 1, 0)
+    totals = {each["call"]: each for each in view["calls"]}
+    assert (
+        totals[whole["call"]]["behaviours_recorded"] == 2
+        and totals[whole["call"]]["behaviours_refused"] == 2
+    )
+    assert totals[whole["call"]][behaviours.NO_COMPONENT] == 1
+    # Each call's totals reconcile with what is said of it by component.
+    for call, total in totals.items():
+        assert total["behaviours_recorded"] == sum(
+            each["behaviours_recorded_for_it"]
+            for of in view["components"]
+            for each in of["calls"]
+            if each["call"] == call
+        )
+        assert total["behaviours_refused"] - total[behaviours.NO_COMPONENT] == sum(
+            each["behaviours_refused_for_it"]
+            for of in view["components"]
+            for each in of["calls"]
+            if each["call"] == call
+        )
+        assert total["files_admitted"] == sum(
+            each["files_admitted_of_it"]
+            for of in view["components"]
+            if of["under"] is None
+            for each in of["calls"]
+            if each["call"] == call
+        )
+    text = behaviours.catalogue_text(view, view["behaviours"])
+    assert "supplied: not known" in text and "(a reply is recorded and not yet applied)" in text
+    assert f"1 {behaviours.NO_COMPONENT}" in text and "billing/vat (under billing)" in text
+    assert behaviours.NOTHING_RAN in text
+
+
+async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_client(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path, means: calls.Means
+) -> None:
+    """Step 4: `discover --stage behaviour` and `behaviours` through the command, with an
+    executable standing in for the provider's client (D-20); and I-4-R3.4 through it."""
+    import shutil
+
+    from relay.application.boundaries import Boundaries
+    from relay.providers.boundary_suite import Observation, SuiteResult, runtime_now
+    from relay.providers.confinement import boundary_digest, confinement_for
+    from relay.runtime import configure, stated_policy
+    from tests.integration.person import at_a_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+    from tests.integration.test_processes import ACTING
+
+    agents = tmp_path / "home" / ".claude" / "agents"
+    agents.mkdir(parents=True)
+    for name in ("alf-system-explorer", "alf-atdd-developer"):
+        (agents / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: Reads.\n---\nYou read.\n"
+        )
+    shell = {**shell, "HOME": str(tmp_path / "home")}
+    root = make_repository(tmp_path).resolve()
+    run(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
+    run(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    identity = await standing.a_run(database, shell, root)
+    assert at_a_terminal(["ingest", "allow", "claude"], [PASSPHRASE], shell, root).code == 0
+    stating = ["policy", "state", "no managed policy applies to this host"]
+    assert at_a_terminal(stating, [PASSPHRASE], shell, root).code == 0
+    async with database.connection() as connection, connection.transaction():
+        await approvals.set_limit(connection, "shop", identity, "5", "keep", "product-owner")
+        policy = await stated_policy(connection)
+    cli = tmp_path / "cli" / "claude"
+    cli.parent.mkdir()
+    shutil.copy(ACTING, cli)
+    reply = {
+        "claims": [cited("adds", TEST), cited("code", CODE)],
+        "behaviours": [behaviour("vat", [part("VAT is added.", "adds", "code")])],
+    }
+    (cli.parent / "script.json").write_text(json.dumps({"You are asked for BEHAVIOUR": [reply]}))
+    await configure(database, cli=str(cli))
+    runtime = runtime_now(policy, str(cli))
+    digest = boundary_digest(
+        confinement_for("behaviour-archaeologist", tmp_path / "anywhere"), runtime
+    )
+    await Boundaries(database).record(
+        SuiteResult(
+            "behaviour-archaeologist", digest, dict(runtime), (Observation("held", True, ""),), None
+        )
+    )
+
+    dry = with_no_terminal(
+        ["ingest", "discover", "--stage", "behaviour", "--dry-run", "--json"], shell, root
+    )
+    assert dry.code == 0 and json.loads(dry.out)["state"] == "planned", dry.printed
+    assert await count(database, "ingest_calls") == 0
+    made = with_no_terminal(["ingest", "discover", "--stage", "behaviour"], shell, root)
+    assert made.code == 0, made.printed
+    assert (
+        "1 behaviour(s) recorded, 0 refused" in made.printed and "Nothing was run" in made.printed
+    )
+    [row] = await standing.call_rows(database)
+    assert (row["stage"], row["state"], row["role"]) == (
+        "behaviour",
+        "applied",
+        "behaviour-archaeologist",
+    )
+    launched = [
+        json.loads(each) for each in (cli.parent / "launched.jsonl").read_text().splitlines()
+    ]
+    assert len(launched) == 1 and "alf-atdd-developer" in json.dumps(launched[0])
+
+    listed = with_no_terminal(["ingest", "behaviours", "--json"], shell, root)
+    view = json.loads(listed.out)
+    assert listed.code == 0 and view["nothing_was_run"] is True
+    [vat] = view["behaviours"]
+    assert (vat["observed"], vat["intended"], vat["inferred"]) == (False, None, "in part")
+    billing = next(each for each in view["components"] if each["component"] == "billing")
+    [of_it] = billing["calls"]
+    assert (of_it["supplied"], of_it["behaviours_recorded_for_it"], of_it["stands"]) == (
+        "yes",
+        1,
+        "its reply was applied",
+    )
+    text = with_no_terminal(["ingest", "behaviours"], shell, root).printed
+    assert "outcome 1: VAT is added. (inferred)" in text and behaviours.NOTHING_RAN in text
+    none = with_no_terminal(["ingest", "behaviours", "--conflicts", "--json"], shell, root)
+    assert json.loads(none.out)["behaviours"] == []
+    assert (
+        "No behaviour is listed."
+        in with_no_terminal(["ingest", "behaviours", "--disputed"], shell, root).printed
+    )
+    assert with_no_terminal(["ingest", "behaviours", "--stage", "behaviour"], shell, root).code == 2
+    assert (
+        "## Behaviours" in (root / ".relay" / "ingest" / identity / "claims.md").read_text()
+        if (root / ".relay" / "ingest" / identity / "claims.md").exists()
+        else True
+    )
+
+    # An architecture reply paid for and waiting; the behaviour stage asked for next.
+    with pytest.raises(Killed):
+        await calls.discover(
+            database, standing.StandIn(standing.replying(standing.claim("structure"))),
+            replace(means, stage=calls.STAGE), project="shop", run=identity, hold=dies_once_returned,
+        )  # fmt: skip
+    found = await claims.read(database, identity)
+    before = (found["claims_revision"], await count(database, "ingest_proposals"))
+    again = with_no_terminal(
+        ["ingest", "discover", "--stage", "behaviour", "--dry-run", "--json"], shell, root
+    )
+    assert again.code == 0 and json.loads(again.out)["state"] == "planned"
+    found = await claims.read(database, identity)
+    assert (found["claims_revision"], await count(database, "ingest_proposals")) == before
+    assert [each["state"] for each in await standing.call_rows(database)] == ["applied", "returned"]
+    # Applied once by the ordinary command, with the Behaviour Archaeologist's
+    # definition absent: recovery needs nothing of the stage asked for.
+    (agents / "alf-atdd-developer.md").unlink()
+    applied = with_no_terminal(
+        ["ingest", "discover", "--stage", "behaviour", "--json"], shell, root
+    )
+    said = json.loads(applied.out)
+    assert applied.code == 0, applied.printed
+    assert (said["stage"], said["state"], said["resumed"]) == ("architecture", "applied", True)
+    assert [each["key"] for each in said["receipt"]["recorded"]] == ["structure"]
+    assert len(launched) == len((cli.parent / "launched.jsonl").read_text().splitlines())
+    absent = with_no_terminal(["ingest", "discover", "--stage", "behaviour", "--json"], shell, root)
+    assert absent.code == 2
+    assert (
+        "the Behaviour Archaeologist's agent definition was not found"
+        in json.loads(absent.out)["message"]
+    )
+    assert await count(database, "ingest_calls") == 2

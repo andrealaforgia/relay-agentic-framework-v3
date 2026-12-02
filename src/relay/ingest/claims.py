@@ -958,7 +958,13 @@ def architecture(found: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str
                 else None,
                 "left_out": each.get("left_out", {}),
             }
-            for each, launched in ((each, _launched(each)) for each in calls)
+            # Of this stage only: a call that asked about behaviour is no part of what was
+            # looked at for the architecture (I-4.7).
+            for each, launched in (
+                (each, _launched(each))
+                for each in calls
+                if each.get("stage", "architecture") == "architecture"
+            )
         ],
     }
 

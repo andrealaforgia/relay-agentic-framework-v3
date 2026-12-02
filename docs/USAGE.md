@@ -491,6 +491,34 @@ relay ingest discover --scope billing
 
 `relay ingest architecture` shows what has been recorded of the architecture, by directory: what the code does, what documents intend, and claims that did not say which, each with its citations, what disputes it, what it depends on, and where it came from. It ends with what was not covered: what the run did not list, and for each call what it was supplied and what was left out. A file supplied to a call was available to the model; nothing records that it was read.
 
+### Behaviour
+
+`relay ingest discover --stage behaviour` asks a model what the software does that can be seen from outside it. It is a call like the architecture call: the same approval, the same allowance, the same package of what may be shown, the same accounting. It runs as the Behaviour Archaeologist, whose agent definition is `alf-atdd-developer`.
+
+```console
+relay ingest discover --stage behaviour --dry-run
+relay ingest discover --stage behaviour --scope billing
+relay ingest behaviours
+relay ingest behaviours --conflicts
+```
+
+A behaviour is written in parts: a stimulus, preconditions, outcomes and failure modes. Each part rests on claims, and how the part is known comes from those claims, never from what anyone said of it:
+
+- **inferred**: a claim under it cites lines that exist in source or in a test, whatever status its author gave it. It means only that. Relay does not check that the part follows from the lines.
+- **a document says**: the only claims under it cite documentation.
+- **recorded, with no qualifying source or test citation**: there are claims under it, and none cites source, a test or a document in support.
+- **nothing recorded under it**: no claim stands under it, perhaps because the one it named was refused.
+
+**Nothing is run by this.** Nothing is observed, and every view says so. A test in the checkout says what its author expected; nobody ran it. What is intended is not said either: a document saying something is shown as a document saying it, and waits for your word.
+
+Where the code is inferred to do one thing and a document says another, and the proposer related the two, the part shows **a document says otherwise**, with both statements and their citations. `--conflicts` lists only those behaviours. `--disputed` lists every behaviour touched by any recorded contradiction. A contradiction is what a proposer reported: Relay checked that the cited lines exist, and not that they disagree.
+
+`relay ingest behaviours` ends with what was looked at, by component. A component is a path as a behaviour declared it, and the list starts from the top-level directories of the run. For each it says which behaviour calls were admitted with files of it, how many, and whether they were supplied: yes, no, or not known. A call still under way, and one whose reply is recorded and not yet applied, are shown as that. What a call received and what it proposed are counted apart: a call given only documents may propose a behaviour for `billing`, and is then listed under both.
+
+You can hand behaviours in yourself with `relay ingest claims propose FILE`, in a file whose `schema` is `relay.ingest.proposal/2`, with `behaviours` beside `claims`. A part's `rests_on` names claims of the same file by `{"key": ...}` or recorded claims of the run by `{"claim": ...}`. A behaviour that says how it is known (`observed`, `inferred`, and so on) is refused: that is derived. A `relay.ingest.proposal/1` file is read as before, and its receipt says so if it carried behaviours.
+
+If an earlier command left a reply paid for and not applied, the next `discover` applies it and makes no call, whichever stage either was. `--dry-run` never does this.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -504,6 +532,8 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest claims publish` | Write `claims.md` again |
 | `relay ingest proposals [--run RUN]` | Each proposal handed in, and what was refused |
 | `relay ingest architecture [--run RUN]` | The recorded architecture, by directory, and what was not covered |
+| `relay ingest discover --stage behaviour` | One call to a model about behaviour |
+| `relay ingest behaviours [--run RUN] [--conflicts] [--disputed]` | The recorded behaviours, part by part, and what was looked at for each component |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
 

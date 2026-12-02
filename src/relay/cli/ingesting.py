@@ -9,6 +9,7 @@
     relay ingest limit RUN [--calls N] [--budget USD]
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
+    relay ingest behaviours [--run RUN] [--conflicts] [--disputed]
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -44,7 +45,7 @@ from relay.persistence.database import Pool
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
-    "architecture",
+    "architecture", "behaviours",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -112,8 +113,22 @@ def add_parser(commands: Any, which: str) -> None:
         action="store_true",
         help="for discover: only put right what earlier commands left, and make no call",
     )
+    ingesting.add_argument(
+        "--stage",
+        choices=("architecture", "behaviour"),
+        help="for discover: what the model is asked about (default architecture)",
+    )
     ingesting.add_argument("--status", help="for claims: only those asserted with this status")
-    ingesting.add_argument("--disputed", action="store_true", help="for claims: only the disputed")
+    ingesting.add_argument(
+        "--disputed",
+        action="store_true",
+        help="for claims and behaviours: only those a recorded contradiction touches",
+    )
+    ingesting.add_argument(
+        "--conflicts",
+        action="store_true",
+        help="for behaviours: only where a document says otherwise than what is inferred",
+    )
     ingesting.add_argument("--json", action="store_true", help="a versioned status, on every exit")
     ingesting.add_argument("--project", help=which)
 
@@ -493,19 +508,31 @@ async def _discover(
         # A paid call that gave nothing usable is not a success, here as in the command
         # that made it (I-3-B3.9).
         return ended(4 if recovered["unusable"] else 0, "finished", None, recovered=finished)
+    stage = asked.stage or calls.STAGE
+    role = calls.STAGES[stage][0]
+    waiting = None
+    if not asked.dry_run:
+        # What an earlier command paid for and did not apply is applied first, before
+        # anything of the stage asked for is resolved: it needs none of it, and is then
+        # what this command did. A dry run recovers nothing (I-4-R3.4).
+        about = await calls._eligible_run(pool, project, run)
+        waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
+    if waiting is not None:
+        return await _discovered(asked, pool, waiting, ended)
     # One executable, found once: the one whose runtime is asked about, the one a pass
     # is required for, and the one that is launched (I-3-B1.4).
     binary = resolved(str(relay.settings.get("cli", "claude")))
     configured = [Path(each) for each in relay.settings.get("definitions", [])]
     try:
         definition = find_definition(
-            DEFAULT_DEFINITIONS[calls.ROLE], search_path(configured, project=None, home=Path.home())
+            DEFAULT_DEFINITIONS[role], search_path(configured, project=None, home=Path.home())
         )
     except (LookupError, OSError, ValueError) as missing:
-        return ended(2, "refused", f"the Archaeologist's agent definition was not found: {missing}")
+        who = "Archaeologist" if stage == calls.STAGE else "Behaviour Archaeologist"
+        return ended(2, "refused", f"the {who}'s agent definition was not found: {missing}")
     async with pool.connection() as connection:
         policy = await stated_policy(connection)
-    profile = profile_of(relay.settings, calls.ROLE)
+    profile = profile_of(relay.settings, role)
     means = calls.Means(
         packages=packages,
         definition=definition,
@@ -519,11 +546,19 @@ async def _discover(
         budget_usd=profile.budget_usd,
         secrets=known_secrets(os.environ),
         runtime_now=lambda: runtime_now(policy, binary),
+        stage=stage,
     )
     done = await calls.discover(
         pool, ClaudeAdapter(binary), means, project=project, run=run,
         scopes=tuple(asked.scope), dry_run=asked.dry_run,
     )  # fmt: skip
+    return await _discovered(asked, pool, done, ended)
+
+
+async def _discovered(
+    asked: argparse.Namespace, pool: Pool, done: dict[str, Any], ended: Callable[..., int]
+) -> int:
+    """Say how a discovery ended, and publish what it recorded."""
     # A call that gave nothing to record is not a success, whatever it cost (I-3-B1.8).
     code = exit_for(done["state"])
     # A proposal that was recorded is published where the run's claims are. That is
@@ -568,6 +603,12 @@ async def _discover(
                     "shows them. Relay checked that each citation exists, and not that it "
                     "supports its claim."
                 )
+                if "behaviours" in receipt:
+                    print(
+                        f"{len(receipt['behaviours']['recorded'])} behaviour(s) recorded, "
+                        f"{len(receipt['behaviours']['refused'])} refused. `relay ingest "
+                        "behaviours` shows them. Nothing was run: nothing was observed."
+                    )
             for note in published:
                 print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
@@ -661,12 +702,15 @@ async def run(
         "--disputed": asked.disputed, "--days": asked.days is not None,
         "--with-uncommitted": asked.with_uncommitted, "--calls": asked.calls is not None,
         "--request-id": asked.request_id is not None,
-        "--finish": asked.finish,
+        "--finish": asked.finish, "--stage": asked.stage is not None,
+        "--conflicts": asked.conflicts,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
         - {
             "--run",
+            "--stage",
+            "--conflicts",
             "--status",
             "--disputed",
             "--days",
@@ -682,8 +726,9 @@ async def run(
         "claims": {"--run", "--project", "--status", "--disputed"},
         "proposals": {"--run", "--project"},
         "allowed": {"--project"},
-        "discover": {"--run", "--project", "--scope", "--dry-run", "--finish"},
+        "discover": {"--run", "--project", "--scope", "--dry-run", "--finish", "--stage"},
         "architecture": {"--run", "--project"},
+        "behaviours": {"--run", "--project", "--conflicts", "--disputed"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -811,6 +856,33 @@ async def run(
                 }
                 if not asked.json:
                     print(_architecture_text(view))
+                return ended(0, "shown", None, **view)
+            if doing == "behaviours":
+                if project is None or identity is None:
+                    return ended(2, "refused", "which run is meant could not be told")
+                from relay.ingest import behaviours, calls
+
+                found = await claims.read(pool, identity)
+                if found["project_id"] != project:
+                    return ended(2, "refused", f"run {identity} is not of {project}")
+                whole = await runs.read(pool, identity)
+                assert whole is not None
+                everything = behaviours.shown(found, claims.shown(found))
+                view = behaviours.catalogue(
+                    found, everything, await calls.of_run(pool, str(found["run_id"])),
+                    await calls.given_of(pool, str(found["run_id"])),
+                    [each["path"] for each in whole["rows"]],
+                )  # fmt: skip
+                only = [
+                    each
+                    for each in everything
+                    if (not asked.conflicts or each["conflict"])
+                    and (not asked.disputed or each["disputed"])
+                ]
+                if asked.conflicts or asked.disputed:
+                    view["behaviours"] = only
+                if not asked.json:
+                    print(behaviours.catalogue_text(view, only))
                 return ended(0, "shown", None, **view)
             if doing in ("claims", "proposals"):
                 assert project is not None

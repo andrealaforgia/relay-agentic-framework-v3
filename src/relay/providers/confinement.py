@@ -31,6 +31,8 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "sentinel": _READS,
     # Ingest's System Archaeologist: reads a package Relay wrote, and nothing else (D-33).
     "archaeologist": _READS,
+    # And its Behaviour Archaeologist, in the same bounds.
+    "behaviour-archaeologist": _READS,
     # The only role that changes files and runs anything.
     "builder": (*_READS, "Edit", "Write", "Bash"),
 }
