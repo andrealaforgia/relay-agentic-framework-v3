@@ -45,6 +45,9 @@ PATIENCE = 60.0
 class GitFailed(Exception):
     """Git could not answer. What was asked is not known; nothing is assumed of it."""
 
+    # Git's exit, where it ran and ended.
+    code: int | None = None
+
 
 class NotARepository(GitFailed):
     """The path is in no Git work tree."""
@@ -135,7 +138,9 @@ def _run(root: Path, *asked: str, limit: int | None = None, before: tuple[str, .
         raise GitFailed(f"git could not be run: {failed}") from None
     if code != 0:
         lines = complaint.decode("utf-8", "replace").strip().splitlines()
-        raise GitFailed(lines[-1] if lines else f"git exited {code}")
+        ended = GitFailed(lines[-1] if lines else f"git exited {code}")
+        ended.code = code
+        raise ended
     return said
 
 
@@ -203,23 +208,24 @@ def blob(root: Path, oid: str, at_most: int) -> bytes:
         raise Unavailable(f"{oid}: {failed}") from None
 
 
+def _filters(root: Path) -> list[str]:
+    """The filters the checkout's configuration names. That there are none is Git's
+    answer, exit 1 and nothing said; any other failure is a failure, and is not taken
+    for none (I-1-B2.5)."""
+    pattern = r"^filter\..*\.(clean|smudge|process|required)$"
+    try:
+        said = _run(root, "config", "--name-only", "--get-regexp", pattern)
+    except GitFailed as failed:
+        if failed.code == 1 and str(failed) == "git exited 1":
+            return []
+        raise
+    return sorted({line[len("filter.") :].rsplit(".", 1)[0] for line in said.decode().splitlines()})
+
+
 def _no_filters(root: Path) -> tuple[str, ...]:
     """Settings that take away each filter program the checkout's configuration names."""
-    try:
-        said = _run(
-            root,
-            "config",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process|required)$",
-        )
-    except GitFailed:
-        return ()  # nothing matches
-    names = sorted(
-        {line[len("filter.") :].rsplit(".", 1)[0] for line in said.decode().splitlines()}
-    )
     without: list[str] = []
-    for name in names:
+    for name in _filters(root):
         for what, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
             without += ["-c", f"filter.{name}.{what}={value}"]
     return tuple(without)
@@ -233,6 +239,7 @@ def changed(root: Path) -> list[Changed]:
     A checkout's own configuration can name a program to pass a file through before it
     is compared. None is run: every such filter is asked for as no filter at all, so a
     file that only a filter would make equal is reported as changed (I-1-B1.4)."""
+    named = _filters(root)
     said = _run(
         root,
         "status",
@@ -242,6 +249,13 @@ def changed(root: Path) -> list[Changed]:
         "--no-renames",
         before=_no_filters(root),
     )
+    if _filters(root) != named:
+        # A filter named while status ran was not taken away for it. What it did cannot
+        # be undone; what status said is not used.
+        raise GitFailed(
+            "the checkout's filter configuration changed while its status was asked: "
+            "nothing was recorded"
+        )
     found = []
     for record in said.split(b"\0"):
         if not record or record[:1] not in (b"1", b"u"):

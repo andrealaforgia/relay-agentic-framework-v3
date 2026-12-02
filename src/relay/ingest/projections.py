@@ -117,17 +117,20 @@ def render(run: dict[str, Any]) -> dict[str, bytes]:
         ]
 
     short = [each for each in rows if each["state"] != "classified"]
+    # What is there: a path the working tree has deleted is in the coverage account,
+    # and is not something found (I-1-B2.8).
+    present = [each for each in rows if each["state"] != "absent"]
     roots = sorted(
-        {each["path"].rpartition("/")[0] or "." for each in rows if each["kind"] == "test"}
+        {each["path"].rpartition("/")[0] or "." for each in present if each["kind"] == "test"}
     )
     # Only the topmost of the directories that hold tests.
     roots = [each for each in roots if not any(each.startswith(other + "/") for other in roots)]
     found_section: list[str] = []
     for title, paths in (
-        ("Manifests", [each["path"] for each in rows if each["kind"] == "manifest"]),
-        ("Lockfiles", [each["path"] for each in rows if each["kind"] == "lockfile"]),
-        ("Build files", [each["path"] for each in rows if each["kind"] == "build"]),
-        ("Continuous integration", [each["path"] for each in rows if each["kind"] == "ci"]),
+        ("Manifests", [each["path"] for each in present if each["kind"] == "manifest"]),
+        ("Lockfiles", [each["path"] for each in present if each["kind"] == "lockfile"]),
+        ("Build files", [each["path"] for each in present if each["kind"] == "build"]),
+        ("Continuous integration", [each["path"] for each in present if each["kind"] == "ci"]),
         ("Directories that hold tests", roots),
     ):
         found_section += listed(title, [f"- `{each}`" for each in paths])

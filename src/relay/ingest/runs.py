@@ -181,7 +181,10 @@ async def source_of(pool: Pool, asked: Asked, environ_project: str | None = None
     if resolved != root:
         scopes.add(resolved.relative_to(root).as_posix())
     scopes.discard(".")
-    rules = tuple(dict.fromkeys((*asked.sensitive, *inventory.project_rules(root))))
+    try:
+        rules = tuple(dict.fromkeys((*asked.sensitive, *inventory.project_rules(root))))
+    except inventory.RulesUnusable as unusable:
+        raise BoundaryRefused(str(unusable)) from None
     return Source(root, project, trunk, tuple(sorted(scopes)), head.branch, identity, rules)
 
 
@@ -455,6 +458,27 @@ async def _advance_latest(
         ).fetchone()
         if recorded is not None and recorded["run_order"] > run["run_order"]:
             return None  # a later run is the latest; this one has its own files
+        # The file there may be of a later run than the record says, if that run's
+        # record of it was lost: the file is that run's, and stays (I-1-B2.6).
+        there = projections.existing(held, projections.MANIFEST)
+        if isinstance(there, bytes):
+            of = await (
+                await connection.execute(
+                    "SELECT r.run_id, r.run_order FROM ingest_projections p "
+                    "JOIN ingestion_runs r USING (run_id) WHERE r.project_id = %s "
+                    "AND p.name = %s AND p.digest = %s",
+                    (run["project_id"], projections.MANIFEST, projections.digest(there)),
+                )
+            ).fetchone()
+            if of is not None and of["run_order"] > run["run_order"]:
+                await connection.execute(
+                    "INSERT INTO ingest_latest (project_id, run_id, run_order, digest) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id) DO UPDATE SET "
+                    "run_id = EXCLUDED.run_id, run_order = EXCLUDED.run_order, "
+                    "digest = EXCLUDED.digest",
+                    (run["project_id"], of["run_id"], of["run_order"], projections.digest(there)),
+                )
+                return None
         published = await (
             await connection.execute(
                 "SELECT p.digest FROM ingest_projections p JOIN ingestion_runs r USING (run_id) "
@@ -539,6 +563,21 @@ async def resume(pool: Pool, run: str, path: Path) -> Outcome:
         raise Conflict(
             f"run {run} is of {found['project_id']} on {found['branch'] or 'no branch'}, and "
             f"the checkout is now on {head.branch or 'no branch'}: nothing was written"
+        )
+    try:
+        # The checkout must still be the run's project's: another registered repository
+        # can be at the same path, on the same branch and commit (I-1-B2.7).
+        here = await source_of(
+            pool, Asked(root, project=found["project_id"], at_this_commit=not found["on_trunk"])
+        )
+    except Refused as refused:
+        raise Conflict(
+            f"run {run} cannot be resumed here: {refused}. Nothing was written"
+        ) from None
+    if here.on_trunk != found["on_trunk"]:
+        raise Conflict(
+            f"run {run} was {'of' if found['on_trunk'] else 'not of'} the trunk of "
+            f"{found['project_id']}, and this checkout is otherwise: nothing was written"
         )
     if found["classifier_version"] != classify.VERSION:
         raise Conflict(

@@ -436,4 +436,128 @@ def test_a_project_adds_its_own_sensitive_names(repository: Path) -> None:
     os.symlink("/etc/passwd", repository / ".relay" / "linked")
     (repository / ".relay" / "sensitive-files").unlink()
     os.symlink("/etc/passwd", repository / ".relay" / "sensitive-files")
+    # There, and not usable: a refusal, never "no rules" (I-1-B2.3).
+    with pytest.raises(inventory.RulesUnusable, match="sensitive-files"):
+        inventory.project_rules(repository)
+    (repository / ".relay" / "sensitive-files").unlink()
+    (repository / ".relay" / "sensitive-files").write_text("x\n" * 40_000)
+    with pytest.raises(inventory.RulesUnusable, match="larger than"):
+        inventory.project_rules(repository)
+    (repository / ".relay" / "sensitive-files").write_text("ok-*\n")
+    os.chmod(repository / ".relay" / "sensitive-files", 0)
+    with pytest.raises(inventory.RulesUnusable, match="could not be read"):
+        inventory.project_rules(repository)
+    os.chmod(repository / ".relay" / "sensitive-files", 0o644)
+    (repository / ".relay" / "sensitive-files").unlink()
     assert inventory.project_rules(repository) == ()
+
+
+def test_a_file_become_a_directory_and_a_directory_become_a_file(repository: Path) -> None:
+    """I-1-B2.1, staged and not."""
+    commit = git.head(repository).commit
+    # A file becomes a directory, with a staged file in it and an untracked one.
+    (repository / "run").unlink()
+    (repository / "run").mkdir()
+    (repository / "run" / "main.py").write_text("MAIN = 1\n")
+    (repository / "run" / "loose.py").write_text("LOOSE = 1\n")
+    run(repository, "rm", "-q", "--cached", "run")
+    run(repository, "add", "run/main.py")
+    # A directory becomes a file, staged.
+    run(repository, "rm", "-q", "-r", "web")
+    (repository / "web").write_text("#!/bin/sh\necho now a file\n")
+    run(repository, "add", "web")
+    # A directory becomes a file, and nothing staged.
+    import shutil
+
+    shutil.rmtree(repository / "billing" / "tests")
+    (repository / "billing" / "tests").write_text("no longer a directory\n")
+
+    taken = inventory.take(repository, commit, include_dirty=True)
+    rows = by_path(taken)
+
+    assert (rows["run"].state, rows["run"].reason) == ("absent", "a directory is at its path now")
+    for path, text in (("run/main.py", b"MAIN = 1\n"), ("run/loose.py", b"LOOSE = 1\n")):
+        assert (rows[path].version, rows[path].state) == ("working", "classified")
+        assert taken.kept[rows[path].content.removeprefix("sha256:")] == text
+    assert rows["web"].version == "working" and rows["web"].language == "shell"
+    assert taken.kept[rows["web"].content.removeprefix("sha256:")].endswith(b"now a file\n")
+    assert rows["web/app.ts"].state == "absent"
+    assert (
+        rows["billing/tests"].state == "classified" and rows["billing/tests"].version == "working"
+    )
+    assert rows["billing/tests/test_vat.py"].state == "absent"
+    said = {each.path: each.working for each in taken.dirty}
+    assert not [each for each in said.values() if "limit" in each] and taken.gaps == []
+    assert len(said) == len(taken.dirty)
+    # By default all of it is still the commit's.
+    plain = by_path(inventory.take(repository, commit))
+    assert all(each.version == "commit" for each in plain.values()) and "run/main.py" not in plain
+
+
+def test_an_ignored_file_put_where_a_tracked_one_was_is_not_opened(repository: Path) -> None:
+    """I-1-B2.2."""
+    commit = git.head(repository).commit
+    (repository / "local.cfg").write_text("committed\n")
+    run(repository, "add", "local.cfg")
+    run(repository, "commit", "-q", "-m", "a tracked settings file")
+    commit = git.head(repository).commit
+    (repository / ".gitignore").write_text(".env\nbuild/\nlocal.cfg\n")
+    run(repository, "rm", "-q", "--cached", "local.cfg")
+    (repository / "local.cfg").write_text("PASSWORD=ignored-now\n")
+
+    taken = inventory.take(repository, commit, include_dirty=True)
+    row = by_path(taken)["local.cfg"]
+
+    assert (row.state, row.reason) == ("omitted", "Git ignores it: not opened, and not kept")
+    assert "local.cfg" not in taken.kept_by_path
+    assert not [each for each in taken.kept.values() if b"ignored-now" in each]
+
+
+def test_a_repository_inside_an_untracked_directory_is_named_and_not_entered(
+    repository: Path, tmp_path: Path
+) -> None:
+    """I-1-B2.4: a checkout of its own, and a linked work tree with a `.git` file."""
+    commit = git.head(repository).commit
+    (repository / "vendor" / "deep").mkdir(parents=True)
+    (repository / "vendor" / "ours.py").write_text("OURS = 1\n")
+    inner = repository / "vendor" / "theirs"
+    inner.mkdir()
+    (inner / "secret.py").write_text("THEIRS = 'another repository'\n")
+    run(inner, "init", "-q", "-b", "main")
+    run(inner, "add", "-A")
+    run(inner, "commit", "-q", "-m", "inner")
+    run(inner, "worktree", "add", "-q", "--detach", str(repository / "vendor" / "deep" / "linked"))
+    assert (repository / "vendor" / "deep" / "linked" / ".git").is_file()
+
+    for include in (True, False):
+        taken = inventory.take(repository, commit, include_dirty=include, scopes=("vendor",))
+        nested = [each.path for each in taken.dirty if each.change == "nested repository"]
+        assert not [each for each in taken.kept.values() if b"another repository" in each]
+        assert not [each for each in by_path(taken) if "theirs" in each or "linked" in each]
+        if include:
+            assert nested == ["vendor/deep/linked", "vendor/theirs"]
+            assert sorted(by_path(taken)) == ["vendor/ours.py"]
+        else:
+            assert [each.path for each in taken.dirty] == ["vendor"]
+
+
+def test_a_filter_inspection_that_fails_stops_the_status(
+    repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1-B2.5: a failure is not "no filters"; and a filter named while status ran."""
+    assert git._filters(repository) == []
+    real = git._run
+
+    def failing(root: Path, *asked: str, **more: object) -> bytes:
+        if asked[:1] == ("config",):
+            raise git.GitFailed("git could not be run: timed out")
+        return real(root, *asked, **more)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git, "_run", failing)
+    with pytest.raises(git.GitFailed, match="timed out"):
+        git.changed(repository)
+    answers = [[], ["spy"]]
+    monkeypatch.setattr(git, "_run", real)
+    monkeypatch.setattr(git, "_filters", lambda root: answers.pop(0) if answers else ["spy"])
+    with pytest.raises(git.GitFailed, match="filter configuration changed"):
+        git.changed(repository)

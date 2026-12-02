@@ -732,3 +732,96 @@ async def test_what_the_command_refuses_and_what_a_project_keeps_out(
         assert (answered.code, json.loads(answered.out)["exit"]) == (2, 2), wrong
         assert json.loads(answered.out)["schema"] == "relay.ingest.status/1"
     assert with_no_terminal(["ingest", "status", "--scope", "billing"], shell, shop).code == 2
+
+
+async def test_an_earlier_run_resumed_does_not_take_the_manifest_back_from_a_later(
+    database: AsyncConnectionPool, shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-1-B2.6: A is recorded as latest; B's manifest is in place and its record was
+    lost; A is resumed."""
+    first = await runs.start(database, runs.Asked(shop))
+    real = projections.advance
+
+    def written_then_killed(*given: Any) -> str | None:
+        real(*given)
+        raise OSError("killed after the rename")
+
+    monkeypatch.setattr(projections, "advance", written_then_killed)
+    with pytest.raises(OSError):
+        await runs.start(database, runs.Asked(shop))
+    monkeypatch.setattr(projections, "advance", real)
+    second = await runs.latest_of(database, "shop")
+    manifest = shop / ".relay/ingest/manifest.yaml"
+    assert f'run: "{second}"' in manifest.read_text()
+
+    resumed = await runs.resume(database, first.run, shop)
+
+    assert resumed.notes == [] and f'run: "{second}"' in manifest.read_text()
+    async with database.connection() as connection:
+        row = await (await connection.execute("SELECT run_id FROM ingest_latest")).fetchone()
+    assert row is not None and str(row["run_id"]) == second  # and the record caught up
+    assert (await events(database)).count("ingest.completed") == 2
+
+
+async def test_a_resume_is_refused_where_another_projects_checkout_has_taken_the_path(
+    database: AsyncConnectionPool, tmp_path: Path
+) -> None:
+    """I-1-B2.7: a fork, at the same commit and on the same branch, at the run's path.
+    Both projects are registered by their remotes, as `relay init` registers them."""
+    here = make_repository(tmp_path).resolve()
+    alpha, beta = tmp_path / "alpha.git", tmp_path / "beta.git"
+    for bare in (alpha, beta):
+        run(tmp_path, "clone", "-q", "--bare", str(here), str(bare))
+    run(here, "remote", "add", "origin", str(alpha))
+    await register(database, "alpha", alpha)
+    await register(database, "beta", beta)
+    interrupted = await recorded_only(database, here)
+    fork = tmp_path / "fork"
+    run(tmp_path, "clone", "-q", str(beta), str(fork))
+    assert git.head(fork).commit == git.head(here).commit and git.head(fork).branch == "main"
+    os.rename(here, tmp_path / "the-real-one")
+    os.rename(fork, here)
+
+    with pytest.raises(runs.Conflict, match="cannot be resumed here") as refused:
+        await runs.resume(database, interrupted, here)
+
+    assert refused.value.code == 7 and not (here / ".relay").exists()
+    assert "ingest.completed" not in await events(database, "alpha")
+    os.rename(here, tmp_path / "fork-again")
+    os.rename(tmp_path / "the-real-one", here)
+    assert (await runs.resume(database, interrupted, here)).summary["project"] == "alpha"
+
+
+async def test_rules_that_cannot_be_read_stop_the_run_and_what_is_deleted_is_not_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-1-B2.3 and I-1-B2.8, at the command."""
+    (shop / "Makefile").write_text("check:\n\ttrue\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "a build file")
+    (shop / "Makefile").unlink()
+    (shop / "billing" / "tests" / "test_vat.py").unlink()
+    (shop / "customers.csv").write_text("name,card\n")
+    (shop / ".relay").mkdir()
+    rules = shop / ".relay" / "sensitive-files"
+    rules.write_text("customers.csv\n")
+    os.chmod(rules, 0)
+
+    for more in ([], ["--dry-run"]):
+        refused = with_no_terminal(["ingest", ".", "--include-dirty", "--json", *more], shell, shop)
+        said = json.loads(refused.out)
+        assert (refused.code, said["exit"]) == (5, 5), refused.printed
+        assert ".relay/sensitive-files" in said["message"]
+    assert (
+        await count(database, "ingestion_runs") == 0 and await count(database, "ingest_kept") == 0
+    )
+    os.chmod(rules, 0o644)
+
+    ran = with_no_terminal(["ingest", ".", "--include-dirty", "--json"], shell, shop)
+    done = json.loads(ran.out)
+    assert ran.code == 0, ran.printed
+    report = (shop / f".relay/ingest/runs/{done['run']}/report.md").read_text()
+    assert "## Build files" not in report and "## Directories that hold tests" not in report
+    assert "`Makefile`: absent" in report and "`billing/tests/test_vat.py`: absent" in report
+    assert await runs.report(database, done["run"]) == report
+    assert await count(database, "ingest_kept") == 0  # the customers file was kept out

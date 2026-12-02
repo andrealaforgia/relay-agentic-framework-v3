@@ -135,17 +135,33 @@ def open_root(root: Path, identity: tuple[int, int] | None = None) -> int:
     return held
 
 
+class RulesUnusable(Exception):
+    """The project's sensitive-file rules are there and cannot be used. Relay does not
+    go on as if there were none (I-1-B2.3)."""
+
+
 def project_rules(root: Path) -> tuple[str, ...]:
     """The project's own additions to the sensitive-file rules: one pattern a line in
-    `.relay/sensitive-files` of the checkout, matched against a file's name and its path."""
+    `.relay/sensitive-files` of the checkout, matched against a file's name and its
+    path. No such file is no additions. One that cannot be read is a refusal."""
     held = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        data, _, _ = _read_inside(held, RULES, 64 * 1024)
-    except OSError:
+        data, _, refused = _read_inside(held, RULES, 64 * 1024)
+    except FileNotFoundError:
         return ()
+    except OSError as cannot:
+        raise RulesUnusable(
+            f"{RULES} is there and could not be read ({cannot.strerror or cannot}): nothing "
+            "was read or kept. Put it right, or remove it"
+        ) from None
     finally:
         os.close(held)
-    lines = (data or b"").decode("utf-8", "replace").splitlines()
+    if data is None:
+        raise RulesUnusable(f"{RULES} is {refused}: nothing was read or kept")
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise RulesUnusable(f"{RULES} is not text: nothing was read or kept") from None
     return tuple(line.strip() for line in lines if line.strip() and not line.startswith("#"))
 
 
@@ -292,18 +308,34 @@ class _Walk:
             items, key=lambda each: os.fsencode(each + "/" if items[each][0] in below else each)
         ):
             what, at = items[path]
-            if path == OURS or path == ".git":
+            if path == OURS or path.rpartition("/")[2] == ".git":
                 continue  # Relay's own output is never inventoried (I-1.4)
             if what in below:
                 if not _may_hold(self.scopes, path):
                     continue
-                if what == "untracked directory" and not self.include_dirty:
-                    taken.dirty.append(
-                        Dirty(path, "untracked directory", "??",
-                              working="not entered: nothing in it is tracked, and no working "
-                              "file is read")
-                    )  # fmt: skip
-                    continue
+                if (
+                    what == "directory"
+                    and self.include_dirty
+                    and _selects(self.scopes, path)
+                    and self._now(path) == "file"
+                    and not self._working_row(path, directory)
+                ):
+                    # The commit's directory is a file in the working tree: that file
+                    # is read at its place, and what the commit had below it is absent.
+                    return
+                if what == "untracked directory":
+                    if self._now(f"{path}/.git") is not None:
+                        # A repository of its own: named once, and not entered (I-1-B2.4).
+                        why = "a nested repository: recorded, and not entered"
+                        taken.dirty.append(Dirty(path, "nested repository", "??", working=why))
+                        continue
+                    if not self.include_dirty:
+                        taken.dirty.append(
+                            Dirty(path, "untracked directory", "??",
+                                  working="not entered: nothing in it is tracked, and no "
+                                  "working file is read")
+                        )  # fmt: skip
+                        continue
                 self.directory(path, in_tree=what == "directory")
                 if self.full:
                     return
@@ -316,40 +348,90 @@ class _Walk:
                 if what == "untracked":
                     taken.dirty.append(Dirty(path, "untracked", "??", working=NOT_READ))
                 continue
-            if len(taken.rows) >= limits.files:
-                self.full = True
-                taken.gaps.append(
-                    Gap(
-                        directory or ".",
-                        "unexamined",
-                        f"the limit of {limits.files} files was reached at {path}: that path, "
-                        "and every path after it in path order, was not inventoried",
-                    )
-                )
-                return
             if not from_working:
+                if not self._room(path, directory):
+                    return
                 assert at is not None
                 taken.rows.append(_of_the_commit(self.root, at, limits, taken, self.sensitive))
                 continue
-            status = self.changed.get(path)
-            row = _of_the_working_tree(
-                self.held,
-                path,
-                limits,
-                taken,
-                self.sensitive,
-                status is not None and status.unstaged == "D",
+            if not self._working_row(path, directory, untracked=what == "untracked"):
+                return
+            if what == "tree" and self._now(path) == "directory" and _may_hold(self.scopes, path):
+                # The commit's file is a directory in the working tree (I-1-B2.1).
+                self.directory(path, in_tree=False)
+                if self.full:
+                    return
+
+    def _room(self, path: str, directory: str) -> bool:
+        """Whether another row may be made. Asked before anything of a path is opened."""
+        if len(self.taken.rows) < self.limits.files:
+            return True
+        self.full = True
+        self.taken.gaps.append(
+            Gap(
+                directory or ".",
+                "unexamined",
+                f"the limit of {self.limits.files} files was reached at {path}: that path, "
+                "and every path after it in path order, was not inventoried",
             )
-            taken.rows.append(row)
-            said = (
-                f"read and kept: {row.content}"
-                if row.content
-                else f"not kept: {row.state} ({row.reason})"
-            )
-            if status is None:
-                taken.dirty.append(Dirty(path, "untracked", "??", working=said))
-            else:
-                self.working[path] = said
+        )
+        return False
+
+    def _now(self, path: str) -> str | None:
+        """What is at a path of the working tree now: a file, a directory, or nothing.
+        A link is a file: it is never followed."""
+        directory, _, name = path.rpartition("/")
+        try:
+            at = _open_directory(self.held, directory)
+        except OSError:
+            return None
+        try:
+            mode = os.stat(name, dir_fd=at, follow_symlinks=False).st_mode
+        except OSError:
+            return None
+        finally:
+            os.close(at)
+        return "directory" if stat.S_ISDIR(mode) else "file"
+
+    def _working_row(self, path: str, directory: str, *, untracked: bool = False) -> bool:
+        """The row of a path's working version, and what Git's entry for it is told.
+        False if the file limit left no room for it."""
+        taken = self.taken
+        if not self._room(path, directory):
+            return False
+        status = self.changed.get(path)
+        now = self._now(path)
+        named = classify.of_path(path)
+        about: dict[str, Any] = {
+            "kind": named.kind,
+            "language": named.language,
+            "decided_by": named.by,
+        }
+        if now == "directory":
+            row = Row(path, WORKING, ABSENT, "a directory is at its path now", **about)
+        elif now is None:
+            row = Row(path, WORKING, ABSENT, "deleted in the working tree", **about)
+        elif (
+            not untracked
+            and (status is None or status.index_oid is None)
+            and git.ignored(self.root, [path])
+        ):
+            # A file at a path the index no longer has is an untracked file, and one
+            # Git ignores is not opened (I-1-B2.2). What `_unknown` found was asked already.
+            row = Row(path, WORKING, OMITTED, "Git ignores it: not opened, and not kept", **about)
+        else:
+            row = _of_the_working_tree(self.held, path, self.limits, taken, self.sensitive, False)
+        taken.rows.append(row)
+        said = (
+            f"read and kept: {row.content}"
+            if row.content
+            else f"not kept: {row.state} ({row.reason})"
+        )
+        if status is None:
+            taken.dirty.append(Dirty(path, "untracked", "??", working=said))
+        else:
+            self.working[path] = said
+        return True
 
     def _unknown(self, directory: str, known: set[str]) -> tuple[list[str], list[str]]:
         """What is in a directory of the working tree that Git does not track and does
@@ -365,7 +447,7 @@ class _Walk:
             with os.scandir(here) as listing:
                 for each in listing:
                     path = f"{directory}/{each.name}" if directory else each.name
-                    if path in known or path in (".git", OURS):
+                    if path in known or path == OURS or each.name == ".git":
                         continue
                     if len(found) >= max(self.limits.files, WIDEST):
                         self.taken.gaps.append(
@@ -473,7 +555,7 @@ def _of_the_working_tree(
 
     try:
         data, size, refused = _read_inside(held, path, limits.largest, allowed)
-    except FileNotFoundError:
+    except FileNotFoundError, NotADirectoryError:
         return Row(path, WORKING, ABSENT, "not in the working tree", **named)
     except OSError as cannot:
         return Row(path, WORKING, OMITTED, f"it could not be read: {cannot.strerror or cannot}",
