@@ -144,6 +144,8 @@ def test_an_account_tells_a_charge_that_covers_an_estimate_from_one_that_does_no
     assert tiny["cost_usd_known"] == "0.000000004"
     wide = _by_the_budgets_rule([call("1e28", None), call("1", None)])
     assert wide["cost_usd_known"] == "1" + "0" * 27 + "1"
+    vast = _by_the_budgets_rule([call("1" + "0" * 1999 + "1", None), call("0.5", None)])
+    assert vast["cost_usd_known"] == "1" + "0" * 1999 + "1.5"  # (S6-S3-3.2)
     idle = _by_the_budgets_rule(
         [{**call(None, None), "state": "not_started"}, {**call(None, None), "role": "qa"}]
     )

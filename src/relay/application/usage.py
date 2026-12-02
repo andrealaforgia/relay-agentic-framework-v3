@@ -279,7 +279,12 @@ def _by_the_budgets_rule(calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     # Exactly: a subtotal is what a budget has of the same calls, to the last digit, and
     # is rounded only where it is printed (S6-S3-2.4).
     with localcontext() as context:
-        context.prec = 2000
+        # Wide enough for every digit of every amount and of their sum: nothing is
+        # rounded, whatever a report carried (S6-S3-3.2).
+        context.prec = _room_for(
+            [call["provider_cost_usd"] for call in calls]
+            + [call["estimated_cost_usd"] for call in calls]
+        )
         for call in calls:
             of = by_role.setdefault(
                 str(call["role"]), {"known": Decimal(0), "unknown": 0, "never_started": 0}
@@ -317,11 +322,25 @@ def _by_the_budgets_rule(calls: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _room_for(amounts: Sequence[Any]) -> int:
+    """How many digits hold each of these amounts, and their sum, exactly."""
+    widest = 0
+    for each in amounts:
+        if each is None:
+            continue
+        amount = Decimal(str(each))
+        if amount.is_finite():
+            _, digits, exponent = amount.as_tuple()
+            widest = max(widest, len(digits) + abs(int(exponent)))
+    return 2 * widest + len(amounts) + 50
+
+
 def _exactly(amount: Decimal) -> str:
-    """An amount with every digit it has, and no exponent."""
-    with localcontext() as context:
-        context.prec = 2000
-        return f"{amount.normalize():f}" if amount else "0"
+    """An amount with every digit it has, and no exponent: written out, not rounded."""
+    said = f"{amount:f}"
+    if "." in said:
+        said = said.rstrip("0").rstrip(".")
+    return said or "0"
 
 
 def cost_text(known: Mapping[str, Any], indent: str = "  ") -> list[str]:
