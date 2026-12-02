@@ -74,6 +74,19 @@ class Host:
         return [json.loads(each) for each in file.read_text().splitlines()] if file.exists() else []
 
 
+@pytest.fixture(autouse=True)
+def this_host_has_only_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are of what a run may and may not do, and not of which addresses this
+    machine has. Left to look, the suite asks the machine for its own name's addresses,
+    which on a machine whose network comes and goes fails now and then, and a run then
+    honestly does not pass for a reason no test here is about. So the suite is told
+    there is no address but loopback, which is a host it handles and says so of. The
+    tests of looking for another address set their own answer."""
+    from relay.providers import codex_suite as suite
+
+    monkeypatch.setattr(suite, "_another_address", lambda: None)
+
+
 @pytest.fixture
 def host(tmp_path: Path) -> Host:
     return Host(tmp_path / "a")
