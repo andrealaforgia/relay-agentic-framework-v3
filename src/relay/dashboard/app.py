@@ -1,0 +1,208 @@
+"""The dashboard's web application. It has one route that is not a GET, the login, which
+changes a cookie and nothing of Relay's record (D-23). Every read is in a transaction
+that can write nothing, and of the one project the dashboard was started for."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlencode
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import (
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+from starlette.templating import Jinja2Templates
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from relay.dashboard import access as rules
+from relay.dashboard import reads
+from relay.dashboard.access import Access
+
+HERE = Path(__file__).parent
+
+# Scripts and styles from the dashboard itself and nowhere else, and none inline: text
+# that reaches a page is shown, and is never run.
+POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+    "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+HEADERS = {
+    "content-security-policy": POLICY,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+}
+# How long the stream waits before it looks again, in seconds.
+EVERY = 1.0
+OPEN_TO_ALL = ("/login", "/static/style.css")
+
+
+class Guard:
+    """Asks of every request, pages, script and stream alike, whether it came by a way
+    this dashboard is served by and may read; and puts the same headers on every reply."""
+
+    def __init__(self, app: ASGIApp, access: Access) -> None:
+        self._app, self._access = app, access
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        request = Request(scope)
+        peer = request.client.host if request.client else None
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        refused = rules.reached(self._access, peer, headers)
+        reply: Response | None = None
+        if refused is not None:
+            reply = PlainTextResponse(f"relay dashboard: {refused.why}\n", refused.status)
+        elif scope["path"] not in OPEN_TO_ALL and not rules.admitted(
+            self._access, headers, request.cookies
+        ):
+            reply = (
+                RedirectResponse("/login", 303)
+                if "text/html" in headers.get("accept", "")
+                else PlainTextResponse("relay dashboard: a token is required\n", 401)
+            )
+
+        async def with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                kept = [
+                    (name, value)
+                    for name, value in message.get("headers", [])
+                    if name.decode().lower() not in HEADERS
+                ]
+                message["headers"] = kept + [
+                    (name.encode(), value.encode()) for name, value in HEADERS.items()
+                ]
+            await send(message)
+
+        await (reply or self._app)(scope, receive, with_headers)
+
+
+def create(pool: Any, project_id: str, access: Access, *, every: float = EVERY) -> ASGIApp:
+    """The dashboard of one project, over a pool it reads from."""
+    templates = Jinja2Templates(directory=str(HERE / "templates"))
+    # Everything shown is text somebody else wrote: escaped where it is rendered, always.
+    templates.env.autoescape = True
+    templates.env.globals.update(project=project_id, asks_for_token=access.asks_for_token)
+
+    @asynccontextmanager
+    async def reading() -> AsyncIterator[Any]:
+        async with pool.connection() as connection:
+            await connection.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            try:
+                yield connection
+            finally:
+                await connection.execute("ROLLBACK")
+
+    def page(request: Request, name: str, **facts: Any) -> Response:
+        return templates.TemplateResponse(request, name, facts)
+
+    async def roadmap(request: Request) -> Response:
+        async with reading() as connection:
+            facts = await reads.roadmap(connection, project_id)
+        return page(request, "roadmap.html", roadmap=facts)
+
+    async def ledger(request: Request) -> Response:
+        filters = reads.Filters.of(request.query_params)
+        before = _whole(request.query_params.get("before"))
+        async with reading() as connection:
+            window = await reads.ledger_window(connection, project_id, filters, before=before)
+            choices = await reads.ledger_choices(connection, project_id)
+        asked = filters.as_asked()
+        return page(
+            request,
+            "ledger.html",
+            window=window,
+            filters=asked,
+            choices=choices,
+            # Followed live only where the page is the latest window: an older page is
+            # history, and does not grow.
+            follows=before is None,
+            stream="/ledger/stream?" + urlencode({**asked, "after": window["through"]}),
+            older=(
+                "/ledger?" + urlencode({**asked, "before": window["older"]})
+                if window["older"] is not None
+                else None
+            ),
+            latest="/ledger?" + urlencode(asked),
+        )
+
+    async def stream(request: Request) -> Response:
+        filters = reads.Filters.of(request.query_params)
+        # A browser that reconnects says where it had got to: that, and not where the
+        # page began, is where it resumes (S7-1.5).
+        resumed = _whole(request.headers.get("last-event-id"))
+        after = resumed if resumed is not None else (_whole(request.query_params.get("after")) or 0)
+
+        async def events() -> AsyncIterator[str]:
+            cursor = after
+            yield "retry: 2000\n\n"
+            while not await request.is_disconnected():
+                async with reading() as connection:
+                    found, cursor = await reads.ledger_after(
+                        connection, project_id, filters, cursor
+                    )
+                for each in found:
+                    yield f"id: {each['sequence']}\nevent: ledger\ndata: {json.dumps(each)}\n\n"
+                if len(found) < reads.WINDOW:
+                    # No connection is held while waiting for more.
+                    yield f": through {cursor}\n\n"
+                    await asyncio.sleep(every)
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    async def login_form(request: Request) -> Response:
+        if not access.asks_for_token:
+            return RedirectResponse("/", 303)
+        return page(request, "login.html", refused=False)
+
+    async def login(request: Request) -> Response:
+        # The one field of the one form, read as what a browser's form sends: no library
+        # for forms is needed for it, and nothing larger than a token is read.
+        body = (await request.body())[:4096].decode("utf-8", "replace")
+        offered = (parse_qs(body).get("token") or [""])[0]
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        if not rules.login(access, headers, offered):
+            reply = page(request, "login.html", refused=True)
+            reply.status_code = 403
+            return reply
+        reply = RedirectResponse("/", 303)
+        reply.set_cookie(
+            rules.COOKIE, access.session, httponly=True, samesite="strict",
+            secure=access.published, path="/",
+        )  # fmt: skip
+        return reply
+
+    routes = [
+        Route("/", roadmap),
+        Route("/ledger", ledger),
+        Route("/ledger/stream", stream),
+        Route("/login", login_form, methods=["GET"]),
+        Route("/login", login, methods=["POST"]),
+        Mount("/static", StaticFiles(directory=str(HERE / "static")), name="static"),
+    ]
+    return Guard(Starlette(routes=routes), access)
+
+
+def _whole(said: str | None) -> int | None:
+    try:
+        return int(said) if said is not None and int(said) >= 0 else None
+    except ValueError:
+        return None
+
+
+Handler = Callable[[Request], Awaitable[Response]]
+__all__ = ["HEADERS", "POLICY", "Guard", "HTMLResponse", "create"]

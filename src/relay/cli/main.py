@@ -875,6 +875,55 @@ async def _require_made_here(pool: Pool, request_id: str) -> None:
             )
 
 
+async def _dashboard(asked: argparse.Namespace) -> int:
+    """Serve one project's dashboard until told to stop. It needs the `dashboard` extra,
+    which nothing else of Relay needs (D-25)."""
+    try:
+        import uvicorn
+
+        from relay.dashboard import access
+        from relay.dashboard.app import create
+    except ImportError:
+        print(
+            "relay: the dashboard is an extra that is not installed: install Relay with it, "
+            "`relay[dashboard]`",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        how = access.settle(
+            bind=asked.bind,
+            port=asked.port,
+            public_origin=asked.public_origin,
+            token=os.environ.get("RELAY_DASHBOARD_TOKEN"),
+            require_token=asked.require_token,
+            trusted_proxies=tuple(asked.trusted_proxy),
+        )
+    except access.CannotServe as refused:
+        print(f"relay: {refused}", file=sys.stderr)
+        return 1
+    async with _opened() as (pool, _):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+        except NoProject as none:
+            print(f"relay: {none}", file=sys.stderr)
+            return 1
+        print(f"{how.said_at_start()}\nproject: {project}", flush=True)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                create(pool, project, how),
+                host=how.host,
+                port=how.port,
+                log_level="warning",
+                # The peer is who is connected to the socket, and nobody a header names.
+                proxy_headers=False,
+                server_header=False,
+            )
+        )
+        await server.serve()
+    return 0
+
+
 async def _autonomy(asked: argparse.Namespace) -> int:
     """Each feature's policy as it stands: read by anyone, changes nothing."""
     async with _opened() as (pool, _):
@@ -1465,6 +1514,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     extending.add_argument("--request-id", help=repeat)
     commands.add_parser("requests", help="the requests made from this machine, to repeat one")
+    showing_all = commands.add_parser(
+        "dashboard",
+        help="serve this project's roadmap and ledger to a browser (reads; decides nothing)",
+    )
+    showing_all.add_argument("--port", type=int, default=8787)
+    showing_all.add_argument("--bind", help="the address to listen on (default: 127.0.0.1)")
+    showing_all.add_argument(
+        "--public-origin",
+        metavar="https://HOST",
+        help="where a TLS proxy publishes it: then a token is required, and requests are "
+        "taken from that proxy alone",
+    )
+    showing_all.add_argument(
+        "--trusted-proxy",
+        action="append",
+        default=[],
+        metavar="ADDRESS",
+        help="a proxy, other than one on this machine, that requests may come from",
+    )
+    showing_all.add_argument(
+        "--require-token",
+        action="store_true",
+        help="ask for the token on a local dashboard too (RELAY_DASHBOARD_TOKEN)",
+    )
+    showing_all.add_argument(
+        "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
+    )
     governing = commands.add_parser(
         "autonomy", help="let Relay approve a feature's story gates without you, within limits"
     )
@@ -1699,6 +1775,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_passphrase(asked, given))
         if asked.command == "policy":
             return asyncio.run(_policy(asked, given))
+        if asked.command == "dashboard":
+            return asyncio.run(_dashboard(asked))
         if asked.command == "autonomy" and asked.doing == "show":
             return asyncio.run(_autonomy(asked))
         if asked.command == "autonomy":

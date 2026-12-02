@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Token{% endblock %}
+{% block main %}
+<h1>This dashboard asks for its token</h1>
+{% if refused %}<p class="refused">That was not taken.</p>{% endif %}
+<form method="post" action="/login">
+  <label for="token">Token</label>
+  <input id="token" name="token" type="password" autocomplete="off" required>
+  <button type="submit">Open</button>
+</form>
+{% endblock %}

@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Roadmap{% endblock %}
+{% block main %}
+<h1>Roadmap</h1>
+<p class="note">{{ roadmap.order }}</p>
+{% if not roadmap.features %}<p>No feature has been started in this project.</p>{% endif %}
+{% for feature in roadmap.features %}
+<section class="feature">
+  <h2>{{ feature.feature }} <span class="state">{{ feature.state }}</span></h2>
+  <p class="problem">{{ feature.problem }}</p>
+  <dl>
+    <dt>Place in delivery</dt>
+    <dd>{% if feature.holds_the_place %}held by {{ feature.holds_the_place }}{% else %}not held by this feature{% endif %}</dd>
+    <dt>Stopped by</dt>
+    <dd>{{ feature.stopped_by or "nothing" }}</dd>
+    <dt>Its stories are approved by</dt>
+    <dd>{{ feature.approver.who }}: {{ feature.approver.said }}</dd>
+  </dl>
+  {% for story in feature.stories %}
+  <article class="story">
+    <h3>{{ story.story }} · {{ story.title }} <span class="state">{{ story.state }}</span></h3>
+    <p>{{ story.outcome }}</p>
+    {% if story.stopped_by %}<p class="stopped">Stopped by: {{ story.stopped_by }}</p>{% endif %}
+    <h4>Acceptance criteria</h4>
+    <ul>
+      {% for name, text in story.criteria.items() %}<li><strong>{{ name }}</strong> {{ text }}</li>{% endfor %}
+    </ul>
+    {% if story.gate %}
+    <p class="gate">Gate <code>{{ story.gate.gate }}</code>, opened {{ story.gate.opened_at }}: {{ story.gate.whose }}{% if story.gate.outcome %} ({{ story.gate.outcome }}){% endif %}.
+      Read it with <code>relay show {{ story.gate.gate }} --project {{ project }}</code>.</p>
+    {% endif %}
+    <h4>Behaviours</h4>
+    {% if not story.behaviours %}<p>None yet.</p>{% endif %}
+    <table>
+      {% if story.behaviours %}<tr><th>Behaviour</th><th>State</th><th>Shows</th><th>Evidence</th></tr>{% endif %}
+      {% for each in story.behaviours %}
+      <tr>
+        <td><strong>{{ each.behaviour }}</strong> {{ each.summary }}{% if each.replaced_by %} (replaced by {{ each.replaced_by }}){% endif %}</td>
+        <td>{{ each.state }}</td>
+        <td>{{ each.demonstrates | join(", ") }}</td>
+        <td>
+          {% if each.evidence.red_execution %}red run <code>{{ each.evidence.red_execution }}</code>{% else %}no red run yet{% endif %};
+          {% if each.evidence.candidate %}candidate <code>{{ each.evidence.candidate }}</code>{% else %}no candidate yet{% endif %};
+          {{ each.evidence.findings }} finding(s), {{ each.evidence.findings_open }} open
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+  </article>
+  {% endfor %}
+</section>
+{% endfor %}
+{% endblock %}
