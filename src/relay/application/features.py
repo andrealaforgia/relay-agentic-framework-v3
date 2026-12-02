@@ -30,6 +30,7 @@ from relay.application.stories import (
     close_feature,
     set_autonomy,
     set_budget,
+    set_ingest,
     set_logs,
 )
 from relay.domain.story import ActionRefused, HumanAction, Receipt
@@ -134,6 +135,11 @@ class Features:
     async def logs(self, project_id: str, action: HumanAction) -> Receipt:
         """Enable or disable the project's log tail."""
         return await set_logs(self._pool, project_id, action)
+
+    async def ingest(self, project_id: str, action: HumanAction) -> Receipt:
+        """Approve or withdraw a provider for the project's source, or set what an
+        ingestion run may spend."""
+        return await set_ingest(self._pool, project_id, action)
 
     async def start(self) -> None:
         """Run when the control plane starts. Every worker of the process that ended is

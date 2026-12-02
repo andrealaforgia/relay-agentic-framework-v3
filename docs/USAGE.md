@@ -464,6 +464,13 @@ relay ingest claims
 - The claims are written to `.relay/ingest/runs/<run>/claims.md`, with what was refused and why.
 - Whoever is at the shell may hand in a proposal. It takes no passphrase, and its claims are labelled as an operator's.
 
+**Before a model is given any source,** two things are yours to decide, each with your passphrase. Nothing uses them yet: the command that calls a model is not built.
+
+- `relay ingest allow claude [--days N] [--with-uncommitted]` approves this project's source being given to that provider, for 30 days unless you say otherwise. Uncommitted source that a run kept is covered only if you say `--with-uncommitted`. `relay ingest disallow claude` withdraws it, for calls not yet admitted: what has been given stays given. `relay ingest allowed` shows what stands.
+- `relay ingest limit RUN --calls N [--budget USD]` sets how many calls to a model a run may make, and optionally at most what cost at API prices. A limit you do not name stays; `--budget none` removes the limit on cost. A run with no allowance can make no call.
+
+With `relay ingest`, options go after the words: `relay ingest allow claude --days 7`.
+
 | Command | What it does |
 | --- | --- |
 | `relay ingest status [--run RUN]` | How a run stands |

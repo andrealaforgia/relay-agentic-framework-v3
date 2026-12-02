@@ -5,6 +5,8 @@
     relay ingest claims [--run RUN] [--status S] [--disputed]
     relay ingest claims propose FILE | show CLAIM | publish
     relay ingest proposals [--run RUN]
+    relay ingest allow PROVIDER [--days N] [--with-uncommitted] | disallow PROVIDER | allowed
+    relay ingest limit RUN [--calls N] [--budget USD]
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -33,12 +35,12 @@ import psycopg_pool
 from relay.application import authority
 from relay.cli import terminal
 from relay.cli.selection import NoProject, select_project
-from relay.ingest import claims, projections, runs
+from relay.ingest import approvals, claims, projections, runs
 from relay.ingest.inventory import SENSITIVE, Limits
 from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
-SUBCOMMANDS = ("status", "report", "resume", "forget", "claims", "proposals")
+SUBCOMMANDS = ("status", "report", "resume", "forget", "claims", "proposals", "allowed")
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
     "into Relay's store, where they stay until `relay ingest forget RUN`. No command "
@@ -92,10 +94,55 @@ def add_parser(commands: Any, which: str) -> None:
         help="a name or path never opened or kept, besides the built-in ones and those in "
         ".relay/sensitive-files of the checkout",
     )
+    ingesting.add_argument("--days", help="for allow: how long the approval runs (default 30)")
+    ingesting.add_argument(
+        "--with-uncommitted",
+        action="store_true",
+        help="for allow: also cover uncommitted source that a run made with --include-dirty kept",
+    )
+    ingesting.add_argument("--calls", help="for limit: how many ingestion calls the run may make")
+    ingesting.add_argument("--request-id", help="for allow, disallow and limit: repeat a request")
     ingesting.add_argument("--status", help="for claims: only those asserted with this status")
     ingesting.add_argument("--disputed", action="store_true", help="for claims: only the disputed")
     ingesting.add_argument("--json", action="store_true", help="a versioned status, on every exit")
     ingesting.add_argument("--project", help=which)
+
+
+def as_a_decision(asked: argparse.Namespace) -> str:
+    """One of ingest's three decisions as the deciding path takes it: one text holding
+    everything that was asked. Raises `ValueError`, saying why, if the command is not one
+    of them as typed."""
+    doing, rest = asked.words[0], asked.words[1:]
+    takes = {
+        "allow": {"days", "with_uncommitted"},
+        "disallow": set(),
+        "limit": {"calls", "budget"},
+    }[doing] | {"project", "request_id", "words"}
+    given = {
+        name
+        for name, value in vars(asked).items()
+        if name not in ("command", "verb", "target", "text", "reason")
+        and value not in (None, False, [], "none", "auto", "standard")
+    }
+    if stray := sorted(given - takes):
+        named = ", ".join("--" + each.replace("_", "-") for each in stray)
+        raise ValueError(f"`relay ingest {doing}` does not take {named}: nothing was done")
+    if len(rest) != 1:
+        raise ValueError(
+            f"`relay ingest {doing}` takes one {'run' if doing == 'limit' else 'provider'}"
+        )
+    if any("|" in str(each) for each in (rest[0], asked.days, asked.calls, asked.budget)):
+        raise ValueError("that is not something that can be asked")
+    if doing == "allow":
+        covers = "yes" if asked.with_uncommitted else "no"
+        return f"allow|{rest[0]}|{asked.days or approvals.DEFAULT_DAYS}|{covers}"
+    if doing == "disallow":
+        return f"disallow|{rest[0]}"
+    if asked.calls is None and asked.budget is None:
+        raise ValueError(
+            "`relay ingest limit RUN` sets --calls, --budget, or both: neither was given"
+        )
+    return f"limit|{rest[0]}|{asked.calls or 'keep'}|{asked.budget or 'keep'}"
 
 
 def _limits(asked: argparse.Namespace) -> Limits:
@@ -368,16 +415,28 @@ async def run(
         "--max-files": asked.max_files is not None, "--sensitive": bool(asked.sensitive),
         "--max-kept-bytes": asked.max_kept_bytes is not None, "--run": asked.run is not None,
         "--project": asked.project is not None, "--status": asked.status is not None,
-        "--disputed": asked.disputed,
+        "--disputed": asked.disputed, "--days": asked.days is not None,
+        "--with-uncommitted": asked.with_uncommitted, "--calls": asked.calls is not None,
+        "--request-id": asked.request_id is not None,
     }  # fmt: skip
     taken = {
-        "ingest": set(given) - {"--run", "--status", "--disputed"},
+        "ingest": set(given)
+        - {
+            "--run",
+            "--status",
+            "--disputed",
+            "--days",
+            "--with-uncommitted",
+            "--calls",
+            "--request-id",
+        },
         "status": {"--run", "--project"},
         "report": {"--run", "--project"},
         "resume": set(),
         "forget": set(),
         "claims": {"--run", "--project", "--status", "--disputed"},
         "proposals": {"--run", "--project"},
+        "allowed": {"--project"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -450,10 +509,38 @@ async def run(
                         if asked.run is None or doing in ("claims", "proposals"):
                             return ended(2, "refused", str(none))
                 identity = asked.run
-                if identity is None and project is not None:
+                if identity is None and project is not None and doing != "allowed":
                     identity = await runs.latest_of(pool, project)
                     if identity is None and words[:1] != ["propose"]:
                         return ended(2, "refused", f"{project} has no ingestion run")
+            if doing == "allowed":
+                if project is None:
+                    return ended(2, "refused", "which project is meant was not said")
+                async with pool.connection() as connection:
+                    stands = await approvals.standing(connection, project)
+                listed = [
+                    {"provider": each["provider"], "revision": each["revision"],
+                     "in_force": each["in_force"], "standing": each["standing"],
+                     "until": each["until"], "with_uncommitted": each["with_uncommitted"],
+                     "stated_by": each["stated_by"]}
+                    for each in stands
+                ]  # fmt: skip
+                if not asked.json:
+                    for each in listed:
+                        print(
+                            f"{each['provider']}: "
+                            + (
+                                f"approved until {each['until']:%Y-%m-%d %H:%M:%S %Z}, "
+                                + ("uncommitted source too" if each["with_uncommitted"]
+                                   else "committed source only")
+                                if each["in_force"]
+                                else "withdrawn" if each["standing"] == "withdrawn" else "expired"
+                            )
+                            + f" (revision {each['revision']})"
+                        )  # fmt: skip
+                    if not listed:
+                        print(f"the source of {project} is approved for no provider")
+                return ended(0, "listed", None, project=project, approvals=listed)
             if doing in ("claims", "proposals"):
                 assert project is not None
                 return await _claims(asked, pool, doing, words, identity, project, ended)

@@ -1930,6 +1930,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         raise
     try:
+        if asked.command == "ingest" and asked.words[:1] in (["allow"], ["disallow"], ["limit"]):
+            # The Product Owner's decisions about ingestion: shown, confirmed with the
+            # passphrase, and answered with a receipt, as every decision is (D-34).
+            try:
+                decided = ingesting.as_a_decision(asked)
+            except ValueError as wrong:
+                print(f"relay: {wrong}", file=sys.stderr)
+                return 2
+            asked.verb, asked.target, asked.text, asked.reason = "ingest", "", decided, None
+            return asyncio.run(_decide(asked, given))
         if asked.command == "ingest":
             try:
                 return asyncio.run(ingesting.run(asked, _opened))

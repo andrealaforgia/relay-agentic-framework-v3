@@ -3027,6 +3027,95 @@ async def set_logs(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
         return receipt
 
 
+ON_INGEST = {
+    "ingest_allow": frozenset({"asked", "provider", "days", "uncommitted", "as_shown"}),
+    "ingest_disallow": frozenset({"asked", "provider", "as_shown"}),
+    "ingest_limit": frozenset({"asked", "run", "calls", "cost_usd", "as_shown"}),
+}
+
+
+async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receipt:
+    """Approve a provider for the project's source, withdraw that, or set a run's
+    allowance. Held to what stood as it was shown. A request sent again is answered as
+    before: it gives no access and extends nothing (D-34, I-3-R2.6)."""
+    from relay.ingest import approvals  # it imports nothing of this module
+
+    require_human(action.principal)
+    require_well_formed(action, ON_INGEST)
+    said = action.payload
+    action = replace(action, target=f"{project_id}/ingest")
+    async with pool.connection() as connection, connection.transaction():
+        await lock_gate(connection, project_id)
+        await _locked_project(connection, project_id)
+        if (seen := answer_again(action, await _recorded(connection, action))) is not None:
+            return seen
+        try:
+            if action.action == "ingest_limit":
+                found = await approvals.allowance(connection, project_id, said["run"], lock=True)
+                if found is None:
+                    raise ActionRefused(f"{project_id} has no ingestion run {said['run']}")
+                if approvals.allowance_as_shown(found) != said["as_shown"]:
+                    receipt = Receipt(
+                        "stale",
+                        "nothing changed: this run's allowance has been set since it was shown",
+                    )
+                else:
+                    now = await approvals.set_limit(
+                        connection, project_id, said["run"], said["calls"], said["cost_usd"],
+                        action.principal.identity,
+                    )  # fmt: skip
+                    cost = now["cost_limit_usd"]
+                    receipt = Receipt(
+                        "effective",
+                        f"run {now['run_id']} may make {now['call_limit']} ingestion call(s) in "
+                        f"all, {now['calls_admitted']} admitted so far"
+                        + ("" if cost is None else f"; and spend at most ${cost} at API prices"),
+                    )
+            else:
+                stands = await approvals.latest(connection, project_id, said["provider"], lock=True)
+                if approvals.as_shown(stands) != said["as_shown"]:
+                    receipt = Receipt(
+                        "stale",
+                        f"nothing changed: the approval of {said['provider']} for this "
+                        "project's source has changed since it was shown",
+                    )
+                elif action.action == "ingest_disallow":
+                    gone = await approvals.disallow(
+                        connection, project_id, said["provider"], action.principal.identity
+                    )
+                    receipt = (
+                        Receipt("stale", "nothing changed: no approval was in force")
+                        if gone is None
+                        else Receipt(
+                            "effective",
+                            f"the source of {project_id} is no longer approved for "
+                            f"{said['provider']}: no new call is admitted. A call admitted "
+                            "before this may still send what it was admitted to send",
+                        )
+                    )
+                else:
+                    given = await approvals.allow(
+                        connection, project_id, said["provider"], int(said["days"]),
+                        said["uncommitted"] == "yes", action.principal.identity,
+                    )  # fmt: skip
+                    receipt = Receipt(
+                        "effective",
+                        f"the source of {project_id} may be given to {said['provider']} until "
+                        f"{given['until']:%Y-%m-%d %H:%M:%S %Z}, as revision {given['revision']}: "
+                        + (
+                            "committed source, and uncommitted source a run kept"
+                            if given["with_uncommitted"]
+                            else "committed source only"
+                        ),
+                    )
+        except approvals.Refused as refused:
+            raise ActionRefused(str(refused)) from None
+        except ValueError:
+            raise ActionRefused("an approval is for a whole number of days") from None
+        await _record(connection, action, receipt)
+        return receipt
+
+
 async def _after_a_stop_lifts(connection: Connection, project_id: str) -> None:
     """What a resume does, for every feature of the project that is being worked on:
     whatever became ready while a budget stopped it is owed now, with no event left to

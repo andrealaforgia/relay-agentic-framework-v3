@@ -45,6 +45,7 @@ PRODUCT_OWNER = Principal(PrincipalKind.HUMAN, "product-owner")
 # The verbs that carry words of the person's own, and which.
 TAKES_TEXT = (
     "answer", "replace-decision", "start", "extend", "budget", "raise", "autonomy", "logs",
+    "ingest",
 )  # fmt: skip
 TAKES_A_REASON = ("request-changes", "reject", "retry", "pause", "cancel")
 
@@ -160,6 +161,8 @@ async def resolve(
         return await _on_autonomy(relay, project_id, target, text)
     if verb == "logs":
         return await _on_logs(relay, project_id, text)
+    if verb == "ingest":
+        return await _on_ingest(relay, project_id, text)
     item = await Inbox(relay.pool).item(project_id, target)
     if verb == "raise":
         # A budget that is used up, raised from its item: bound to that exhaustion, by its
@@ -409,6 +412,145 @@ async def _on_autonomy(
         f"autonomy:{feature_id}:{as_shown}", carry_out, feature_id,
         f"turn autonomy {'on' if turning_on else 'off'} for {feature_id} in {project_id}",
     )  # fmt: skip
+
+
+async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decision:
+    """Approve a provider for the project's source, withdraw that, or set a run's
+    allowance of ingestion calls. `asked` is `allow`, the provider, the days and whether
+    uncommitted source is covered; `disallow` and the provider; or `limit`, the run, the
+    calls and the cost. Said in full before it is confirmed: what may leave the project,
+    to where, until when, and what a withdrawal does not undo (D-34)."""
+    from relay.ingest import approvals
+
+    typed = (asked or "").split("|")
+    doing = typed[0]
+    try:
+        if doing == "limit" and len(typed) == 4:
+            run, calls, cost = typed[1], typed[2], typed[3]
+            approvals.limit_of(calls, money=False)
+            approvals.limit_of(cost, money=True)
+            async with relay.pool.connection() as connection:
+                found = await approvals.allowance(connection, project_id, run)
+            if found is None:
+                raise CannotDecide(f"{project_id} has no ingestion run {run}")
+            identity = str(found["run_id"])
+            now_calls, now_cost = found["call_limit"], found["cost_limit_usd"]
+            asked_for = found["configuration"].get("budget")
+            shown = (
+                f"In {project_id}, you are about to set what ingestion run {identity} may "
+                "spend on calls to a model.\n\n"
+                f"Now: {'no allowance: it can make no call' if now_calls is None else f'{now_calls} call(s) in all'}"
+                + ("" if now_cost is None else f", and at most ${now_cost} at API prices")
+                + f". Admitted so far: {found['calls_admitted']}.\n"
+                f"To be: calls {calls}; cost {cost}. `keep` leaves a limit as it is, and "
+                "`none` takes the limit on cost away. What has been admitted is kept.\n\n"
+                "A limit on cost is of what Relay can price, at API prices: it is not your "
+                "bill, and a call whose cost is not known counts against calls only.\n"
+                + (
+                    f"\nWhen the run was made, --budget {asked_for} was recorded. That was a "
+                    "note of what was asked for, and is not an allowance.\n"
+                    if asked_for
+                    else ""
+                )
+            )
+            action = "ingest_limit"
+            payload = {"asked": asked or "", "run": identity, "calls": calls, "cost_usd": cost,
+                       "as_shown": approvals.allowance_as_shown(found)}  # fmt: skip
+            to = f"set what ingestion run {identity} of {project_id} may spend"
+            basis = f"ingest:limit:{identity}:{payload['as_shown']}"
+        elif doing in ("allow", "disallow") and len(typed) == (4 if doing == "allow" else 2):
+            provider = typed[1]
+            if provider not in approvals.PROVIDERS:
+                raise CannotDecide(
+                    f"source can be approved for one of: {', '.join(approvals.PROVIDERS)}"
+                )
+            async with relay.pool.connection() as connection:
+                stands = await approvals.latest(connection, project_id, provider)
+            held_to = approvals.as_shown(stands)
+            in_force = stands if stands is not None and stands["in_force"] else None
+            if doing == "disallow":
+                if in_force is None:
+                    raise CannotDecide(
+                        f"no approval of {provider} is in force for the source of {project_id}"
+                    )
+                shown = (
+                    f"In {project_id}, you are about to withdraw the approval for this "
+                    f"project's source to be given to {provider}.\n\n"
+                    f"Revision {in_force['revision']} would have run until "
+                    f"{in_force['until']:%Y-%m-%d %H:%M:%S %Z}.\n\n"
+                    "What this does: no new ingestion call is admitted for this project.\n\n"
+                    "What it does not undo: source already given to the provider stays "
+                    "given. A call that was admitted before this is not stopped by it, and "
+                    "may still send what it was admitted to send.\n"
+                )
+                action = "ingest_disallow"
+                payload = {"asked": asked or "", "provider": provider, "as_shown": held_to}
+            else:
+                days = _minutes(typed[2])
+                if days is None or not 0 < days <= approvals.LONGEST_DAYS:
+                    raise CannotDecide(
+                        f"--days is a whole number between 1 and {approvals.LONGEST_DAYS}"
+                    )
+                if typed[3] not in ("yes", "no"):
+                    raise CannotDecide("an approval covers uncommitted source, or does not")
+                shown = (
+                    f"In {project_id}, you are about to approve this project's source being "
+                    f"given to {provider}, for {days} day(s).\n\n"
+                    "What may be given: files of this project that an ingestion run "
+                    "inventoried from a commit and classified, a call at a time, within "
+                    "each call's bounds. Never: a file matching the sensitive-file rules, a "
+                    "file Git ignores, a link, a binary, or a file Relay's redaction could "
+                    "not classify. What Relay knows to be a secret, or that has the shape "
+                    "of one, is masked first. That is best effort: a secret of no known "
+                    "shape, in a file of an ordinary name, will be given.\n\n"
+                    + (
+                        "UNCOMMITTED SOURCE IS COVERED: where a run was made with "
+                        "--include-dirty, the working versions it kept may be given too.\n\n"
+                        if typed[3] == "yes"
+                        else "Uncommitted source is not covered: working versions a run kept "
+                        "are left out of everything given.\n\n"
+                    )
+                    + f"To where: {provider}, through its command-line client on this host, "
+                    "under the remote policy stated for this installation. Relay has no "
+                    "setting for where a provider keeps or processes what it is given, and "
+                    "none is applied.\n\n"
+                    "It needs, besides this: an allowance for the run (`relay ingest limit`), "
+                    "a stated remote policy and a boundary pass. It ends by itself. "
+                    "`relay ingest disallow` withdraws it, for calls not yet admitted.\n"
+                    + (
+                        f"\nThis replaces revision {in_force['revision']}, which runs until "
+                        f"{in_force['until']:%Y-%m-%d %H:%M:%S %Z} and covers "
+                        + (
+                            "uncommitted source too"
+                            if in_force["with_uncommitted"]
+                            else "committed source only"
+                        )
+                        + ".\n"
+                        if in_force
+                        else ""
+                    )
+                )
+                action = "ingest_allow"
+                payload = {"asked": asked or "", "provider": provider, "days": str(days),
+                           "uncommitted": typed[3], "as_shown": held_to}  # fmt: skip
+            to = (
+                f"{'approve' if doing == 'allow' else 'withdraw the approval of'} {provider} "
+                f"for the source of {project_id}"
+            )
+            basis = f"ingest:{doing}:{provider}:{held_to}"
+        else:
+            raise CannotDecide(
+                "an ingest decision is `allow` a provider, `disallow` one, or `limit` a run"
+            )
+    except approvals.Refused as refused:
+        raise CannotDecide(str(refused)) from None
+
+    async def carry_out(request_id: str) -> Receipt:
+        return await relay.features.ingest(
+            project_id, HumanAction(PRODUCT_OWNER, request_id, "ingest", action, payload)
+        )
+
+    return Decision("ingest", shown, f"{project_id}:ingest:{asked}", basis, carry_out, "ingest", to)
 
 
 async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision:
@@ -953,6 +1095,8 @@ async def receipt_on_record(
             same_target = recorded == f"{project_id}/{typed}"
         elif verb == "logs":
             same_target = recorded == f"{project_id}/logs"
+        elif verb == "ingest":
+            same_target = recorded == f"{project_id}/ingest"
         elif verb == "budget":
             # A scope, with its type, under its project; and set as a `set`, not raised.
             same_target = recorded == f"{project_id}/{typed}" and said.get("as") == "budget"
@@ -999,7 +1143,7 @@ async def receipt_on_record(
         if verb == "extend"
         # The limits as they were typed: the same three, said the same way.
         else ("asked",)
-        if verb in ("budget", "raise")
+        if verb in ("budget", "raise", "ingest")
         else ("text", "reason")
     )
     given = {
@@ -1024,6 +1168,9 @@ async def receipt_on_record(
             str(said.get(each, ""))
             for each in ("stories", "hours", "cost_usd", "retries", "findings")
         )
+    if verb == "ingest":
+        # The whole of what was typed is compared above, letter for letter.
+        action = f"ingest_{(text or '').split('|')[0]}"
     if verb == "logs":
         action = "logs_off" if text == "off" else "logs_on"
         # The same level, and the same number of minutes however it was typed (S8-S1-1.9).
