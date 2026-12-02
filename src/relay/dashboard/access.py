@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 COOKIE = "relay_dashboard"
 SHORTEST_TOKEN = 32
-# The longest token taken: what the login form's bound is set by (S7-S1-1.9).
+# The longest token taken, in bytes as UTF-8: what the login form's bound is set by.
 LONGEST_TOKEN = 512
 
 
@@ -52,9 +52,10 @@ class Access:
         """The one address this dashboard is served at, as a browser writes it: the
         public origin's, or the listener's, an IPv6 address in its brackets (S7-S1-1.7)."""
         if self.public_origin is not None:
-            return urlsplit(self.public_origin).netloc.lower()
+            return urlsplit(self.public_origin).netloc
         host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"{host}:{self.port}"
+        # As a browser writes it: the port is left out where it is the scheme's own.
+        return host if self.port == 80 else f"{host}:{self.port}"
 
     @property
     def origin(self) -> str:
@@ -123,13 +124,27 @@ def settle(
             raise CannotServe("--public-origin is an https origin, such as https://relay.example")
         if parts.query or parts.fragment or parts.username or parts.password:
             raise CannotServe("--public-origin is an origin: a scheme, a host and maybe a port")
-        public_origin = f"https://{parts.netloc}"
+        # As a browser writes an origin: the host in lower case, and no port where it is
+        # https's own. Both checks, of the address and of the login, use this one value
+        # (S7-S1-2.5).
+        try:
+            public_port = parts.port
+        except ValueError:
+            raise CannotServe("--public-origin has a port that is not one") from None
+        host = (parts.hostname or "").lower()
+        host = f"[{host}]" if ":" in host else host
+        public_origin = f"https://{host}" + (
+            "" if public_port in (None, 443) else f":{public_port}"
+        )
     if (public_origin is not None or require_token) and (
-        token is None or not SHORTEST_TOKEN <= len(token) <= LONGEST_TOKEN
+        token is None
+        or len(token) < SHORTEST_TOKEN
+        # In bytes: what the login form's bound is counted in (S7-S1-2.6).
+        or len(token.encode()) > LONGEST_TOKEN
     ):
         raise CannotServe(
-            f"a token is required: set RELAY_DASHBOARD_TOKEN to between {SHORTEST_TOKEN} and "
-            f"{LONGEST_TOKEN} characters that nobody could guess"
+            f"a token is required: set RELAY_DASHBOARD_TOKEN to at least {SHORTEST_TOKEN} "
+            f"characters that nobody could guess, and at most {LONGEST_TOKEN} bytes"
         )
     return Access(host, port, public_origin, token, require_token, tuple(trusted_proxies))
 

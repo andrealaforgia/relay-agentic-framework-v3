@@ -57,6 +57,7 @@ def test_a_local_dashboard_is_read_from_its_own_machine_at_its_own_address() -> 
         {"public_origin": "https://relay.example", "token": "short"},
         {"require_token": True},
         {"require_token": True, "token": "t" * 513},
+        {"require_token": True, "token": "é" * 300},  # 600 bytes
         {"trusted_proxies": ("10.0.0.2",)},
     ],
 )
@@ -104,3 +105,19 @@ def test_a_login_is_taken_from_the_dashboards_own_origin_exactly() -> None:
         (serving(), "http://127.0.0.1:8787", TOKEN),  # asks for no token: has no login
     ):
         assert not login(access, {"origin": origin}, offered)
+
+
+def test_an_origin_is_taken_as_a_browser_writes_it_and_both_checks_use_that(  # S7-S1-2.5
+) -> None:
+    for said in ("https://Relay.Example", "https://relay.example:443", "https://relay.example/"):
+        public = serving(public_origin=said, token=TOKEN)
+        assert public.origin == "https://relay.example"
+        assert reached(public, "127.0.0.1", THROUGH_THE_PROXY) is None
+        assert login(public, {"origin": "https://relay.example"}, TOKEN)
+    other = serving(public_origin="https://relay.example:8443", token=TOKEN)
+    assert other.origin == "https://relay.example:8443"
+    assert reached(other, "127.0.0.1", {**THROUGH_THE_PROXY, "host": "relay.example:8443"}) is None
+    plain = serving(port=80, require_token=True, token=TOKEN)
+    assert plain.origin == "http://127.0.0.1"
+    assert reached(plain, "127.0.0.1", {"host": "127.0.0.1"}) is None
+    assert login(plain, {"origin": "http://127.0.0.1"}, TOKEN)

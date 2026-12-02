@@ -97,6 +97,14 @@ async def test_the_roadmap_shows_every_feature_with_what_holds_stops_and_approve
     assert (
         "waiting for you" in shown.text and f"relay show {gate} --project {PROJECT}" in shown.text
     )
+    # The same account of whose it is as the roadmap gives (S7-S1-2.4).
+    assert "it was open before the policy was set" in shown.text
+    # Decided by a person, the page says by whom and when, from the ledger.
+    await world.decide(gate)
+    async with world.database.connection() as connection:
+        decided = await reads.gate(connection, PROJECT, str(gate))
+    assert decided is not None and decided["decided_at"] is not None
+    assert decided["whose"].startswith("decided by ") and decided["outcome"] == "approved"
 
 
 async def test_a_dashboard_is_of_its_own_project_and_shows_nothing_of_another(
@@ -415,6 +423,13 @@ async def test_a_login_larger_than_a_token_could_be_is_not_read(world: StoryWorl
             "/login", data={"token": TOKEN}, headers={"origin": "http://127.0.0.1:8787"}
         )
     assert huge.status_code == 413 and longest.status_code == 303
+    # The longest token there can be, of characters that are each two bytes (S7-S1-2.6).
+    wide = "é" * 256
+    async with local(world.database, token=wide) as browser:
+        taken = await browser.post(
+            "/login", data={"token": wide}, headers={"origin": "http://127.0.0.1:8787"}
+        )
+    assert taken.status_code == 303
 
 
 @asynccontextmanager
@@ -518,3 +533,38 @@ async def test_a_published_dashboard_is_used_through_its_tls_proxy_and_not_aroun
             server.should_exit = True
             app.stopping.set()
             await asyncio.wait_for(running, 10)
+
+
+async def test_what_stops_a_story_is_found_under_the_story_and_relays_own_acts_are_relays(
+    world: StoryWorld,
+) -> None:
+    """S7-S1-2.1, S7-S1-2.2: a budget used up is the story's, and Relay's act; a policy's
+    limit is Relay's act and not the person's who set the policy; a review is its
+    reviewer's."""
+    from relay.application import budgets
+    from relay.application.budgets import Limits
+    from relay.application.closure import lock_gate
+    from tests.integration.story_world import GREETS, STANDARD_RATE
+
+    await world.decide(await world.roadmap(STANDARD_RATE, GREETS))
+    await on(world, "a-1", stories=1)
+    await world.deliver("B1")
+    await world.seal()
+    await world.assess("B1 shows 120 for 100", verdict="met")  # the policy's one story
+    async with world.database.connection() as connection, connection.transaction():
+        await lock_gate(connection, PROJECT, exclusive=True)
+        await budgets.set_limits(connection, PROJECT, "story", "S2", Limits(0), "product-owner")
+
+    async def of(**narrowed: Any) -> list[dict[str, Any]]:
+        async with world.database.connection() as connection:
+            window = await reads.ledger_window(connection, PROJECT, reads.Filters(**narrowed))
+        events: list[dict[str, Any]] = window["events"]
+        return events
+
+    [stopped] = [each for each in await of(story="S2") if each["event"] == "budget.exhausted"]
+    assert stopped["actor"] == "relay" and stopped["concerns"]["feature"] == "F1"
+    assert "budget.exhausted" not in [each["event"] for each in await of(story="S1")]
+    [limit] = await of(event="autonomy.limit_reached")
+    assert limit["actor"] == "relay" and limit["concerns"]["feature"] == "F1"
+    by_qa = await of(event="review.submitted", role="qa")
+    assert by_qa and {each["actor"] for each in by_qa} == {"qa"}

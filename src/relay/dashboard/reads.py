@@ -101,13 +101,18 @@ SELECT e.sequence, e.event_type, e.subject_id, e.recorded_at, e.payload,
        coalesce(v.worker_id::text,
                 nullif(split_part(e.payload->>'worker', '@', 2), ''),
                 e.payload->>'worker', e.payload->>'worker_id') AS worker,
-       coalesce(v.role, a.role) AS role,
+       coalesce(v.role, a.role,
+                CASE WHEN e.event_type LIKE 'review.%%' THEN e.payload->>'role' END) AS role,
        v.provider, v.model AS requested_model, v.agent_name AS agent,
        coalesce(e.payload->>'invocation_id', v.invocation_id::text) AS invocation,
        coalesce(a.behaviour_id, b.behaviour_id) AS behaviour,
-       coalesce(a.story_id, g.story_id, b.story_id, s.story_id) AS story,
-       coalesce(a.feature_id, g.feature_id, x.feature_id, sb.feature_id, s.feature_id,
-                f.feature_id) AS feature
+       coalesce(a.story_id, g.story_id, q.scope_story, d.scope_story, b.story_id, s.story_id,
+                CASE WHEN e.event_type LIKE 'budget.%%' AND e.payload->>'scope' = 'story'
+                     THEN e.payload->>'scope_id' END) AS story,
+       coalesce(a.feature_id, g.feature_id, x.feature_id, q.feature_id, d.feature_id,
+                sb.feature_id, s.feature_id, f.feature_id, bs.feature_id,
+                CASE WHEN e.event_type LIKE 'budget.%%' AND e.payload->>'scope' = 'feature'
+                     THEN e.payload->>'scope_id' END) AS feature
   FROM (SELECT *, CASE split_part(event_type, '.', 1)
                     WHEN 'story' THEN 'story'
                     WHEN 'feature' THEN 'feature' WHEN 'roadmap' THEN 'feature'
@@ -126,6 +131,12 @@ SELECT e.sequence, e.event_type, e.subject_id, e.recorded_at, e.payload,
   LEFT JOIN exchanges x ON x.project_id = e.project_id
        AND x.exchange_id::text = coalesce(e.payload->>'exchange_id',
             CASE WHEN e.event_type LIKE 'exchange.%%' THEN e.subject_id END)
+  LEFT JOIN questions q ON q.project_id = e.project_id
+       AND q.question_id::text = e.payload->>'question_id'
+  LEFT JOIN decisions d ON d.project_id = e.project_id
+       AND d.decision_id::text = e.payload->>'decision_id'
+  LEFT JOIN stories bs ON e.event_type LIKE 'budget.%%' AND e.payload->>'scope' = 'story'
+       AND bs.project_id = e.project_id AND bs.story_id = e.payload->>'scope_id'
   LEFT JOIN behaviours b ON e.about = 'behaviour' AND b.project_id = e.project_id
        AND b.behaviour_id = e.subject_id
   LEFT JOIN stories sb ON sb.project_id = b.project_id AND sb.story_id = b.story_id
@@ -149,26 +160,41 @@ _MATCHING = (
 )
 
 
+# Events Relay itself writes of something it found or did, whoever set up what led to
+# it: a limit a policy reached, a budget used up.
+_RELAYS_OWN = ("autonomy.limit_reached", "budget.exhausted", "budget.available")
+# Events written by the worker they name.
+_ITS_WORKERS = ("delivery.dead_lettered",)
+
+
+def _actor(event_type: str, payload: Mapping[str, Any]) -> str:
+    """Who acted, by what each event records of it (S7-S1-1.3, S7-S1-2.1). A person or a
+    role where the event names one as having done it; Relay for what Relay found; the
+    worker for what a worker did and said so. An event that does not say is shown as
+    that, and is never given the worker whose work it concerns: recovery writes of a
+    worker that has gone. Who set a policy is not who reached its limit."""
+    if event_type in _RELAYS_OWN:
+        return "relay"
+    if event_type in _ITS_WORKERS and isinstance(payload.get("worker"), str):
+        return f"worker {payload['worker']}"
+    if event_type == "review.submitted" and isinstance(payload.get("role"), str):
+        return str(payload["role"])
+    for name in ("by", "asked_by"):
+        if isinstance(payload.get(name), str):
+            return str(payload[name])
+    return "not recorded"
+
+
 def _event(row: Mapping[str, Any]) -> dict[str, Any]:
     """One ledger event as it is shown, in a page and in the stream alike."""
     payload = row["payload"] or {}
-    # Who acted, where the event itself says: a person, a role, the control plane. An
-    # event that does not say is shown as that, and is never given the worker whose
-    # work it concerns: recovery writes of a worker that has gone (S7-S1-1.3).
-    by = next(
-        (
-            payload[name]
-            for name in ("by", "asked_by", "set_by")
-            if isinstance(payload.get(name), str)
-        ),
-        None,
-    )
+    actor = _actor(row["event_type"], payload)
     return {
         "sequence": row["sequence"],
         "event": row["event_type"],
         "subject": row["subject_id"],
         "at": row["recorded_at"].isoformat(timespec="seconds"),
-        "actor": by or "not recorded",
+        "actor": actor,
         "concerns": {
             name: row[name]
             for name in (
@@ -332,8 +358,15 @@ async def roadmap(connection: Any, project_id: str) -> dict[str, Any]:
     )
     raised = await _all(
         connection,
-        "SELECT behaviour_id, finding_id, role, severity, claim, status FROM findings "
-        "WHERE project_id = %s ORDER BY behaviour_id, finding_id",
+        "SELECT f.behaviour_id, f.finding_id, f.role, f.severity, f.claim, f.status, "
+        # Verified fixed on the candidate that is on the trunk: its status stays `open`,
+        # since a finding is never closed, and it is not an unresolved blocker
+        # (S7-S1-2.3).
+        "EXISTS (SELECT 1 FROM finding_verifications v JOIN integration_intents i "
+        "ON i.cycle_id = v.cycle_id AND i.state = 'integrated' "
+        "WHERE v.finding_id = f.finding_id) AS verified_on_trunk, "
+        "EXISTS (SELECT 1 FROM finding_verifications v WHERE v.finding_id = f.finding_id) "
+        "AS verified FROM findings f WHERE f.project_id = %s ORDER BY f.behaviour_id, f.finding_id",
         project_id,
     )
     landed = await _all(
@@ -471,7 +504,13 @@ def _evidence(
                 "finding": each["finding_id"],
                 "role": each["role"],
                 "severity": each["severity"],
-                "status": each["status"],
+                "status": (
+                    "verified fixed on the integrated candidate"
+                    if each["verified_on_trunk"]
+                    else "verified fixed on a candidate not yet on the trunk"
+                    if each["verified"]
+                    else each["status"]
+                ),
                 # What the reviewer wrote, as written.
                 "claim": each["claim"],
             }
@@ -485,8 +524,11 @@ def _evidence(
 # in it named fields. Anything else a manifest holds is not published.
 _OF_A_GATE_BEHAVIOUR = (
     "behaviour_id", "summary", "demonstrates", "integrated_revision", "red_execution_id",
-    "green_execution_id", "state",
+    "green_execution_id", "state", "superseded_by",
 )  # fmt: skip
+# And of each finding frozen with it: who raised it, how severe, and how it was settled,
+# in the gate's own words.
+_OF_A_GATE_FINDING = ("finding_id", "role", "severity", "status", "claim", "settled")
 
 
 async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any] | None:
@@ -506,7 +548,11 @@ async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any]
             "g.manifest->'autonomy' IS NOT NULL AS a_policy_was_asked, "
             "(SELECT e.payload->>'by' FROM events e WHERE e.project_id = g.project_id "
             "AND e.event_type LIKE 'gate.%%' AND e.payload->>'gate_id' = g.gate_id::text "
-            "ORDER BY e.sequence DESC LIMIT 1) AS decided_on_the_ledger_by "
+            "ORDER BY e.sequence DESC LIMIT 1) AS decided_on_the_ledger_by, "
+            # A person's decision is timed by its event; a policy's by the gate itself.
+            "(SELECT e.recorded_at FROM events e WHERE e.project_id = g.project_id "
+            "AND e.event_type LIKE 'gate.%%' AND e.payload->>'gate_id' = g.gate_id::text "
+            "ORDER BY e.sequence DESC LIMIT 1) AS decided_on_the_ledger_at "
             "FROM gates g LEFT JOIN autonomy_policies p ON p.policy_id = g.decided_under "
             "WHERE g.project_id = %s AND g.gate_id = %s::uuid",
             (project_id, gate_id),
@@ -517,17 +563,20 @@ async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any]
     manifest = row["manifest"] or {}
     assessment = manifest.get("assessment") or {}
     costs = manifest.get("costs") or {}
-    shown = _gate(row, None)
+    # The same account of whose it is as the roadmap gives (S7-S1-2.4).
+    policy = await autonomy.in_force(connection, project_id, row["feature_id"])
+    shown = _gate(row, policy)
     assert shown is not None
+    decided_at = row["decided_at"] or (
+        row["decided_on_the_ledger_at"] if row["state"] != "open" else None
+    )
     return {
         **shown,
         "kind": row["kind"],
         "feature": row["feature_id"],
         "story": row["story_id"],
         "digest": row["manifest_digest"],
-        "decided_at": (
-            row["decided_at"].isoformat(timespec="seconds") if row["decided_at"] else None
-        ),
+        "decided_at": decided_at.isoformat(timespec="seconds") if decided_at else None,
         # Of a story's gate: what it showed. Of any other kind, its identity and the
         # command that reads it in full.
         "showed": (
@@ -536,7 +585,14 @@ async def gate(connection: Any, project_id: str, gate_id: str) -> dict[str, Any]
                 "outcome": manifest.get("outcome"),
                 "criteria": dict(manifest.get("criteria") or {}),
                 "behaviours": [
-                    {name: each.get(name) for name in _OF_A_GATE_BEHAVIOUR if name in each}
+                    {
+                        **{name: each.get(name) for name in _OF_A_GATE_BEHAVIOUR if name in each},
+                        "findings": [
+                            {name: found.get(name) for name in _OF_A_GATE_FINDING if name in found}
+                            for found in each.get("findings") or []
+                            if isinstance(found, Mapping)
+                        ],
+                    }
                     for each in manifest.get("behaviours") or []
                     if isinstance(each, Mapping)
                 ],

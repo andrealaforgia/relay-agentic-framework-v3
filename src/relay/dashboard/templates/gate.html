@@ -19,7 +19,8 @@
 <table>
   <tr><th>Behaviour</th><th>Shows</th><th>Red run</th><th>Green run</th><th>On the trunk as</th></tr>
   {% for each in gate.showed.behaviours %}
-  <tr><td><strong>{{ each.behaviour_id }}</strong> {{ each.summary }}</td><td>{{ (each.demonstrates or []) | join(", ") }}</td><td><code>{{ each.red_execution_id }}</code></td><td><code>{{ each.green_execution_id }}</code></td><td><code>{{ each.integrated_revision }}</code></td></tr>
+  <tr><td><strong>{{ each.behaviour_id }}</strong> {{ each.summary }}{% if each.superseded_by %} (replaced by {{ each.superseded_by }}: shown as history){% endif %}
+    {% for found in each.findings %}<br>finding by {{ found.role }}, severity {{ found.severity }}: {{ found.claim }}. {{ found.settled }}{% endfor %}</td><td>{{ (each.demonstrates or []) | join(", ") }}</td><td><code>{{ each.red_execution_id }}</code></td><td><code>{{ each.green_execution_id }}</code></td><td><code>{{ each.integrated_revision }}</code></td></tr>
   {% endfor %}
 </table>
 {% if gate.showed.costs %}
