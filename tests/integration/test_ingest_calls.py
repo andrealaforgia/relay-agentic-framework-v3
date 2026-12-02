@@ -865,6 +865,13 @@ async def test_what_the_code_does_is_told_apart_from_what_a_document_intends(
                                   "relationship": "supports", "rationale": "the design"}]}],
     }).encode()  # fmt: skip
     await claims.propose(database, legacy, project="shop", by="operator:test")
+    # A basis, where an operator gives one, is one of the two: anything else is refused.
+    odd = json.loads(legacy)
+    odd["claims"][0] |= {"key": "odd", "basis": "rumoured"}
+    refused = await claims.propose(
+        database, json.dumps(odd).encode(), project="shop", by="operator:test"
+    )
+    assert [(each["key"], each["check"]) for each in refused["refused"]] == [("odd", "basis")]
     assert await claims.publish(database, identity, shop) is None
     before = (shop / f".relay/ingest/runs/{identity}/claims.md").read_bytes()
     assert b"About:" not in before
@@ -947,4 +954,4 @@ async def test_what_the_code_does_is_told_apart_from_what_a_document_intends(
     revisions = (await claims.read(database, identity))["revisions"]
     from relay.ingest import projections
 
-    assert revisions[0]["digest"] == projections.digest(before)
+    assert revisions[1]["digest"] == projections.digest(before)
