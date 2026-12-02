@@ -247,3 +247,12 @@ def ignored(root: Path, paths: list[str]) -> set[str]:
     if ran.returncode not in (0, 1):  # 1: none of them is ignored
         raise GitFailed(ran.stderr.decode("utf-8", "replace").strip() or "git check-ignore failed")
     return {os.fsdecode(each) for each in ran.stdout.split(b"\0") if each}
+
+
+def remotes(root: Path) -> list[str]:
+    """The addresses of the repository's remotes, as they are configured."""
+    try:
+        said = _run(root, "config", "--get-regexp", r"^remote\..*\.url$")
+    except GitFailed:
+        return []
+    return [line.split(" ", 1)[1] for line in said.decode().splitlines() if " " in line]

@@ -46,7 +46,7 @@ from relay.application.usage import (
     summary_text,
 )
 from relay.application.workers import LostIdentity
-from relay.cli import deciding, doctor, journal, reading, terminal, watching
+from relay.cli import deciding, doctor, ingesting, journal, reading, terminal, watching
 from relay.cli.enrolment import DEFAULT_IMAGE, Asked, CannotEnrol, enrol
 from relay.cli.selection import NoProject, select_project
 from relay.domain.story import ActionRefused, Receipt
@@ -1916,9 +1916,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     starting.add_argument("--project", help=which)
     starting.add_argument("--request-id", help=repeat)
+    ingesting.add_parser(commands, which)
     given = list(sys.argv[1:] if argv is None else argv)
     asked = parser.parse_args(given)
     try:
+        if asked.command == "ingest":
+            try:
+                return asyncio.run(ingesting.run(asked, _opened))
+            except NotConfigured as missing:
+                if asked.json:
+                    status = {"schema": ingesting.SCHEMA, "status": "refused", "exit": 2,
+                              "message": str(missing)}  # fmt: skip
+                    print(json.dumps(status, indent=2))
+                    return 2
+                raise
         if asked.command == "up":
             return asyncio.run(_up(asked.every))
         if asked.command == "init":

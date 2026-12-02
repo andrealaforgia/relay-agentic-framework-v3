@@ -99,6 +99,7 @@ SHIPPED = {
     "0051_autonomy_failures.sql": "057c7a1461081006a2f71a88c78ffd77321ffa6ce3f7ae39801da991a0fddb71",
     "0052_policies_of_cancelled_features.sql": "b043e0973051700ec64d4cbbbc3bd7f37b7cbf75b50109f00c5bd9aaad481f32",
     "0053_capture_sessions.sql": "4abb91c1a43f44d8823d2b7e3f6cd07a721457fe64dc27dbd260c1f38567e315",
+    "0054_ingestion.sql": "a251279583a1bfa20aea92e91888cd85fde5016a7732ddd716ba3d269f1ce1ee",
 }
 
 

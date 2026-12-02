@@ -1,0 +1,608 @@
+"""An ingestion run (slice I-1): of one checkout of one registered project (D-29). It
+pins a snapshot, takes its inventory, records both whole in one transaction, and then
+publishes what is recorded. Nothing here calls a provider, and nothing of the repository
+is executed."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+from relay.git.checkout import canonical_repository
+from relay.ingest import classify, git, inventory, projections
+from relay.ingest.inventory import Limits
+from relay.persistence.database import Connection, Pool
+from relay.persistence.ledger import append_event
+
+# How many times a pin is begun again when `HEAD` moves while it is being taken (I-3.1).
+PINS = 3
+VERIFY = ("none", "safe", "approved")
+COLLABORATION = ("auto", "claude", "claude,codex")
+DEPTH = ("quick", "standard", "deep")
+
+
+class Refused(Exception):
+    """The command is not carried out, and nothing was written. `code` is its exit."""
+
+    code = 2
+
+
+class BoundaryRefused(Refused):
+    code = 5
+
+
+class Conflict(Refused):
+    """The source, or the configuration, is not what the run is of."""
+
+    code = 7
+
+
+@dataclass(frozen=True)
+class Asked:
+    path: Path
+    scopes: tuple[str, ...] = ()
+    include_dirty: bool = False
+    verify: str = "none"
+    collaboration: str = "auto"
+    depth: str = "standard"
+    budget: str | None = None
+    project: str | None = None
+    at_this_commit: bool = False
+    limits: Limits = field(default_factory=Limits)
+    sensitive: tuple[str, ...] = inventory.SENSITIVE
+
+
+@dataclass(frozen=True)
+class Source:
+    """A checkout, and whose it is."""
+
+    root: Path
+    project: str
+    on_trunk: bool
+    scopes: tuple[str, ...]
+
+
+@dataclass
+class Outcome:
+    run: str
+    state: str
+    notes: list[str]
+    summary: dict[str, Any]
+
+
+def _scope(root: Path, written: str) -> str:
+    """A scope as a path from the checkout's root, which is what it is written from, or
+    a glob. Never one that leaves the checkout."""
+    if any(mark in written for mark in "*?["):
+        if written.startswith("/") or ".." in written.split("/"):
+            raise Refused(f"the scope {written!r} leaves the checkout")
+        return written
+    try:
+        inside = (root / written).resolve().relative_to(root)
+    except ValueError:
+        raise Refused(f"the scope {written!r} is outside the checkout at {root}") from None
+    return inside.as_posix()
+
+
+async def source_of(pool: Pool, asked: Asked, environ_project: str | None = None) -> Source:
+    """The checkout at the path given, and the one project it is of. The path decides:
+    a project named another way must be that one, or the command is refused (I-1.1)."""
+    if asked.verify not in VERIFY or asked.collaboration not in COLLABORATION:
+        raise Refused("--verify or --collaboration was given a value it does not take")
+    if asked.depth not in DEPTH:
+        raise Refused(f"--depth takes one of {', '.join(DEPTH)}")
+    if asked.verify != "none":
+        raise Refused(
+            f"--verify {asked.verify} is not built: this slice takes an inventory, and runs "
+            "nothing. Use --verify none"
+        )
+    path = asked.path
+    if not path.exists():
+        raise Refused(f"{path} does not exist")
+    try:
+        root = await asyncio.to_thread(git.root_of, path.resolve())
+        head = await asyncio.to_thread(git.head, root)
+        addresses = await asyncio.to_thread(git.remotes, root)
+    except git.NotARepository:
+        raise Refused(f"{path} is not inside a Git checkout") from None
+    except git.GitFailed as failed:
+        raise Refused(f"{path}: Git could not say what is checked out there: {failed}") from None
+    root = root.resolve()
+    known = {str(root)}
+    for address in addresses:
+        if "://" not in address and ":" not in address.split("/", 1)[0]:
+            address = str((root / address).resolve())
+        known.add(address)
+    canonical = set()
+    for address in known:
+        try:
+            canonical.add(canonical_repository(address))
+        except Exception:  # noqa: BLE001, S112 - an address that cannot be used matches nothing
+            continue
+    async with pool.connection() as connection:
+        projects = await (
+            await connection.execute(
+                "SELECT project_id, repository, trunk FROM projects ORDER BY project_id"
+            )
+        ).fetchall()
+    of_this = {row["project_id"]: row for row in projects if row["repository"] in canonical}
+    if not of_this:
+        raise Refused(
+            f"the checkout at {root} is of no registered project. Register it first, with "
+            "`relay init`, from inside it"
+        )
+    named, how = (
+        (asked.project, "--project") if asked.project else (environ_project, "RELAY_PROJECT")
+    )
+    described = ", ".join(f"{each} (trunk {row['trunk']})" for each, row in of_this.items())
+    if named and named not in of_this:
+        raise Refused(
+            f"{how} names {named!r}, and the checkout at {root} is not that project's: it is "
+            f"of {described}. A run is of the checkout at the path given"
+        )
+    on_trunk = [each for each, row in of_this.items() if row["trunk"] == head.branch]
+    where = f"branch {head.branch}" if head.branch else "no branch (a detached HEAD)"
+    if named:
+        if of_this[named]["trunk"] == head.branch:
+            project, trunk = named, True
+        elif asked.at_this_commit:
+            project, trunk = named, False
+        else:
+            raise Refused(
+                f"the checkout at {root} is on {where}, which is not the trunk of {named} "
+                f"({of_this[named]['trunk']}). To take an inventory of this commit all the "
+                f"same, for {named} and marked as not of its trunk, add --at-this-commit"
+            )
+    elif len(on_trunk) == 1:
+        project, trunk = on_trunk[0], True
+    else:
+        raise Refused(
+            f"the checkout at {root} is on {where}, which is the trunk of "
+            f"{'no' if not on_trunk else 'more than one'} registered project. Of this "
+            f"repository: {described}. Say which with --project P"
+            + ("" if on_trunk else " --at-this-commit")
+        )
+    scopes = {_scope(root, each) for each in asked.scopes}
+    resolved = path.resolve()
+    if resolved != root:
+        scopes.add(resolved.relative_to(root).as_posix())
+    scopes.discard(".")
+    return Source(root, project, trunk, tuple(sorted(scopes)))
+
+
+def configuration_of(asked: Asked, source: Source) -> dict[str, Any]:
+    return {
+        "scopes": list(source.scopes),
+        "include_dirty": asked.include_dirty,
+        "verify": asked.verify,
+        "collaboration": asked.collaboration,
+        "depth": asked.depth,
+        "budget": asked.budget,
+        "limits": asdict(asked.limits),
+        "sensitive": list(asked.sensitive),
+    }
+
+
+def _hash(configuration: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode()).hexdigest()
+
+
+def pin(asked: Asked, source: Source) -> tuple[git.Head, inventory.Taken]:
+    """A snapshot as one observation: what `HEAD` names, the inventory of that commit
+    with Git's status of the working tree, and `HEAD` again. If it moved, the status
+    was not of that commit, and the pin is begun again (I-3.1)."""
+    for _ in range(PINS):
+        before = git.head(source.root)
+        taken = inventory.take(
+            source.root,
+            before.commit,
+            scopes=source.scopes,
+            limits=asked.limits,
+            include_dirty=asked.include_dirty,
+            sensitive=asked.sensitive,
+        )
+        if git.head(source.root) == before:
+            return before, taken
+    raise Conflict(
+        f"HEAD of {source.root} moved {PINS} times while its snapshot was being pinned: "
+        "nothing was recorded. Run it again when the checkout is still"
+    )
+
+
+def summary_of(head: git.Head, taken: inventory.Taken, source: Source) -> dict[str, Any]:
+    states: dict[str, int] = {}
+    for row in taken.rows:
+        states[row.state] = states.get(row.state, 0) + 1
+    return {
+        "project": source.project,
+        "root": str(source.root),
+        "commit": head.commit,
+        "branch": head.branch,
+        "of_the_projects_trunk": source.on_trunk,
+        "scopes": list(source.scopes),
+        "paths": len(taken.rows),
+        "coverage": dict(sorted(states.items())),
+        "working_tree_entries": len(taken.dirty),
+        "not_listed": len(taken.gaps),
+        "bytes_kept": sum(len(each) for each in taken.kept.values()),
+        "provider_calls": 0,
+        "commands_of_the_repository": 0,
+        "readiness": "not assessed",
+    }
+
+
+async def _lock(connection: Connection, project: str) -> None:
+    await connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"relay ingest of {project}",)
+    )
+
+
+async def _lock_kept(connection: Connection) -> None:
+    """Kept bytes are shared between runs by their hash: keeping and forgetting take turns."""
+    await connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('relay ingest kept bytes', 0))"
+    )
+
+
+async def record(
+    pool: Pool, asked: Asked, source: Source, head: git.Head, taken: inventory.Taken
+) -> str:
+    """The run, its snapshot and its inventory, whole, in one transaction."""
+    run = uuid.uuid7()
+    configuration = configuration_of(asked, source)
+    inventory_digest = inventory.digest_of(taken.rows)
+    async with pool.connection() as connection, connection.transaction():
+        await _lock(connection, source.project)
+        await connection.execute(
+            "INSERT INTO ingestion_runs (run_id, project_id, state, root, commit_hash, branch, "
+            "tree, on_trunk, include_dirty, configuration, configuration_hash, "
+            "classifier_version, inventory_digest, effort, generated_at) VALUES (%s, %s, "
+            "'inventoried', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "date_trunc('second', clock_timestamp()))",
+            (
+                run, source.project, str(source.root), head.commit, head.branch, head.tree,
+                source.on_trunk, asked.include_dirty, Jsonb(configuration), _hash(configuration),
+                classify.VERSION, inventory_digest,
+                Jsonb({"directories_listed": taken.directories_listed, "bytes_read": taken.read}),
+            ),
+        )  # fmt: skip
+        async with connection.cursor() as cursor:
+            await cursor.executemany(
+                "INSERT INTO ingest_inventory (run_id, path, version, state, reason, kind, "
+                "language, decided_by, size, content, link_target) VALUES (%s, %s, %s, %s, %s, "
+                "%s, %s, %s, %s, %s, %s)",
+                [
+                    (run, row.path, row.version, row.state, row.reason, row.kind, row.language,
+                     row.decided_by, row.size, row.content, row.link_target)
+                    for row in taken.rows
+                ],
+            )  # fmt: skip
+            await cursor.executemany(
+                "INSERT INTO ingest_dirty (run_id, path, change, how, head_oid, index_oid, "
+                "working) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    (run, each.path, each.change, each.how, each.head, each.index, each.working)
+                    for each in taken.dirty
+                ],
+            )
+            await cursor.executemany(
+                "INSERT INTO ingest_gaps (run_id, position, directory, what, reason) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                [
+                    (run, position, each.directory, each.what, each.reason)
+                    for position, each in enumerate(taken.gaps)
+                ],
+            )
+            if taken.kept:
+                await _lock_kept(connection)
+            await cursor.executemany(
+                "INSERT INTO ingest_kept (digest, bytes) VALUES (%s, %s) "
+                "ON CONFLICT (digest) DO NOTHING",
+                sorted(taken.kept.items()),
+            )
+            await cursor.executemany(
+                "INSERT INTO ingest_kept_of (run_id, path, digest) VALUES (%s, %s, %s)",
+                [(run, path, digest) for path, digest in sorted(taken.kept_by_path.items())],
+            )
+        about = {"run": str(run), "snapshot": str(run), "commit": head.commit}
+        await append_event(
+            connection, source.project, "ingest.snapshot_pinned", subject_id=str(run),
+            payload={**about, "branch": head.branch, "tree": head.tree,
+                     "of_the_projects_trunk": source.on_trunk,
+                     "working_versions_included": asked.include_dirty,
+                     "working_tree_entries": len(taken.dirty), "files_kept": len(taken.kept_by_path)},
+        )  # fmt: skip
+        await append_event(
+            connection, source.project, "ingest.inventory_completed", subject_id=str(run),
+            payload={**about, "inventory_version": 1, "inventory_digest": inventory_digest,
+                     "paths": len(taken.rows), "not_listed": len(taken.gaps)},
+        )  # fmt: skip
+    return str(run)
+
+
+async def read(pool: Pool, run: str) -> dict[str, Any] | None:
+    """A run as it is recorded, with its rows."""
+    try:
+        identity = uuid.UUID(run)
+    except ValueError:
+        return None
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute("SELECT * FROM ingestion_runs WHERE run_id = %s", (identity,))
+        ).fetchone()
+        if row is None:
+            return None
+        found = dict(row)
+        for name, table, order in (
+            ("rows", "ingest_inventory", 'path COLLATE "C"'),
+            ("dirty", "ingest_dirty", 'path COLLATE "C"'),
+            ("gaps", "ingest_gaps", "position"),
+        ):
+            found[name] = await (
+                await connection.execute(
+                    f"SELECT * FROM {table} WHERE run_id = %s ORDER BY {order}",
+                    (identity,),
+                )
+            ).fetchall()
+    return found
+
+
+async def latest_of(pool: Pool, project: str) -> str | None:
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT run_id FROM ingestion_runs WHERE project_id = %s "
+                "ORDER BY run_order DESC LIMIT 1",
+                (project,),
+            )
+        ).fetchone()
+    return None if row is None else str(row["run_id"])
+
+
+async def publish(pool: Pool, run: str, root: Path) -> Outcome:
+    """Publish what is recorded of a run: its own files, then its completion, then the
+    project's manifest if this is its latest run. Each step looks at what is there
+    first, so that doing it again after an interruption finishes it and repeats nothing
+    (I-2.5, I-3.3)."""
+    found = await read(pool, run)
+    if found is None:
+        raise Refused(f"there is no ingestion run {run}")
+    texts = projections.render(found)
+    notes = []
+    try:
+        place = projections.Place(root)
+    except projections.Boundary as refused:
+        raise BoundaryRefused(str(refused)) from None
+    with place:
+        try:
+            mine = place.of_run(run)
+        except projections.Boundary as refused:
+            raise BoundaryRefused(str(refused)) from None
+        for name in (projections.MANIFEST, projections.REPORT):
+            left = projections.write_own(mine, name, texts[name])
+            if left:
+                notes.append(f".relay/ingest/runs/{run}/{left}")
+        async with pool.connection() as connection, connection.transaction():
+            done = await (
+                await connection.execute(
+                    "UPDATE ingestion_runs SET state = 'published', "
+                    "published_at = clock_timestamp() WHERE run_id = %s AND state = 'inventoried' "
+                    "RETURNING project_id",
+                    (found["run_id"],),
+                )
+            ).fetchone()
+            if done is not None:
+                for name in (projections.MANIFEST, projections.REPORT):
+                    await connection.execute(
+                        "INSERT INTO ingest_projections (run_id, name, digest) VALUES (%s, %s, %s)",
+                        (found["run_id"], name, projections.digest(texts[name])),
+                    )
+                await append_event(
+                    connection, found["project_id"], "ingest.completed", subject_id=run,
+                    payload={"run": run, "snapshot": run, "commit": found["commit_hash"],
+                             "inventory_digest": found["inventory_digest"],
+                             "readiness": "not assessed"},
+                )  # fmt: skip
+        note = await _advance_latest(pool, place.ingest, found, texts[projections.MANIFEST])
+        if note:
+            notes.append(note)
+    return Outcome(run, "published", notes, {})
+
+
+async def _advance_latest(
+    pool: Pool, held: int, run: dict[str, Any], manifest: bytes
+) -> str | None:
+    """`.relay/ingest/manifest.yaml` is the manifest of the project's latest run: one
+    file, replaced in one rename, under the project's lock, and only by a later run than
+    the one it is of, and only while it is as Relay left it."""
+    mine = projections.digest(manifest)
+    async with pool.connection() as connection, connection.transaction():
+        await _lock(connection, run["project_id"])
+        recorded = await (
+            await connection.execute(
+                "SELECT run_id, run_order, digest FROM ingest_latest WHERE project_id = %s",
+                (run["project_id"],),
+            )
+        ).fetchone()
+        if recorded is not None and recorded["run_order"] > run["run_order"]:
+            return None  # a later run is the latest; this one has its own files
+        there = projections.existing(held, projections.MANIFEST)
+        as_left = (
+            there is None
+            or (isinstance(there, bytes) and projections.digest(there) == mine)
+            or (
+                recorded is not None
+                and isinstance(there, bytes)
+                and projections.digest(there) == recorded["digest"]
+            )
+        )
+        if not as_left:
+            return (
+                ".relay/ingest/manifest.yaml is not as Relay wrote it: it has been edited, or "
+                "is not Relay's. It is left as it is, and does not show this run. This run's "
+                f"own manifest is at .relay/ingest/runs/{run['run_id']}/manifest.yaml"
+            )
+        if there is None or projections.digest(there) != mine:  # type: ignore[arg-type]
+            projections.replace(held, projections.MANIFEST, manifest)
+        await connection.execute(
+            "INSERT INTO ingest_latest (project_id, run_id, run_order, digest) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id) DO UPDATE SET "
+            "run_id = EXCLUDED.run_id, run_order = EXCLUDED.run_order, digest = EXCLUDED.digest",
+            (run["project_id"], run["run_id"], run["run_order"], mine),
+        )
+    return None
+
+
+async def start(pool: Pool, asked: Asked, environ_project: str | None = None) -> Outcome:
+    source = await source_of(pool, asked, environ_project)
+    try:
+        # Before anything is recorded: where the projections go must be inside the checkout.
+        projections.Place(source.root).close()
+    except projections.Boundary as refused:
+        raise BoundaryRefused(str(refused)) from None
+    try:
+        head, taken = await asyncio.to_thread(pin, asked, source)
+    except git.GitFailed as failed:
+        raise Refused(f"Git could not be asked about {source.root}: {failed}") from None
+    run = await record(pool, asked, source, head, taken)
+    outcome = await publish(pool, run, source.root)
+    outcome.summary = summary_of(head, taken, source)
+    return outcome
+
+
+async def plan(pool: Pool, asked: Asked, environ_project: str | None = None) -> dict[str, Any]:
+    """What a run would pin and inventory. Nothing is written: no run, no event, no file."""
+    source = await source_of(pool, asked, environ_project)
+    try:
+        head, taken = await asyncio.to_thread(pin, asked, source)
+    except git.GitFailed as failed:
+        raise Refused(f"Git could not be asked about {source.root}: {failed}") from None
+    return {
+        **summary_of(head, taken, source),
+        "limits": asdict(asked.limits),
+        "written": "nothing: no run, no event, no file",
+    }
+
+
+async def resume(pool: Pool, run: str, path: Path) -> Outcome:
+    """Go on with a run from what it recorded. The checkout must be the run's project's
+    and at the run's commit, and the classifier the one that classified it; otherwise
+    nothing is written (I-2.1)."""
+    found = await read(pool, run)
+    if found is None:
+        raise Refused(f"there is no ingestion run {run}")
+    try:
+        root = (await asyncio.to_thread(git.root_of, path.resolve())).resolve()
+        head = await asyncio.to_thread(git.head, root)
+    except git.GitFailed as failed:
+        raise Refused(f"{path}: Git could not say what is checked out there: {failed}") from None
+    if str(root) != found["root"]:
+        raise Conflict(
+            f"run {run} is of the checkout at {found['root']}, and this is {root}: nothing "
+            "was written"
+        )
+    if head.commit != found["commit_hash"]:
+        raise Conflict(
+            f"run {run} is of commit {found['commit_hash']}, and the checkout is now at "
+            f"{head.commit}: nothing was written. `relay ingest report --run {run}` still "
+            "gives that run's report; a new `relay ingest` pins the commit that is there now"
+        )
+    if found["classifier_version"] != classify.VERSION:
+        raise Conflict(
+            f"run {run} was classified by version {found['classifier_version']} of the "
+            f"classifier, and this is version {classify.VERSION}: nothing was written"
+        )
+    was = found["state"]
+    outcome = await publish(pool, run, root)
+    outcome.summary = {"was": was, "commit": found["commit_hash"], "project": found["project_id"]}
+    return outcome
+
+
+async def report(pool: Pool, run: str) -> str:
+    """A run's report, from the store, wherever the checkout is now."""
+    found = await read(pool, run)
+    if found is None:
+        raise Refused(f"there is no ingestion run {run}")
+    return projections.render(found)[projections.REPORT].decode()
+
+
+async def status(pool: Pool, run: str) -> dict[str, Any]:
+    found = await read(pool, run)
+    if found is None:
+        raise Refused(f"there is no ingestion run {run}")
+    states: dict[str, int] = {}
+    for row in found["rows"]:
+        states[row["state"]] = states.get(row["state"], 0) + 1
+    async with pool.connection() as connection:
+        kept = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM ingest_kept_of WHERE run_id = %s", (found["run_id"],)
+            )
+        ).fetchone()
+    assert kept is not None
+    return {
+        "run": run,
+        "project": found["project_id"],
+        "state": found["state"],
+        "commit": found["commit_hash"],
+        "branch": found["branch"],
+        "of_the_projects_trunk": found["on_trunk"],
+        "paths": len(found["rows"]),
+        "coverage": dict(sorted(states.items())),
+        "working_tree_entries": len(found["dirty"]),
+        "not_listed": len(found["gaps"]),
+        "files_kept": kept["n"],
+        "forgotten": found["forgotten_at"] is not None,
+        "readiness": "not assessed",
+        "next": (f"relay ingest resume {run}" if found["state"] == "inventoried" else None),
+    }
+
+
+async def forget(pool: Pool, run: str) -> dict[str, Any]:
+    """Remove the bytes one run kept. Bytes another run also kept stay for that run, and
+    go when the last run that kept them is forgotten (I-3.4). The caller has already
+    been shown to be the Product Owner."""
+    try:
+        identity = uuid.UUID(run)
+    except ValueError:
+        raise Refused(f"there is no ingestion run {run}") from None
+    async with pool.connection() as connection, connection.transaction():
+        row = await (
+            await connection.execute(
+                "SELECT project_id, forgotten_at FROM ingestion_runs WHERE run_id = %s FOR UPDATE",
+                (identity,),
+            )
+        ).fetchone()
+        if row is None:
+            raise Refused(f"there is no ingestion run {run}")
+        if row["forgotten_at"] is not None:
+            return {"run": run, "files": 0, "contents_removed": 0, "already": True}
+        await _lock_kept(connection)
+        gone = await (
+            await connection.execute(
+                "DELETE FROM ingest_kept_of WHERE run_id = %s RETURNING digest", (identity,)
+            )
+        ).fetchall()
+        removed = await (
+            await connection.execute(
+                "DELETE FROM ingest_kept k WHERE k.digest = ANY(%s) AND NOT EXISTS "
+                "(SELECT 1 FROM ingest_kept_of o WHERE o.digest = k.digest) RETURNING k.digest",
+                ([each["digest"] for each in gone],),
+            )
+        ).fetchall()
+        await connection.execute(
+            "UPDATE ingestion_runs SET forgotten_at = clock_timestamp() WHERE run_id = %s",
+            (identity,),
+        )
+        await append_event(
+            connection, row["project_id"], "ingest.forgotten", subject_id=run,
+            payload={"run": run, "files": len(gone), "contents_removed": len(removed)},
+        )  # fmt: skip
+    return {"run": run, "files": len(gone), "contents_removed": len(removed), "already": False}
