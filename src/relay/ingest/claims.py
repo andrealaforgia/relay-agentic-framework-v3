@@ -41,6 +41,9 @@ KINDS = (
     "convention", "other",
 )  # fmt: skip
 ASSERTABLE = ("supported", "inferred", "unknown")
+# What a claim is a claim about, where it says: what the code does, or what a document
+# says is meant. A claim that does not say has none, and none is given it (I-3-R2.7).
+BASES = ("implemented", "documented_intent")
 CONFIDENCE = ("low", "medium", "high")
 RELATIONSHIPS = ("supports", "contradicts", "context")
 RELATIONS = ("depends_on", "contradicts", "refines", "affects", "supersedes")
@@ -262,6 +265,8 @@ def _judge_claim(
         return decision.refuse("kind", f'"kind" is one of {", ".join(KINDS)}')
     if not isinstance(statement, str) or not statement.strip() or len(statement) > LONGEST:
         return decision.refuse("statement", f'"statement" is text of at most {LONGEST} characters')
+    if said.get("basis") is not None and said["basis"] not in BASES:
+        return decision.refuse("basis", f'"basis", where given, is one of {", ".join(BASES)}')
     status = said.get("status")
     if status == "verified":
         return decision.refuse(
@@ -590,12 +595,13 @@ async def record_in(
         claim, told = recorded[decision.key], decision.said
         await connection.execute(
             "INSERT INTO ingest_claims (claim_id, run_id, proposal_id, position, key, kind, "
-            "statement, scope, asserted_status, asserted_by, confidence, confidence_rationale) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "statement, scope, asserted_status, asserted_by, confidence, confidence_rationale, "
+            "basis) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 claim, found["run_id"], proposal, decision.position, decision.key, told["kind"],
                 told["statement"].strip(), decision.scope, told["status"], by, told["confidence"],
                 told["confidence_rationale"].strip(),
+                told.get("basis"),
             ),
         )  # fmt: skip
         for given, row in decision.evidence:
@@ -809,6 +815,8 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 "confidence": claim["confidence"],
                 "confidence_rationale": claim["confidence_rationale"],
                 "lifecycle": claim["lifecycle"],
+                # None where the claim did not say what it is a claim about.
+                "basis": claim["basis"],
                 "disputed": bool(disputes),
                 "disputed_by": disputes,
                 "citations": [
@@ -855,6 +863,50 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
     return said
 
 
+ABOUT = {
+    "implemented": "what the code does",
+    "documented_intent": "what a document says is intended",
+    None: "not said: whether this is of the code, or of what a document intends",
+}
+ARCHITECTURE = ("structure", "dependency", "interface", "data")
+
+
+def architecture(found: dict[str, Any], calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """The recorded architecture of a run, to be read and followed: its claims of the
+    architecture kinds, by scope, with what each is a claim about kept apart; each with
+    its citations, what disputes it, what it rests on, and which proposal and call it
+    came from. And what the run, and each call, did not cover (I-3.8).
+
+    Of a call it says what was supplied to it. A file that was supplied was available to
+    the model. Nothing records that it was examined, and this does not say it was."""
+    claims = [each for each in shown(found) if each["kind"] in ARCHITECTURE]
+    origin = {
+        str(each["proposal_id"]): each["receipt"].get("handed_in_by") for each in found["proposals"]
+    }
+    scopes: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for claim in claims:
+        group = scopes.setdefault(
+            claim["scope"], {"implemented": [], "documented_intent": [], "not_said": []}
+        )
+        group[claim["basis"] or "not_said"].append({**claim, "from": origin.get(claim["proposal"])})
+    return {
+        "run": str(found["run_id"]),
+        "commit": found["commit_hash"],
+        "claims_revision": found["claims_revision"],
+        "scopes": dict(sorted(scopes.items())),
+        "calls": [
+            {
+                "call": str(each["call_id"]),
+                "state": each["state"],
+                "asked": list(each["scopes"]) or ["the whole checkout"],
+                "files_supplied": each["files_given"],
+                "left_out": each.get("left_out", {}),
+            }
+            for each in calls
+        ],
+    }
+
+
 LEGEND = (
     "For each claim this says two different things. **Asserted** is what whoever handed "
     "the claim in said of it. **Relay checked the citation** means only that the cited "
@@ -895,6 +947,10 @@ def render(found: dict[str, Any]) -> bytes:
                 f"- Asserted: **{claim['asserted_status']}**, by {_plain(claim['asserted_by'])}",
                 f"- Confidence, as asserted: {claim['confidence']} ({_plain(claim['confidence_rationale'])})",
             ]
+            if claim["basis"] is not None:
+                # Shown only where it was said: a revision recorded before a claim could
+                # say it renders as it did (I-3-R2.7).
+                text.append(f"- About: {ABOUT[claim['basis']]}")
             if claim["disputed"]:
                 text.append("- **Disputed** by " + "; ".join(claim["disputed_by"]))
             for cited in claim["citations"]:

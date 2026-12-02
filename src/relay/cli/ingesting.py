@@ -8,6 +8,7 @@
     relay ingest allow PROVIDER [--days N] [--with-uncommitted] | disallow PROVIDER | allowed
     relay ingest limit RUN [--calls N] [--budget USD]
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
+    relay ingest architecture [--run RUN]
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -43,6 +44,7 @@ from relay.persistence.database import Pool
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
+    "architecture",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -191,6 +193,7 @@ def _claim_text(claim: dict[str, Any]) -> str:
         _line("", f"{claim['claim']}  [{claim['kind']}, scope {claim['scope']}]"),
         _line("  ", claim["statement"]),
         _line("  ", f"asserted: {claim['asserted_status']}, by {claim['asserted_by']}"),
+        *([f"  about: {claims.ABOUT[claim['basis']]}"] if claim.get("basis") else []),
         _line(
             "  ",
             f"confidence as asserted: {claim['confidence']} ({claim['confidence_rationale']})",
@@ -211,6 +214,57 @@ def _claim_text(claim: dict[str, Any]) -> str:
         )
     for by in claim["supersession_proposed_by"]:
         said.append(f"  a supersession is proposed by {by}; this claim is still current")
+    return "\n".join(said)
+
+
+def _architecture_text(view: dict[str, Any]) -> str:
+    """The architecture view, to be read in a terminal and followed by identity."""
+    said = [
+        (
+            f"Architecture of run {view['run']}, commit {view['commit']}, claims revision "
+            f"{view['claims_revision']}."
+        ),
+        (
+            "These are claims, each as asserted by whoever handed it in. Relay checked that "
+            "each citation exists, and not that it supports its claim."
+        ),
+    ]
+    titles = {
+        "implemented": "What the code does",
+        "documented_intent": "What a document says is intended",
+        "not_said": "Not said whether of the code or of an intention",
+    }
+    for scope, groups in view["scopes"].items():
+        said += ["", _line("", f"== {scope}")]
+        for group, title in titles.items():
+            if not groups[group]:
+                continue
+            said.append(f"-- {title}")
+            for claim in groups[group]:
+                said.append(_claim_text(claim))
+                if claim["from"]:
+                    said.append(_line("  ", f"from: {claim['from']}"))
+    if not view["scopes"]:
+        said += ["", "No claim about the architecture is recorded for this run."]
+    said += ["", "What was and was not covered:"]
+    covered = view["not_covered_by_the_run"]
+    said.append(_line("  ", "the run inventoried: " + ", ".join(covered["scopes"])))
+    for each in covered["not_listed"]:
+        said.append(_line("  ", f"not listed by the run: {each}"))
+    for call in view["calls"]:
+        left = "; ".join(f"{count} that {why}" for why, count in call["left_out"].items())
+        said.append(
+            _line(
+                "  ",
+                f"call {call['call']} ({call['state']}), asked about {', '.join(call['asked'])}: "
+                f"{call['files_supplied']} file(s) were supplied to it. Left out: {left or 'nothing'}",
+            )
+        )
+    if not view["calls"]:
+        said.append("  no call to a model has been made for this run")
+    said.append(
+        "  A file supplied to a call was available to the model. Nothing records that it was read."
+    )
     return "\n".join(said)
 
 
@@ -531,6 +585,7 @@ async def run(
         "proposals": {"--run", "--project"},
         "allowed": {"--project"},
         "discover": {"--run", "--project", "--scope", "--dry-run", "--finish"},
+        "architecture": {"--run", "--project"},
     }[doing]
     stray = sorted(name for name, is_given in given.items() if is_given and name not in taken)
     if stray:
@@ -639,6 +694,26 @@ async def run(
                 if project is None:
                     return ended(2, "refused", "which project is meant was not said")
                 return await _discover(asked, pool, broker, project, identity, ended)
+            if doing == "architecture":
+                if project is None or identity is None:
+                    return ended(2, "refused", "which run is meant could not be told")
+                from relay.ingest import calls
+
+                found = await claims.read(pool, identity)
+                if found["project_id"] != project:
+                    return ended(2, "refused", f"run {identity} is not of {project}")
+                view = claims.architecture(found, await calls.of_run(pool, str(found["run_id"])))
+                whole = await runs.read(pool, identity)
+                assert whole is not None
+                view["not_covered_by_the_run"] = {
+                    "scopes": whole["configuration"]["scopes"] or ["the whole checkout"],
+                    "not_listed": [
+                        f"{each['directory']}: {each['reason']}" for each in whole["gaps"]
+                    ],
+                }
+                if not asked.json:
+                    print(_architecture_text(view))
+                return ended(0, "shown", None, **view)
             if doing in ("claims", "proposals"):
                 assert project is not None
                 return await _claims(asked, pool, doing, words, identity, project, ended)

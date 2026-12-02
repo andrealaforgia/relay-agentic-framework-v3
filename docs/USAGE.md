@@ -487,6 +487,10 @@ relay ingest discover --scope billing
 - **If the command is interrupted:** a call cut off before its reply was recorded is counted against the allowance, marked as one nobody knows the end of, and never made again by itself. A reply that was recorded is applied by the next `relay ingest discover`, or by `relay ingest discover --finish`, which makes no call.
 - Its cost is in `relay ingest status`, `relay costs`, the dashboard and the project's budget, once in each.
 
+- **Each claim says what it is a claim about:** what the code does, or what a document says is intended. Where a design says one thing and the code does another, both are recorded, and the one contradicts the other.
+
+`relay ingest architecture` shows what has been recorded of the architecture, by directory: what the code does, what documents intend, and claims that did not say which, each with its citations, what disputes it, what it depends on, and where it came from. It ends with what was not covered: what the run did not list, and for each call what it was supplied and what was left out. A file supplied to a call was available to the model; nothing records that it was read.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -499,6 +503,7 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest claims show CLAIM` | One claim, with what it is related to |
 | `relay ingest claims publish` | Write `claims.md` again |
 | `relay ingest proposals [--run RUN]` | Each proposal handed in, and what was refused |
+| `relay ingest architecture [--run RUN]` | The recorded architecture, by directory, and what was not covered |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
 

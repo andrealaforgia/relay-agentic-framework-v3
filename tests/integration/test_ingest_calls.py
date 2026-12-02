@@ -103,7 +103,7 @@ def claim(
     said = {
         "key": key, "kind": "structure", "statement": f"A claim called {key}.",
         "scope": "billing", "status": "supported" if path else "inferred", "confidence": "medium",
-        "confidence_rationale": "read", **more,
+        "confidence_rationale": "read", "basis": "implemented", **more,
     }  # fmt: skip
     if path:
         said["evidence"] = [{"path": path, "lines": lines or [1, 2], "relationship": "supports",
@@ -830,3 +830,121 @@ async def test_a_call_that_never_started_is_known_to_have_cost_nothing(
         budget = await (await connection.execute("SELECT calls_used FROM budgets")).fetchone()
     assert admitted is not None and budget is not None
     assert (admitted["calls_admitted"], budget["calls_used"]) == (1, 1)
+
+
+async def test_what_the_code_does_is_told_apart_from_what_a_document_intends(
+    database: AsyncConnectionPool,
+    shop: Path,
+    shell: dict[str, str],
+    means: calls.Means,
+    tmp_path: Path,
+) -> None:
+    """I-3.8, I-3-R2.7: a design document names one way of keeping orders and the code
+    uses another. Both claims are recorded, each as what it is; a claim recorded with no
+    basis is given none; and the view shows the three apart, with their sources."""
+    (shop / "docs").mkdir()
+    (shop / "docs" / "design.md").write_text("# Design\n\nOrders are kept in PostgreSQL.\n")
+    (shop / "billing" / "orders.py").write_text(
+        "import sqlite3\n\nORDERS = sqlite3.connect('orders.db')\n"
+    )
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "a design, and code that does otherwise")
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity)
+    found = await runs.read(database, identity)
+    assert found is not None
+    design = next(each["content"] for each in found["rows"] if each["path"] == "docs/design.md")
+
+    # A claim handed in by an operator, as slice I-2 took them: it says no basis.
+    legacy = json.dumps({
+        "schema": claims.SCHEMA, "run": identity, "commit": found["commit_hash"],
+        "claims": [{"key": "old", "kind": "data", "statement": "Orders are kept in PostgreSQL.",
+                    "scope": "billing", "status": "supported", "confidence": "low",
+                    "confidence_rationale": "the design says so",
+                    "evidence": [{"path": "docs/design.md", "lines": [3, 3], "content": design,
+                                  "relationship": "supports", "rationale": "the design"}]}],
+    }).encode()  # fmt: skip
+    await claims.propose(database, legacy, project="shop", by="operator:test")
+    assert await claims.publish(database, identity, shop) is None
+    before = (shop / f".relay/ingest/runs/{identity}/claims.md").read_bytes()
+    assert b"About:" not in before
+
+    provider = StandIn(
+        ProviderResult(Outcome.RETURNED, Terminal({"type": "result", "subtype": "success", "is_error": False,
+            "structured_output": {"claims": [{k: v for k, v in claim("no-basis").items() if k != "basis"}]}})),
+        replying(
+            claim("code", path="billing/orders.py", lines=[3, 3], kind="data", basis="implemented",
+                  statement="Orders are kept in a SQLite file.",
+                  relations=[{"type": "contradicts", "key": "intent"}]),
+            claim("intent", path="docs/design.md", lines=[3, 3], kind="data", scope="billing",
+                  basis="documented_intent", statement="The design says orders are kept in PostgreSQL.",
+                  relations=[{"type": "depends_on", "key": "code"}]),
+            claim("a-test", kind="test"),
+        ),
+    )  # fmt: skip
+    # The Archaeologist must say which: a reply that does not is not the reply asked for.
+    without = await calls.discover(database, provider, means, project="shop", run=identity)
+    assert without["state"] == "gave_nothing" and "basis" in without["reason"]
+    assert "Do not report an intention as what is implemented" in provider.requests[0].briefing
+    done = await calls.discover(database, provider, means, project="shop", run=identity)
+    assert done["state"] == "applied" and len(done["receipt"]["recorded"]) == 3
+
+    view = claims.architecture(
+        await claims.read(database, identity), await calls.of_run(database, identity)
+    )
+    billing = view["scopes"]["billing"]
+    assert [each["key"] for each in billing["implemented"]] == ["code"]
+    assert [each["key"] for each in billing["documented_intent"]] == ["intent"]
+    assert [each["key"] for each in billing["not_said"]] == ["old"]
+    assert "a-test" not in json.dumps(view)  # not an architecture kind
+    code, intent, old = (
+        billing["implemented"][0],
+        billing["documented_intent"][0],
+        billing["not_said"][0],
+    )
+    assert intent["disputed"] and code["claim"] in intent["disputed_by"][0]
+    assert (
+        code["citations"][0]["path"] == "billing/orders.py"
+        and intent["citations"][0]["path"] == "docs/design.md"
+    )
+    assert [each["claim"] for each in intent["relations"]] == [
+        code["claim"]
+    ]  # followed by identity
+    assert code["from"] == f"archaeologist (claude claude-sonnet-5-5), call {done['call']}"
+    assert old["from"] == "operator:test" and old["basis"] is None
+    assert [each["state"] for each in view["calls"]] == ["gave_nothing", "applied"]
+    assert (
+        view["calls"][1]["files_supplied"] > 0
+        and view["calls"][1]["left_out"][package.SENSITIVE] == 1
+    )
+
+    # The command, and the revision recorded before a claim could say its basis.
+    file = tmp_path / "placeholder"
+    file.write_text("")
+    shown = with_no_terminal(
+        ["ingest", "architecture", "--run", identity, "--project", "shop"], shell, shop
+    )
+    assert shown.code == 0, shown.printed
+    text = shown.printed
+    assert text.index("-- What the code does") < text.index("-- What a document says is intended")
+    assert text.index("-- What a document says is intended") < text.index("-- Not said whether")
+    assert "Nothing records that it was read" in text and "file(s) were supplied to it" in text
+    assert "disputed by: claim" in text and f"depends_on {code['claim']}" in text
+    as_json = json.loads(
+        with_no_terminal(
+            ["ingest", "architecture", "--run", identity, "--project", "shop", "--json"],
+            shell,
+            shop,
+        ).out
+    )
+    assert as_json["not_covered_by_the_run"]["scopes"] == ["the whole checkout"]
+    after = claims.render(await claims.read(database, identity)).decode()
+    assert (
+        "- About: what the code does" in after
+        and "- About: what a document says is intended" in after
+    )
+    assert after.count("- About:") == 3 - 1 + 1  # the three new claims; the old one says none
+    revisions = (await claims.read(database, identity))["revisions"]
+    from relay.ingest import projections
+
+    assert revisions[0]["digest"] == projections.digest(before)

@@ -49,7 +49,6 @@ PROVIDER = "claude"
 WATCH = 2.0
 # How long recovery waits for a provider it ended to be gone.
 GONE_WITHIN = 10.0
-ARCHITECTURE = ("structure", "dependency", "interface", "data")
 
 
 # A call's state as the accounts of calls read one: a reply recorded is a call that
@@ -122,6 +121,8 @@ _CLAIM = {
         "status": {"type": "string", "enum": list(claims.ASSERTABLE)},
         "confidence": {"type": "string", "enum": list(claims.CONFIDENCE)},
         "confidence_rationale": {"type": "string"},
+        # Said for every claim: what the code does, or what a document says is meant.
+        "basis": {"type": "string", "enum": list(claims.BASES)},
         "evidence": {
             "type": "array",
             "items": {
@@ -150,7 +151,7 @@ _CLAIM = {
         },
     },
     "required": ["key", "kind", "statement", "scope", "status", "confidence",
-                 "confidence_rationale"],
+                 "confidence_rationale", "basis"],
     "additionalProperties": False,
 }  # fmt: skip
 # The reply has nowhere to name a run, a commit or a content identity: Relay binds it to
@@ -203,6 +204,12 @@ def briefing_of(run: dict[str, Any], scopes: tuple[str, ...], made: package.Pack
             "reasoned to it; `unknown` if you cannot tell."
         ),
         "- `confidence` (low, medium or high) and `confidence_rationale`: why.",
+        (
+            "- `basis`: `implemented` if the claim is of what the code does; "
+            "`documented_intent` if it is of what a document, a comment or a name says is "
+            "meant. Where both exist make two claims, one of each, and where they disagree "
+            "relate them with `contradicts`. Do not report an intention as what is implemented."
+        ),
         (
             "- `evidence`: for each citation, the `path` as it is in your working directory, "
             "`lines` as [first, last] counted from 1, a `relationship` (supports, "
@@ -839,4 +846,18 @@ async def of_run(pool: Pool, run: str) -> list[dict[str, Any]]:
                 (uuid.UUID(run),),
             )
         ).fetchall()
-    return [dict(each) for each in rows]
+        left = await (
+            await connection.execute(
+                "SELECT f.call_id, f.reason, count(*) AS n FROM ingest_call_files f "
+                "JOIN ingest_calls c USING (call_id) WHERE c.run_id = %s AND NOT f.given "
+                "GROUP BY f.call_id, f.reason ORDER BY f.reason",
+                (uuid.UUID(run),),
+            )
+        ).fetchall()
+    found = [dict(each) for each in rows]
+    for call in found:
+        # By reason, with how many: what the model itself was told of what it was not given.
+        call["left_out"] = {
+            each["reason"]: each["n"] for each in left if each["call_id"] == call["call_id"]
+        }
+    return found
