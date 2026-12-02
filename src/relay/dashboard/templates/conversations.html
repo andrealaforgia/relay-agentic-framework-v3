@@ -30,6 +30,7 @@
   <p class="note">Asked by {{ each.asked_by }}, {{ each.at }}</p>
   <p>{{ each.text }}</p>
   <p class="note">Why it was asked: {{ each.why }}</p>
+  {% for answer in each.answered or [] %}<p><strong>Answered</strong> ({{ answer.decision }}, {{ answer.source }}): {{ answer.text }}</p>{% else %}<p>Not answered.</p>{% endfor %}
 </article>
 {% endfor %}
 

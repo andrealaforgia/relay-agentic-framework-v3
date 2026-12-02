@@ -1519,16 +1519,49 @@ async def in_full(
         return None
     rounds = await _rounds(connection, exchange_id)
     number_of = {each["round_id"]: each["number"] for each in rounds}
+    # A reply that took effect left an event for its round: that, and not a comparison of
+    # two columns, is what says it did; and when Relay recorded it (S7-S2-1.6).
+    took_effect = {
+        each["round_id"]: each["recorded_at"]
+        for each in await (
+            await connection.execute(
+                "SELECT payload->>'round_id' AS round_id, min(recorded_at) AS recorded_at "
+                "FROM events WHERE project_id = %s AND event_type = 'exchange.replied' "
+                "AND payload->>'exchange_id' = %s GROUP BY 1",
+                (project_id, str(exchange_id)),
+            )
+        ).fetchall()
+    }
     findings = await (
         await connection.execute(
-            "SELECT * FROM exchange_findings WHERE exchange_id = %s ORDER BY raised_at, finding_id",
-            (exchange_id,),
+            # With where each was first raised: for one carried on, the round of the
+            # earlier review, and not the anchor it hangs from here (S7-S2-1.5).
+            "WITH RECURSIVE first AS (SELECT finding_id, finding_id AS origin, inherited_of "
+            "FROM exchange_findings WHERE exchange_id = %s UNION ALL SELECT f.finding_id, "
+            "o.finding_id, o.inherited_of FROM first f JOIN exchange_findings o "
+            "ON o.finding_id = f.inherited_of) "
+            "SELECT x.*, r.number AS first_raised_in FROM exchange_findings x "
+            "JOIN first f ON f.finding_id = x.finding_id AND f.inherited_of IS NULL "
+            "JOIN exchange_findings o ON o.finding_id = f.origin "
+            "JOIN exchange_rounds r ON r.round_id = o.raised_in "
+            "WHERE x.exchange_id = %s ORDER BY x.raised_at, x.finding_id",
+            (exchange_id, exchange_id),
         )
     ).fetchall()
     requests = await (
         await connection.execute(
-            "SELECT * FROM exchange_requests WHERE exchange_id = %s ORDER BY request_id",
-            (exchange_id,),
+            "WITH RECURSIVE first AS (SELECT request_id, request_id AS origin, inherited_of "
+            "FROM exchange_requests WHERE exchange_id = %s UNION ALL SELECT f.request_id, "
+            "o.request_id, o.inherited_of FROM first f JOIN exchange_requests o "
+            "ON o.request_id = f.inherited_of) "
+            "SELECT x.*, r.number AS first_raised_in, a.number AS answered_in_number "
+            "FROM exchange_requests x "
+            "JOIN first f ON f.request_id = x.request_id AND f.inherited_of IS NULL "
+            "JOIN exchange_requests o ON o.request_id = f.origin "
+            "JOIN exchange_rounds r ON r.round_id = o.raised_in "
+            "LEFT JOIN exchange_rounds a ON a.round_id = x.answered_in "
+            "WHERE x.exchange_id = %s ORDER BY x.request_id",
+            (exchange_id, exchange_id),
         )
     ).fetchall()
     return {
@@ -1557,15 +1590,19 @@ async def in_full(
                 "digest": each["digest"],
                 "state": each["state"],
                 "issued_at": each["issued_at"],
-                "replies": _retained(each),
+                "material": each["material"],
+                "replies": _retained(each, took_effect.get(str(each["round_id"]))),
                 "response": each["response"],
             }
+            # Round nought is where what was carried on hangs, and is no round of the
+            # counterpart's (S7-S2-1.5).
             for each in rounds
+            if each["number"] > 0
         ],
         "findings": [
             {
                 "finding": str(each["finding_id"]),
-                "raised_in_round": number_of.get(each["raised_in"]),
+                "raised_in_round": each["first_raised_in"],
                 "carried_on": each["inherited_of"] is not None,
                 "blocking": each["blocking"],
                 "state": each["state"],
@@ -1580,13 +1617,14 @@ async def in_full(
         "requests": [
             {
                 "request": str(each["request_id"]),
-                "raised_in_round": number_of.get(each["raised_in"]),
+                "raised_in_round": each["first_raised_in"],
                 "carried_on": each["inherited_of"] is not None,
                 "asked": each["asked"],
                 # unanswered; answered, and awaiting the counterpart's review; or closed.
                 "state": each["state"],
                 "answer": each["answer"],
-                "answered_in_round": number_of.get(each["answered_in"]),
+                # The round's own number, in whichever review it was answered.
+                "answered_in_round": each["answered_in_number"],
                 "history": list(each["history"] or []),
             }
             for each in requests
@@ -1594,23 +1632,30 @@ async def in_full(
     }
 
 
-def _retained(turn: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _retained(turn: Mapping[str, Any], recorded_at: Any = None) -> list[dict[str, Any]]:
     """The replies a round retains, as its record has them: the one that took effect, if
-    one did, and one kept as late. A single reply stored as both, an acceptance of
-    material that had moved on, is one reply, and took no effect. When a reply arrived is
-    said only where a record gives it, and a round keeps none (S7-3.5)."""
+    one did, and one kept as late. `recorded_at`: when Relay recorded a reply to the round
+    as taking effect, if it did. A reply stored as both columns with no such record is an
+    acceptance of material that had moved on: one reply, and it took no effect. The same
+    words sent again after the round settled are in both columns too, and the first did
+    take effect: the record of that says so (S7-3.5, S7-S2-1.6). A late reply's arrival
+    has no record."""
     reply, late = turn["reply"], turn["late_reply"]
     kept: list[dict[str, Any]] = []
     if reply is not None:
         kept.append(
             {
-                "took_effect": reply != late,
+                "took_effect": recorded_at is not None or late is None or reply != late,
                 "disposition": turn["disposition"] or _disposition(reply),
-                "arrived": "time not recorded",
+                "arrived": (
+                    f"recorded by Relay at {recorded_at.isoformat(timespec='seconds')}"
+                    if recorded_at is not None
+                    else "time not recorded"
+                ),
                 "said": reply,
             }
         )
-    if late is not None and late != reply:
+    if late is not None and (reply is None or late != reply or recorded_at is not None):
         kept.append(
             {
                 "took_effect": False,

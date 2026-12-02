@@ -20,3 +20,4 @@ code { font-size: 0.9em; overflow-wrap: anywhere; }
 main { overflow-x: auto; }
 .evidence { margin: 0; padding-left: 1rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9em; }
+.said { margin: 0.2rem 0 0.2rem 1rem; }

@@ -704,18 +704,56 @@ async def _all(connection: Any, query: str, project_id: str) -> list[dict[str, A
 # --- Conversations (S7-4) -----------------------------------------------------------
 
 
-# Of a counterpart's reply, or the Analyst's response: its disposition and how much it
-# said, and not the reply whole. What it raised is shown as the findings and requests
-# themselves, each with who said it.
+# What was written in a review is shown as written: a reply's verdicts and findings,
+# the Analyst's answers. It is given to a page as plain values only, strings, numbers and
+# the lists and maps of them, each string of bounded length: never an object of another
+# kind, and never more than was said.
+_LONGEST_SAID = 4000
+
+
+def _plain(said: Any, depth: int = 0) -> Any:
+    if isinstance(said, str):
+        return said if len(said) <= _LONGEST_SAID else said[:_LONGEST_SAID] + "…"
+    if isinstance(said, bool | int | float) or said is None:
+        return said
+    if depth >= 4:
+        return "…"
+    if isinstance(said, Mapping):
+        return {str(name): _plain(value, depth + 1) for name, value in said.items()}
+    if isinstance(said, list | tuple):
+        return [_plain(each, depth + 1) for each in said]
+    return str(said)[:_LONGEST_SAID]
+
+
 def _reply_shown(reply: Mapping[str, Any]) -> dict[str, Any]:
     said = reply["said"] if isinstance(reply.get("said"), Mapping) else {}
     return {
         "took_effect": reply["took_effect"],
         "disposition": reply["disposition"],
         "arrived": reply["arrived"],
-        "findings_raised": len(said.get("findings") or []),
-        "verdicts_given": len(said.get("verdicts") or []),
+        # What the counterpart wrote in it: its verdict and reason on each earlier
+        # finding, and what it raised. A late reply's findings are here and nowhere
+        # else, since nothing of a late reply is applied (S7-S2-1.4).
+        "verdicts": _plain(said.get("verdicts") or []),
+        "findings": _plain(said.get("findings") or []),
+        "requests": _plain(said.get("requests") or []),
     }
+
+
+def _reviewed(material: Any) -> list[dict[str, Any]]:
+    """What a round put before the counterpart, of its frozen material: each story with
+    its title, outcome and criteria."""
+    stories = material.get("stories") if isinstance(material, Mapping) else None
+    return [
+        {
+            "story": _plain(each.get("story_id") or each.get("story")),
+            "title": _plain(each.get("title")),
+            "outcome": _plain(each.get("outcome")),
+            "criteria": _plain(each.get("criteria") or {}),
+        }
+        for each in stories or []
+        if isinstance(each, Mapping)
+    ]
 
 
 async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str, Any] | None:
@@ -734,18 +772,33 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
         return None
     decided = await (
         await connection.execute(
-            # What people decided about this review, in order: a waiver, a retry, more
-            # calls allowed, and the decision on its gate.
+            # What people decided about this review, in order: a waiver, a retry and more
+            # calls allowed, each recorded with the review as its subject and who did it;
+            # and the decision on its gate. Not what Relay did of itself, such as putting
+            # another review in its place (S7-S2-1.2).
             "SELECT e.sequence, e.event_type, e.payload, e.recorded_at FROM events e "
-            "WHERE e.project_id = %s AND (e.payload->>'exchange_id' = %s "
+            "WHERE e.project_id = %s AND ((e.event_type IN ('exchange.waive', "
+            "'exchange.retry', 'exchange.extended') AND e.subject_id = %s) "
             "OR (e.event_type LIKE 'gate.%%' AND e.payload->>'gate_id' = %s)) "
             "AND (e.payload ? 'by') ORDER BY e.sequence",
             (project_id, str(identity), whole["gate_id"] or ""),
         )
     ).fetchall()
+    frozen = await (
+        await connection.execute(
+            # What the gate showed of the review when it opened: what a person approved
+            # past, if they did, stays here whatever was disposed of since (S7-S2-1.3).
+            "SELECT manifest->'review'->'outstanding' AS outstanding FROM gates "
+            "WHERE project_id = %s AND gate_id::text = %s",
+            (project_id, whole["gate_id"] or ""),
+        )
+    ).fetchone()
     return {
         "exchange": whole["exchange_id"],
         "feature": whole["feature"],
+        "outstanding_when_the_gate_opened": (
+            None if frozen is None else _plain(frozen["outstanding"] or [])
+        ),
         "state": whole["state"],
         "outcome": {
             "agreed": "agreed: a counterpart reviewed it and accepted what was shown",
@@ -773,8 +826,10 @@ async def review(connection: Any, project_id: str, exchange_id: str) -> dict[str
                 "digest": each["digest"],
                 "state": each["state"],
                 "issued_at": each["issued_at"].isoformat(timespec="seconds"),
+                "reviewed": _reviewed(each["material"]),
                 "replies": [_reply_shown(reply) for reply in each["replies"]],
-                "answered_by_the_analyst": each["response"] is not None,
+                # The Analyst's answer in this round, as written.
+                "the_analyst_responded": _plain(each["response"]),
             }
             for each in whole["rounds"]
         ],
@@ -848,11 +903,17 @@ async def conversations(connection: Any, project_id: str) -> dict[str, Any]:
                 "at": each["asked_at"].isoformat(timespec="seconds"),
                 "text": each["text"],
                 "why": each["why"],
+                # Its own answer, by the link the decision keeps to it: two questions of
+                # one story are each beside their own (S7-S2-1.7).
+                "answered": each["answered"],
             }
             for each in await _all(
                 connection,
-                "SELECT question_id, feature_id, scope_story, asked_by, state, asked_at, text, "
-                "why FROM questions WHERE project_id = %s ORDER BY asked_at",
+                "SELECT q.question_id, q.feature_id, q.scope_story, q.asked_by, q.state, "
+                "q.asked_at, q.text, q.why, (SELECT json_agg(json_build_object('decision', "
+                "d.feature_id || '/D' || d.number, 'source', d.source, 'text', d.text) "
+                "ORDER BY d.number) FROM decisions d WHERE d.question_id = q.question_id) "
+                "AS answered FROM questions q WHERE q.project_id = %s ORDER BY q.asked_at",
                 project_id,
             )
         ],
@@ -891,6 +952,19 @@ async def conversations(connection: Any, project_id: str) -> dict[str, Any]:
     }
 
 
+_TURN_NOW = (
+    "CASE WHEN t.state = 'intended' AND t.gives_up_at IS NOT NULL "
+    "AND t.gives_up_at < clock_timestamp() THEN 'uncertain' ELSE t.state END"
+)
+# Why a turn has no reply, in words of Relay's own.
+_WHY_NOTHING = {
+    "intended": "the call is still being made",
+    "errored": "the call ended in an error; `relay session` said why when it happened",
+    "uncertain": "nobody knows how the call ended",
+    "not_started": "the call was never started",
+}
+
+
 async def session(connection: Any, project_id: str, conversation_id: str) -> dict[str, Any] | None:
     """A session of this project's: what the person said and what the Interpreter
     replied, turn by turn. The provider's session identifier and its raw report are not
@@ -903,7 +977,10 @@ async def session(connection: Any, project_id: str, conversation_id: str) -> dic
         return None
     turns = await (
         await connection.execute(
-            "SELECT t.number, t.said, t.reply, t.state, t.reason, t.model, t.started_at "
+            # As it stands now: a turn left open past its deadline is one nobody knows the
+            # end of, here as in the usage page (S7-S2-1.8). Why a turn gave nothing is
+            # not read: a diagnostic may name a provider's sessions (S7-S2-1.1).
+            f"SELECT t.number, t.said, t.reply, {_TURN_NOW} AS state, t.model, t.started_at "
             "FROM conversation_turns t JOIN conversations c USING (conversation_id) "
             "WHERE c.project_id = %s AND c.conversation_id = %s ORDER BY t.number",
             (project_id, identity),
@@ -926,7 +1003,7 @@ async def session(connection: Any, project_id: str, conversation_id: str) -> dic
                 "you_said": each["said"],
                 "the_interpreter_replied": each["reply"],
                 "state": each["state"],
-                "why": each["reason"],
+                "why": _WHY_NOTHING.get(each["state"]),
                 "model_asked_for": each["model"],
             }
             for each in turns
@@ -948,7 +1025,8 @@ async def usage(connection: Any, project_id: str) -> dict[str, Any]:
 
     calls = await (
         await connection.execute(
-            "SELECT v.role, v.state, v.usage, v.provider_cost_usd, v.estimated_cost_usd, "
+            "SELECT v.invocation_id::text AS call, v.role, v.state, v.usage, "
+            "v.provider_cost_usd, v.estimated_cost_usd, "
             "v.price_table, v.provider, v.model, v.envelope->'modelUsage' AS billed_by_model, "
             "a.feature_id, a.story_id FROM invocations v JOIN assignments a USING (assignment_id) "
             "WHERE a.project_id = %s ORDER BY v.started_at",
@@ -957,7 +1035,8 @@ async def usage(connection: Any, project_id: str) -> dict[str, Any]:
     ).fetchall()
     turns = await (
         await connection.execute(
-            f"SELECT role, {STATE_NOW} AS state, usage, provider_cost_usd, estimated_cost_usd, "
+            f"SELECT turn_id::text AS call, role, {STATE_NOW} AS state, usage, "
+            "provider_cost_usd, estimated_cost_usd, "
             "price_table, 'claude' AS provider, model, envelope->'modelUsage' AS billed_by_model, "
             "NULL AS feature_id, NULL AS story_id FROM conversation_turns WHERE project_id = %s "
             "ORDER BY started_at",
@@ -965,6 +1044,15 @@ async def usage(connection: Any, project_id: str) -> dict[str, Any]:
         )
     ).fetchall()
     return usage_of(project_id, list(calls), list(turns))
+
+
+def _billed(call: Mapping[str, Any]) -> set[str]:
+    """The models a call's report says it was billed under."""
+    return {
+        str(line["model"])
+        for line in call["usage"] or ()
+        if isinstance(line, Mapping) and line.get("model")
+    }
 
 
 def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, Any]:
@@ -977,11 +1065,11 @@ def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, A
         account = {**account_of(of), "cost_call_by_call": _by_the_budgets_rule(of)}
         # As `relay costs` words it: every figure said to be observed, estimated or
         # unknown, in the same words in both places.
+        # Without that text's first line, which names a project or a feature: what each
+        # of these is of is said by the heading it is under (S7-S2-1.10).
+        said = account_text({**account, "project": project_id, "feature": None})
         account["as_relay_costs_says_it"] = "\n".join(
-            [
-                account_text({**account, "project": project_id, "feature": None}),
-                *cost_text(account["cost_call_by_call"]),
-            ]
+            [*said.split("\n")[1:], *cost_text(account["cost_call_by_call"])]
         )
         return account
 
@@ -1017,4 +1105,27 @@ def usage_of(project_id: str, calls: list[Any], turns: list[Any]) -> dict[str, A
         ],
         # Every call asked one model of one provider: these add up to the whole.
         "by_model_asked_for": {name: part(of) for name, of in sorted(requested.items())},
+        # Each provider's calls, with what is known of their cost and how many have none.
+        "by_provider": {
+            name: part([each for each in everything if each["provider"] == name])
+            for name in sorted({each["provider"] for each in everything})
+        },
+        # A charge the provider gave for a whole call that it billed under more than one
+        # model, and did not divide between them: it stays with the call (S7-2.7).
+        "charges_not_divided_between_models": [
+            {
+                "call": each.get("call"),
+                "role": each["role"],
+                "asked_for": f"{each['provider']} / {each['model']}",
+                "billed_under": sorted(_billed(each)),
+                "charge_usd": str(each["provider_cost_usd"]),
+            }
+            for each in everything
+            if each["provider_cost_usd"] is not None
+            and len(_billed(each)) > 1
+            and not any(
+                isinstance(line, Mapping) and line.get("provider_cost_usd") is not None
+                for line in each["usage"] or ()
+            )
+        ],
     }

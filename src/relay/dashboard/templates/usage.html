@@ -26,6 +26,20 @@
 <h2>Of the project and of no feature: sessions with the Interpreter</h2>
 <pre>{{ usage.of_the_project_and_no_feature.as_relay_costs_says_it }}</pre>
 
+<h2>By provider</h2>
+{% for name, account in usage.by_provider.items() %}
+<h3>{{ name }}</h3>
+<pre>{{ account.as_relay_costs_says_it }}</pre>
+{% endfor %}
+
+<h2>Charges a provider did not divide between the models it billed</h2>
+{% if not usage.charges_not_divided_between_models %}<p>None.</p>{% endif %}
+<ul>
+{% for each in usage.charges_not_divided_between_models %}
+  <li>{{ each.charge_usd }} US dollars at API prices for one call by the {{ each.role }}, asked of {{ each.asked_for }} and billed under {{ each.billed_under | join(" and ") }}: not allocated between them. Call <code>{{ each.call }}</code>.</li>
+{% endfor %}
+</ul>
+
 <h2>By the model each call asked for</h2>
 <p class="note">Which model a call asked for, not which it was billed under: the provider may bill a call under other models, shown in each account above as "by model".</p>
 {% for name, account in usage.by_model_asked_for.items() %}

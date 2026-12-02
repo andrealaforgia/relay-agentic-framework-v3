@@ -120,3 +120,33 @@ def test_scenario_12_usage_is_separated_and_its_parts_add_up_to_the_whole() -> N
     assert s1["input_tokens"] == 170
     assert "Neither is a bill" in shown["said"] and "API prices" in shown["said"]
     assert "not something Relay can know" in shown["said"]
+
+
+def test_a_charge_not_divided_is_shown_against_its_call_and_each_part_is_labelled_by_its_heading() -> (
+    None
+):
+    """S7-2.7, S7-S2-1.9, S7-S2-1.10."""
+    shown = usage_of(
+        "vat", [{**each, "call": f"call-{number}"} for number, each in enumerate(CALLS)], []
+    )
+
+    [undivided] = shown["charges_not_divided_between_models"]
+    assert undivided == {
+        "call": "call-2",
+        "role": "qa",
+        "asked_for": "claude / claude-sonnet-5-5",
+        "billed_under": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+        "charge_usd": "0.05",
+    }
+    providers = shown["by_provider"]
+    assert providers["claude"]["cost_call_by_call"]["cost_usd_known"] == "0.09"
+    assert providers["codex"]["cost_call_by_call"] == {
+        **providers["codex"]["cost_call_by_call"],
+        "cost_usd_known": "0",
+        "calls_of_unknown_cost": 1,
+    }
+    # No block says it is of the project: its heading says what it is of.
+    [feature] = shown["features"]
+    for part in (shown["whole"], feature["whole"], *feature["stories"], *providers.values()):
+        assert "as known now" not in part["as_relay_costs_says_it"]
+        assert part["as_relay_costs_says_it"].lstrip().startswith("calls made")
