@@ -22,7 +22,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.ingest import behaviours, git, inventory, projections, questions
+from relay.ingest import behaviours, git, inventory, projections, questions, reviews
 from relay.ingest.runs import BoundaryRefused, Conflict, Refused, _lock
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -793,6 +793,7 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
     )
     found.update(await behaviours.read(connection, run))
     found.update(await questions.read(connection, run))
+    found.update(await reviews.read(connection, run))
     return found
 
 
@@ -1053,6 +1054,8 @@ def render(found: dict[str, Any]) -> bytes:
     text += behaviours.section(found, claims)
     # And its questions, only where it has any.
     text += questions.section(found)
+    # And its reviews.
+    text += reviews.section(found)
     if found["refusals"]:
         text += ["## Refused", "", "Claims that were handed in and not recorded, and why.", ""]
         text += [

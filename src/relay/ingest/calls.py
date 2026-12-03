@@ -51,12 +51,17 @@ UNSTORABLE = "could_not_be_stored"
 ROLE = "archaeologist"
 STAGE = "architecture"
 BEHAVIOUR = "behaviour"
+REVIEW = "review"
+# The most a review's request may be, in the bytes its adapter writes: the reviewer's own
+# instructions, the separator and the briefing, encoded (I-6-R3.5).
+REVIEW_LIMIT = 512 * 1024
 # A stage of ingestion that calls a model: who is asked, and the schema its reply is
 # asked under, which is recorded with the call. A reply is applied by what its call
 # recorded, whatever stage a later command was asked for (I-4.7).
 STAGES = {
     STAGE: ("archaeologist", "architecture/1"),
     BEHAVIOUR: ("behaviour-archaeologist", "behaviour/1"),
+    REVIEW: ("counterpart-reviewer", "review/1"),
 }
 PROVIDER = "claude"
 # How often a caller looks to see that the call is still its own.
@@ -127,6 +132,8 @@ class Means:
     runtime_now: Callable[[], Mapping[str, str]] | None = None
     # Which stage this is the means of: the definition and profile are that stage's role's.
     stage: str = STAGE
+    # Whose client is launched: what the project's source must be approved for (D-34).
+    provider: str = PROVIDER
 
 
 _CLAIM = {
@@ -227,7 +234,64 @@ BEHAVIOUR_SCHEMA: dict[str, Any] = {
     "required": ["claims", "behaviours"],
     "additionalProperties": False,
 }
-SCHEMAS = {"architecture/1": SCHEMA, "behaviour/1": BEHAVIOUR_SCHEMA}
+# A reviewer's reply: one verdict a claim, by the claim's identity. Counterevidence is
+# cited into what the round supplied, and is checked there.
+REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": "string"},
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["accept", "challenge", "request_information", "maintain"],
+                    },
+                    "statement": {"type": "string"},
+                    "counterevidence": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "lines": {"type": "array", "items": {"type": "integer"}},
+                            },
+                            "required": ["path", "lines"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "investigation": {"type": "string"},
+                    "resolution": {"type": "string"},
+                },
+                "required": ["claim", "verdict", "statement", "counterevidence",
+                             "investigation", "resolution"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}  # fmt: skip
+SCHEMAS = {"architecture/1": SCHEMA, "behaviour/1": BEHAVIOUR_SCHEMA, "review/1": REVIEW_SCHEMA}
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """What a call is to be given, made by its caller and not from the run's scopes: a
+    review's evidence, which goes in the briefing. `made` is what is recorded as given,
+    file by file; nothing of it is written to the working directory."""
+
+    made: package.Package
+    briefing: str
+
+
+def as_written(definition: AgentDefinition, briefing: str) -> bytes:
+    """The bytes an adapter writes of a request: the role's own instructions, the
+    separator and the briefing. A review's limit is on these (I-6-R3.5)."""
+    return f"{definition.prompt.rstrip()}\n\n---\n\n{briefing}".encode()
+
 
 _FOR_BEHAVIOUR = [
     "",
@@ -383,6 +447,16 @@ def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
     that holds a character that cannot be stored is kept as a mark of itself: its key,
     as far as that can be written, and that it could not be kept. It is refused when
     the reply is judged, and its siblings are judged on their own (I-3-B1.6)."""
+    if "verdicts" in reply:
+        # A reviewer's reply: each verdict as it can be stored, or a mark of itself.
+        return {
+            "verdicts": [
+                each
+                if claims._can_store(each)
+                else {"claim": claims._storable(str(each.get("claim", ""))), UNSTORABLE: True}
+                for each in reply["verdicts"]
+            ]
+        }
     kept = []
     for claim in reply["claims"]:
         if claims._can_store(claim):
@@ -752,6 +826,8 @@ async def discover(
     scopes: tuple[str, ...] = (),
     dry_run: bool = False,
     hold: Callable[[str], Awaitable[None]] | None = None,
+    prepared: Prepared | None = None,
+    admitted: Callable[[uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Make one call of the means' stage on a run, and apply what it returns. Or, with
     `dry_run`, say what would be given and to whom: nothing is written, recovered,
@@ -768,7 +844,7 @@ async def discover(
     recovered = None
     if not dry_run:
         finished, recovered = await resume(pool, project, means.packages, found["run_id"])
-        if finished is not None:
+        if finished is not None and prepared is None:
             return finished
     run_id = str(found["run_id"])
     selectors = {_selector(each) for each in scopes}
@@ -776,11 +852,11 @@ async def discover(
     # (I-3-B3.10).
     asked = () if "." in selectors else tuple(sorted(selectors))
     async with pool.connection() as connection:
-        approval = await approvals.latest(connection, project, PROVIDER)
+        approval = await approvals.latest(connection, project, means.provider)
         if approval is None or not approval["in_force"]:
             raise NeedsDecision(
-                f"the source of {project} is not approved to be given to {PROVIDER}: "
-                f"`relay ingest allow {PROVIDER}` is the Product Owner's to give"
+                f"the source of {project} is not approved to be given to {means.provider}: "
+                f"`relay ingest allow {means.provider}` is the Product Owner's to give"
             )
         if not policy_stated(means.runtime.get("remote_policy")):
             raise NotBounded(
@@ -790,9 +866,13 @@ async def discover(
         await _headroom(connection, found)
         if found["forgotten_at"] is not None and found["include_dirty"]:
             raise Refused(f"run {run_id} was forgotten: the bytes it kept are gone")
-        made = await package.assemble(
-            connection, found, scopes=asked,
-            with_uncommitted=approval["with_uncommitted"], secrets=means.secrets,
+        made = (
+            prepared.made
+            if prepared is not None
+            else await package.assemble(
+                connection, found, scopes=asked,
+                with_uncommitted=approval["with_uncommitted"], secrets=means.secrets,
+            )
         )  # fmt: skip
     call = uuid.uuid7()
     tree, _ = package.place_of(means.packages, str(call))
@@ -809,12 +889,17 @@ async def discover(
             + (f" in {', '.join(asked)}" if asked else "")
             + ": " + "; ".join(f"{count} {why}" for why, count in made.counts().items())
         )  # fmt: skip
-    briefing = briefing_of(found, made, means.stage)
-    if len(briefing.encode()) > package.BRIEFING:
-        raise Refused("the briefing would be larger than Relay sends")
+    if prepared is not None:
+        briefing = prepared.briefing
+        if len(as_written(means.definition, briefing)) > REVIEW_LIMIT:
+            raise Refused(f"the review's request would be larger than {REVIEW_LIMIT} bytes")
+    else:
+        briefing = briefing_of(found, made, means.stage)
+        if len(briefing.encode()) > package.BRIEFING:
+            raise Refused("the briefing would be larger than Relay sends")
     plan = {
         "run": run_id,
-        "provider": PROVIDER,
+        "provider": means.provider,
         "model": means.model,
         "approval_revision": approval["revision"],
         "uncommitted_source": approval["with_uncommitted"],
@@ -839,9 +924,16 @@ async def discover(
             await _admit(
                 pool, means, found, approval, made, briefing, asked, bounds, boundary, call, token
             )
+            if admitted is not None:
+                # The call exists and nothing is launched yet: its caller binds it to
+                # whatever owes its reply.
+                await admitted(call)
             outcome = await _carry_out(
-                pool, provider, means, found, made, briefing, bounds, call, token, owning, at
-            )
+                pool, provider, means, found,
+                # A review's evidence is in its briefing: its working directory is empty.
+                package.Package() if prepared is not None else made,
+                briefing, bounds, call, token, owning, at,
+            )  # fmt: skip
         finally:
             with contextlib.suppress(Exception):
                 await owning.execute(
@@ -880,12 +972,12 @@ async def _admit(
             raise Refused(
                 f"run {run['run_id']} changed while its package was assembled: run it again"
             )
-        stands = await approvals.latest(connection, project, PROVIDER, lock=True)
+        stands = await approvals.latest(connection, project, means.provider, lock=True)
         if stands is None or not stands["in_force"] or stands["revision"] != approval["revision"]:
             # The package was decided by one revision. Another, wider or narrower, is
             # not what it was assembled under (I-3-R2.1).
             raise NeedsDecision(
-                f"the approval of {PROVIDER} for the source of {project} changed or ended "
+                f"the approval of {means.provider} for the source of {project} changed or ended "
                 "while the package was assembled: nothing was sent. Run it again"
             )
         policy = await means.stated(connection)
@@ -938,7 +1030,7 @@ async def _admit(
             "clock_timestamp() + make_interval(secs => %s))",
             (
                 call, run["run_id"], project, means.stage, STAGES[means.stage][0], token,
-                Jsonb(list(asked)), PROVIDER,
+                Jsonb(list(asked)), means.provider,
                 means.model,
                 Jsonb({"name": means.definition.name, "sha256": means.definition.sha256,
                        "effective_agent_sha256": effective_agent_sha256(means.definition, bounds.tools)}),
@@ -964,7 +1056,7 @@ async def _admit(
         await append_event(
             connection, project, "ingest.call_intended", subject_id=str(run["run_id"]),
             payload={"call": str(call), "run": str(run["run_id"]), "stage": means.stage,
-                     "provider": PROVIDER, "model": means.model, "package": made.digest,
+                     "provider": means.provider, "model": means.model, "package": made.digest,
                      "files": len(made.files), "approval_revision": approval["revision"]},
         )  # fmt: skip
 
@@ -1054,6 +1146,9 @@ async def _carry_out(
     caller's."""
     written: package.Written | None = None
     noting: list[asyncio.Task[None]] = []
+    # That a provider was launched, noted in the instant it is and before anything that
+    # can fail: whatever becomes of writing it down, the account says it (I-6-R3.4).
+    seen: list[int] = []
     try:
         if not await _mine(owning, pool, call, token):
             return {
@@ -1098,6 +1193,7 @@ async def _carry_out(
             # the package, before anything is awaited or asked of the system: a caller
             # that dies before its database hears still leaves what lets a later
             # command end its provider (I-3-R3.2, I-3-B1.3). Then the database is told.
+            seen.append(group)
             noted = repr(time.time())
             assert written is not None
             written.note(json.dumps({"process_group": group, "process_started": noted,
@@ -1131,15 +1227,15 @@ async def _carry_out(
                     # Only if a provider was in fact launched with the package: the
                     # adapter asks the client what it is first, and may be cut short
                     # there (I-3-B3.4).
-                    "launched": bool(noting),
+                    "launched": bool(seen),
                     "reason": "ownership of the call was lost while it ran",
                 }
         try:
             result = calling.result()
         except Exception as raised:  # noqa: BLE001 - whatever it was, nobody knows how the call ended
             why = f"the provider could not be asked, or its answer could not be had: {raised!r}"
-            await _end(pool, means, call, token, "uncertain", reason=why, launched=bool(noting))
-            return {"state": "uncertain", "reason": why, "launched": bool(noting)}
+            await _end(pool, means, call, token, "uncertain", reason=why, launched=bool(seen))
+            return {"state": "uncertain", "reason": why, "launched": bool(seen)}
         for each in noting:
             with contextlib.suppress(Exception):
                 await each
@@ -1160,7 +1256,7 @@ async def _carry_out(
         else:
             state, reason = "gave_nothing", result.unusable or result.reason or result.outcome.value
         kept = _reply_to_keep(reply) if state == "returned" and reply is not None else None
-        was_launched = bool(noting) or result.outcome is not Outcome.NOT_STARTED
+        was_launched = bool(seen) or result.outcome is not Outcome.NOT_STARTED
         if not await _end(
             pool, means, call, token, state, reason=reason, result=result, reply=kept,
             launched=was_launched,
@@ -1198,6 +1294,21 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             )
         ).fetchone()
         assert row is not None
+        if row["reply_schema"] == "review/1":
+            # A reviewer's reply settles its round, if its attempt is the one owed: its
+            # own handler, done once however many finishers race for it (I-6.4).
+            from relay.ingest import reviews  # it imports this module
+
+            if row["state"] in ("applied", "unusable"):
+                return {"state": row["state"], "reason": row["reason"],
+                        "receipt": await reviews.receipt_of(connection, call)}  # fmt: skip
+            if row["state"] != "returned":
+                raise Refused(f"call {call} is {row['state']}: it has no reply to apply")
+            settled = await reviews.settle(connection, found, dict(row))
+            await connection.execute(
+                "UPDATE ingest_calls SET state = 'applied' WHERE call_id = %s", (call,)
+            )
+            return {"state": "applied", "reason": None, "receipt": settled}
         if row["state"] in ("applied", "unusable"):
             receipt = None
             if row["proposal_id"] is not None:

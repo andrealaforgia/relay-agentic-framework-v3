@@ -141,4 +141,5 @@ def test_the_roles_default_to_the_definitions_the_specification_names() -> None:
         # The ingest brief's System Archaeologist, by an existing definition (D-33).
         "archaeologist": "alf-system-explorer",
         "behaviour-archaeologist": "alf-atdd-developer",
+        "counterpart-reviewer": "alf-problem-analyzer",
     }

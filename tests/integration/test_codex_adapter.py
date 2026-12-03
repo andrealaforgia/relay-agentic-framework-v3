@@ -447,3 +447,33 @@ def test_the_real_failed_turn_is_not_throttled() -> None:
     read = read_codex((FIXTURES / "real-0.167.1-turn-failed.jsonl").read_text().splitlines())
 
     assert not throttled(read.as_ended().terminal_reason)
+
+
+async def test_a_launch_callback_that_raises_leaves_no_client_running(codex: Codex) -> None:
+    """I-6-R2.5: the callback is inside the lifetime that ends the process."""
+    import os
+    import time
+
+    codex.script({"when": "anything", "reply": REPLY, "linger": 30})
+    launched: list[int] = []
+
+    class CannotNote(Exception):
+        pass
+
+    def on_start(group: int) -> None:
+        launched.append(group)
+        raise CannotNote
+
+    with pytest.raises(CannotNote):
+        await codex.adapter.invoke(codex.request("anything"), on_start=on_start)
+
+    [group] = launched
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)  # noqa: ASYNC251
+    with pytest.raises(ProcessLookupError):
+        os.killpg(group, 0)

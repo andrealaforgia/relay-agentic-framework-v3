@@ -33,6 +33,8 @@ ROLE_TOOLS: dict[str, tuple[str, ...]] = {
     "archaeologist": _READS,
     # And its Behaviour Archaeologist, in the same bounds.
     "behaviour-archaeologist": _READS,
+    # A reviewer of claims: its evidence is in what it is told, and its directory empty.
+    "counterpart-reviewer": _READS,
     # The only role that changes files and runs anything.
     "builder": (*_READS, "Edit", "Write", "Bash"),
 }

@@ -402,10 +402,12 @@ class CodexAdapter:
                         Outcome.NOT_STARTED, reason=f"could not be launched: {failure}"
                     )
                 group = process.pid
-                if on_start is not None:
-                    on_start(group)
                 read, reason, result = Read(), "", None
                 try:
+                    # Inside the lifetime that ends the process however this is left: a
+                    # callback that raises leaves no client running (I-6-R2.5).
+                    if on_start is not None:
+                        on_start(group)
                     try:
                         async with asyncio.timeout(request.timeout):
                             assert process.stdin is not None and process.stdout is not None

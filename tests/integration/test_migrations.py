@@ -111,6 +111,7 @@ SHIPPED = {
     "0063_ingest_claims_rendered_anew.sql": "498066b7be78a0536da36eaee7c7d76999e9b114e46676d359ec4d1c97cb20cc",
     "0064_ingest_verification.sql": "1cbf34c40e46ee0545a1f2f6931dc4dc3a55cde3f335914bcc000f3ae038ebdb",
     "0065_ingest_questions.sql": "7ec457f26765202929dfaca5117d9a329f74021509d260a94ef5c2912fc20920",
+    "0066_ingest_reviews.sql": "57d429aae9df33f052adaef927bd09e333bd038cf6e371eb8fc6936550ab8861",
 }
 
 

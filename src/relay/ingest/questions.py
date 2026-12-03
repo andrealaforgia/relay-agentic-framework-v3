@@ -269,6 +269,14 @@ async def answer(
                  "revision": made["revision"], "kind": kind, "by": by,
                  "intended_claim": None if chosen is None else str(chosen)},
     )  # fmt: skip
+    if row["subject_kind"] in ("challenge", "request") and kind == "answered":
+        # An escalation, answered: the item says so. It is not a reviewer's acceptance,
+        # and no verdict is changed by it (I-6-R2.6).
+        await connection.execute(
+            "UPDATE ingest_review_items SET state = 'answered by the Product Owner' "
+            "WHERE question_id = %s AND state = 'escalated'",
+            (identity,),
+        )
     # What readers see has changed: versioned here, in the deciding transaction (I-6.8).
     await claims._revise(
         connection, found["run_id"], found["claims_revision"] + 1, "decision", None,

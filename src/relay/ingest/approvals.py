@@ -15,8 +15,8 @@ from typing import Any
 from relay.persistence.database import Connection
 from relay.persistence.ledger import append_event
 
-# The providers an ingestion call can use. In this slice, one.
-PROVIDERS = ("claude",)
+# The providers an ingestion call can use: Claude, and Codex as a reviewer (I-6).
+PROVIDERS = ("claude", "codex")
 DEFAULT_DAYS = 30
 LONGEST_DAYS = 365
 MOST_CALLS = 10_000

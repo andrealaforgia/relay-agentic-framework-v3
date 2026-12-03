@@ -1,0 +1,609 @@
+"""Ingest, slice I-6: reviews of claims by a counterpart, on stand-in providers. No real
+Codex or Claude call is made here (D-20)."""
+
+# ruff: noqa: F811 - the fixtures of the call tests are used here, by their names
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from psycopg_pool import AsyncConnectionPool
+
+from relay.ingest import approvals, calls, claims, questions, reviews, runs
+from relay.persistence.ledger import read_events
+from relay.providers.claude import Outcome, ProviderResult
+from relay.providers.stream import Terminal
+from tests.integration.test_ingest import count
+from tests.integration.test_ingest_calls import (  # noqa: F401 - fixtures
+    StandIn,
+    a_run,
+    call_rows,
+    claim,
+    means,
+    replying,
+    shop,
+)
+
+CODE, TEST = "billing/vat.py", "billing/tests/test_vat.py"
+
+
+def saying(*verdicts: dict[str, Any]) -> ProviderResult:
+    return ProviderResult(
+        Outcome.RETURNED,
+        Terminal({
+            "type": "result", "subtype": "success", "is_error": False,
+            "structured_output": {"verdicts": list(verdicts)}, "total_cost_usd": 0.01,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 10, "outputTokens": 5, "costUSD": 0.01}},
+        }),
+    )  # fmt: skip
+
+
+def verdict(
+    of: str, what: str = "accept", statement: str = "", *cited: tuple[str, int, int], **more: str
+) -> dict[str, Any]:
+    return {"claim": of, "verdict": what, "statement": statement,
+            "counterevidence": [{"path": path, "lines": [first, last]} for path, first, last in cited],
+            "investigation": more.get("investigation", ""), "resolution": more.get("resolution", "")}  # fmt: skip
+
+
+class World:
+    def __init__(self, database: AsyncConnectionPool, identity: str, means: calls.Means) -> None:
+        self.database, self.identity, self.means = database, identity, means
+        self.codex, self.claude = StandIn(), StandIn()
+
+    def reviewers(self, **unavailable: str) -> dict[str, reviews.Reviewer | str]:
+        made: dict[str, reviews.Reviewer | str] = {
+            "codex": reviews.Reviewer(
+                self.codex, replace(self.means, stage=calls.REVIEW, provider="codex")
+            ),
+            "claude": reviews.Reviewer(
+                self.claude, replace(self.means, stage=calls.REVIEW, provider="claude")
+            ),
+        }
+        made.update(unavailable)
+        return made
+
+    async def allow(
+        self, *providers: str, uncommitted: bool = False, calls_allowed: int = 20
+    ) -> None:
+        async with self.database.connection() as connection, connection.transaction():
+            for provider in providers:
+                await approvals.allow(
+                    connection, "shop", provider, 30, uncommitted, "product-owner"
+                )
+            await approvals.set_limit(
+                connection, "shop", self.identity, str(calls_allowed), "keep", "product-owner"
+            )
+
+    async def authored(self, *given: dict[str, Any]) -> dict[str, str]:
+        """Claims from an architecture call by Claude: text a model wrote, of files it was given."""
+        done = await calls.discover(
+            self.database, StandIn(replying(*given)), self.means, project="shop", run=self.identity
+        )
+        assert done["state"] == "applied", done
+        return {each["key"]: each["claim"] for each in done["receipt"]["recorded"]}
+
+    async def start(self, *named: str, **more: Any) -> dict[str, Any]:
+        return await reviews.start(
+            self.database, more.pop("reviewers", self.reviewers()), project="shop", run=self.identity,
+            named=list(named), **more,
+        )  # fmt: skip
+
+    async def again(self, review: str, **more: Any) -> dict[str, Any]:
+        return await reviews.again(
+            self.database,
+            more.pop("reviewers", self.reviewers()),
+            project="shop",
+            review=review,
+            **more,
+        )
+
+    async def found(self) -> dict[str, Any]:
+        return await claims.read(self.database, self.identity)
+
+    async def standing(self, claim_id: str) -> dict[str, Any]:
+        return reviews.standing(await self.found())[claim_id][-1]
+
+    async def respond(
+        self, review: str, *responses: dict[str, Any], send_to: tuple[str, ...] = ("codex",)
+    ) -> dict[str, Any]:
+        data = json.dumps(
+            {"schema": "relay.ingest.response/1", "review": review, "responses": list(responses)}
+        ).encode()
+        run_record = await runs.read(self.database, self.identity)
+        assert run_record is not None
+        async with self.database.connection() as connection, connection.transaction():
+            row = await (
+                await connection.execute(
+                    "SELECT * FROM ingest_reviews WHERE review_id::text = %s", (review,)
+                )
+            ).fetchone()
+            assert row is not None
+            return await reviews.respond(
+                connection, run_record, dict(row), data, "operator", list(send_to)
+            )
+
+
+@pytest.fixture
+async def world(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> World:
+    made = World(database, await a_run(database, shell, shop), means)
+    await made.allow("claude", "codex")
+    return made
+
+
+async def test_a_counterpart_is_given_the_claims_and_their_evidence_and_can_challenge(
+    world: World,
+) -> None:
+    """AC-05: Codex receives the primary evidence, in what it is told and with an empty
+    directory; its challenge is recorded with counterevidence that was checked; and the
+    claim is not accepted by a reviewer while that stands."""
+    by_key = await world.authored(
+        claim("sound", CODE, [1, 2]), claim("doubtful", CODE, [2, 2], confidence_rationale="zq-rationale"),
+        claim("unanswered", TEST, [1, 1]), claim("twice", TEST, [1, 1]), claim("uncited", None, status="unknown"),
+        claim("badly-challenged", CODE, [1, 1]),
+    )  # fmt: skip
+    world.codex.results.append(saying(
+        verdict(by_key["sound"]),
+        verdict(by_key["doubtful"].upper(), "challenge", "It multiplies, and the claim says it adds.",
+                (CODE, 2, 2), investigation="Read the function.", resolution="State what it returns."),
+        verdict(by_key["twice"]), verdict(by_key["twice"], "request_information", "Which test?"),
+        verdict(by_key["badly-challenged"], "challenge", "No.", ("nowhere.py", 1, 1),
+                investigation="x", resolution="y"),
+        verdict("00000000-0000-7000-8000-000000000000"),
+    ))  # fmt: skip
+    review = await world.start()
+
+    # What the reviewer was told, and that it was given no files.
+    [request] = world.codex.requests
+    assert world.codex.saw == [{}] and world.claude.requests == []
+    assert (
+        "2:     return net * 1.2" in request.briefing
+        and f"CLAIM {by_key['sound']}" in request.briefing
+    )
+    assert "A claim called doubtful." in request.briefing and f'FILE "{CODE}"' in request.briefing
+    for withheld in ("zq-rationale", "supported", "confidence", "archaeologist", by_key["uncited"]):
+        assert withheld not in request.briefing, withheld
+    assert request.schema is calls.REVIEW_SCHEMA
+    rows = await call_rows(world.database)
+    assert (rows[-1]["stage"], rows[-1]["provider"], rows[-1]["role"]) == (
+        "review",
+        "codex",
+        "counterpart-reviewer",
+    )
+    assert rows[-1]["state"] == "applied" and rows[-1]["reply_schema"] == "review/1"
+
+    assert (review["state"], review["rounds_settled"], review["limit_of_rounds"]) == ("open", 1, 2)
+    [made] = review["attempts"]
+    assert (made["reviewer"], made["settled"], made["owed"], made["claims_sent"]) == (
+        "codex",
+        True,
+        False,
+        5,
+    )
+    assert made["not_sent"] == [{"claim": by_key["uncited"],
+                                 "reason": "has no citation: there is no primary evidence to review it against"}]  # fmt: skip
+    standing = {each["claim"]: each for each in review["claims"]}
+    assert standing[by_key["sound"]]["standing"] == "accepted by a reviewer"
+    assert standing[by_key["sound"]]["by"] == "another provider (codex)"
+    assert standing[by_key["doubtful"]]["standing"] == "challenged"
+    [item] = standing[by_key["doubtful"]]["items"]
+    assert (item["kind"], item["state"], item["what_would_resolve_it"]) == (
+        "challenge",
+        "open",
+        "State what it returns.",
+    )
+    assert item["counterevidence"][0]["path"] == CODE and item["counterevidence"][0]["lines"] == [
+        2,
+        2,
+    ]
+    assert standing[by_key["unanswered"]]["standing"] == "not reviewed: no verdict given"
+    assert (
+        standing[by_key["twice"]]["standing"] == "not reviewed: two verdicts given: neither taken"
+    )
+    assert standing[by_key["badly-challenged"]]["standing"].startswith(
+        "not reviewed: refused: a challenge cites"
+    )
+    assert standing[by_key["uncited"]]["standing"].startswith("not reviewed: it has no citation")
+    # Nothing of any claim changed, and what readers see is versioned by the review.
+    found = await world.found()
+    assert {each["asserted_status"] for each in found["claims"]} == {"supported", "unknown"}
+    assert found["revisions"][-1]["cause"] == "review"
+    markdown = claims.render(found).decode()
+    assert "## Reviews" in markdown and "two models agreeing verifies nothing" in markdown
+    assert found["revisions"][-1]["digest"] == hashlib.sha256(markdown.encode()).hexdigest()
+    events = [each.event_type for each in await read_events(world.database, "shop")]
+    assert events.count("ingest.review.round_settled") == 1
+
+
+async def test_rounds_responses_the_limit_and_what_an_answer_settles(world: World) -> None:
+    """I-6.5, I-6.6, I-6-R2.6: a rebuttal accepted; a concession, which accepts nothing;
+    a request informed; the limit, which escalates; and the Product Owner's answer."""
+    by_key = await world.authored(
+        claim("rebutted", CODE, [1, 2]), claim("conceded", CODE, [2, 2]),
+        claim("asked", TEST, [1, 1]), claim("stubborn", TEST, [1, 1]), claim("better", CODE, [1, 1]),
+    )  # fmt: skip
+    challenge = {"investigation": "Look.", "resolution": "Say."}
+    world.codex.results.append(saying(
+        verdict(by_key["rebutted"], "challenge", "Wrong.", (CODE, 1, 1), **challenge),
+        verdict(by_key["conceded"], "challenge", "Also wrong.", (CODE, 2, 2), **challenge),
+        verdict(by_key["asked"], "request_information", "What does the test assert?"),
+        verdict(by_key["stubborn"], "challenge", "No.", (TEST, 1, 1), **challenge),
+    ))  # fmt: skip
+    names = [by_key[each] for each in ("rebutted", "conceded", "asked", "stubborn")]
+    review = await world.start(*names)
+    items = {each["claim"]: each["items"][0]["item"] for each in review["claims"]}
+
+    receipt = await world.respond(
+        review["review"],
+        {"item": items[by_key["rebutted"]], "kind": "rebut", "statement": "Line 1 defines it.",
+         "evidence": [{"path": CODE, "lines": [1, 1]}]},
+        {"item": items[by_key["conceded"]], "kind": "concede", "successor": by_key["better"]},
+        {"item": items[by_key["asked"]], "kind": "inform", "statement": "It asserts nothing."},
+        {"item": items[by_key["stubborn"]], "kind": "rebut", "statement": "It is right."},
+        {"item": "00000000-0000-7000-8000-000000000000", "kind": "rebut", "statement": "x"},
+        {"item": items[by_key["asked"]], "kind": "inform", "statement": "again"},
+    )  # fmt: skip
+    assert [each.get("kind") for each in receipt["responses"]] == [
+        "rebut",
+        "concede",
+        "inform",
+        "rebut",
+        None,
+        None,
+    ]
+    assert (await world.respond(review["review"], {"item": "x"}))["responses"][0]["refused"]
+    # A concession never accepts anything: the original keeps its counterevidence.
+    conceded = await world.standing(by_key["conceded"])
+    assert conceded["standing"] == "challenged, and conceded by operator"
+    assert conceded["items"][0]["counterevidence"][0]["lines"] == [2, 2]
+
+    world.codex.results.append(saying(
+        verdict(by_key["rebutted"]), verdict(by_key["asked"]),
+        verdict(by_key["stubborn"], "maintain", "Still no."), verdict(by_key["better"]),
+    ))  # fmt: skip
+    second = await world.again(review["review"])
+    told = world.codex.requests[-1].briefing
+    assert "the response (rebut): Line 1 defines it." in told and "This is round 2" in told
+    assert f"CLAIM {by_key['better']}" in told and f"CLAIM {by_key['conceded']}" not in told
+    # The limit was two rounds: reaching it is escalation, and never acceptance.
+    assert (second["state"], second["rounds_settled"]) == ("ended", 2)
+    assert "not acceptance" in second["ended_as"]
+    standing = {each["claim"]: each for each in second["claims"]}
+    assert standing[by_key["rebutted"]]["standing"] == "accepted by a reviewer"
+    assert standing[by_key["rebutted"]]["items"][0]["state"] == "rebuttal accepted"
+    assert (
+        standing[by_key["asked"]]["standing"],
+        standing[by_key["asked"]]["items"][0]["state"],
+    ) == ("accepted by a reviewer", "informed")
+    assert standing[by_key["conceded"]]["standing"] == "challenged, and conceded by operator"
+    assert standing[by_key["better"]]["standing"] == "accepted by a reviewer"
+    assert standing[by_key["stubborn"]]["standing"] == "escalated"
+    found = await world.found()
+    [question] = [each for each in found["questions"] if each["subject_kind"] == "challenge"]
+    assert (
+        question["subject"]["claim"] == by_key["stubborn"]
+        and question["priority"] == questions.ESCALATED
+    )
+    with pytest.raises(runs.Refused, match="has no further round"):
+        await world.again(review["review"])
+
+    # The Product Owner answers: the question is answered, the item says so, and the
+    # claim is still not accepted by any reviewer.
+    async with world.database.connection() as connection, connection.transaction():
+        of_run = await claims._read(connection, uuid.UUID(world.identity))
+        decision = await questions.answer(
+            connection, of_run, str(question["question_id"]), kind="answered",
+            text="The test is as we mean it.", intended=None, held_to="no decision", by="product-owner",
+        )  # fmt: skip
+    assert decision is not None
+    stubborn = await world.standing(by_key["stubborn"])
+    assert (
+        stubborn["standing"]
+        == "escalated: answered by the Product Owner, not accepted by a reviewer"
+    )
+
+    # An informed review carries that decision, and only the right one (I-6-R3.6).
+    before = len(world.codex.requests)
+    for wrong in (str(uuid.uuid7()), "not-a-decision"):
+        with pytest.raises(runs.Refused):
+            await world.start(by_key["stubborn"], informed_by=wrong)
+    with pytest.raises(
+        runs.Refused, match="not the Product Owner's answer to an escalation of claim"
+    ):
+        await world.start(by_key["rebutted"], informed_by=str(decision["decision_id"]))
+    assert (
+        len(world.codex.requests) == before and await count(world.database, "ingest_reviews") == 1
+    )
+    world.codex.results.append(saying(verdict(by_key["stubborn"])))
+    informed = await world.start(
+        by_key["stubborn"], informed_by=str(decision["decision_id"]), rounds=1
+    )
+    assert "The Product Owner answered a question about this" in world.codex.requests[-1].briefing
+    assert "The test is as we mean it." in world.codex.requests[-1].briefing
+    assert informed["informed_by"] == str(decision["decision_id"])
+    both = reviews.standing(await world.found())[by_key["stubborn"]]
+    assert [each["standing"] for each in both] == [
+        "escalated: answered by the Product Owner, not accepted by a reviewer", "accepted by a reviewer",
+    ]  # fmt: skip
+
+
+async def test_who_reviews_and_what_happens_when_codex_cannot(world: World) -> None:
+    """I-6.3, I-6-R2.4, I-6-R3.1, failure conditions 3 and 4."""
+    route = reviews.routed
+    assert route("claude", False, None, None) == ("claude", None)
+    assert route("auto", False, None, None) == ("codex", None)
+    assert route("claude,codex", False, None, None) == ("codex", None)
+    fallen_back = route("auto", False, None, "no approval")
+    assert fallen_back[0] == "claude" and "Codex was not available (no approval)" in str(
+        fallen_back[1]
+    )
+    assert route("auto", False, "claude", None) == ("claude", None)
+    for mode, installation, with_, unavailable in (
+        ("claude,codex", False, None, "no client"), ("auto", True, None, "no client"),
+        ("auto", False, "codex", "not logged in"),
+    ):  # fmt: skip
+        with pytest.raises(reviews.Blocked):
+            route(mode, installation, with_, unavailable)
+    for mode, installation, with_ in (
+        ("claude,codex", False, "claude"),
+        ("auto", True, "claude"),
+        ("claude", True, None),
+    ):
+        with pytest.raises(runs.Refused):
+            route(mode, installation, with_, None)
+
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    # The run was made as `auto`. Codex required and absent: blocked, on record, no call.
+    before = len(await call_rows(world.database))
+    with pytest.raises(reviews.Blocked, match="Nothing was sent"):
+        await world.start(
+            reviewers=world.reviewers(codex="its client is not installed"),
+            installation_requires=True,
+        )
+    assert len(await call_rows(world.database)) == before and world.claude.requests == []
+    [blocked] = reviews.shown(await world.found())
+    assert blocked["state"] == "blocked" and "is required, and cannot review" in blocked["ended_as"]
+    assert (await world.standing(by_key["one"]))["standing"] == "not reviewed"
+    # Optional and absent: Claude, in a session of its own, and the review says so.
+    world.claude.results.append(saying(verdict(by_key["one"])))
+    by_claude = await world.start(reviewers=world.reviewers(codex="its client is not installed"))
+    assert "Codex was not available" in by_claude["note"] and len(world.claude.requests) == 1
+    assert by_claude["claims"][0]["by"] == "the same provider (claude), in an independent session"
+    # A `claude` run with both available: Claude, and Codex is told nothing.
+    assert world.codex.requests == []
+
+
+async def test_a_claim_is_sent_only_if_what_went_into_it_may_be_given(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-6.2, I-6-R2.1, I-6-R3.2: disclosure follows what an author was given."""
+    secret = "zq-uncommitted-words-91"
+    (shop / "billing" / "notes.py").write_text(f"# {secret}\nRATE = 1.2\n")
+    world = World(database, await a_run(database, shell, shop, "--include-dirty"), means)
+    # Claude may be given uncommitted source; Codex may not.
+    await world.allow("claude", uncommitted=True)
+    await world.allow("codex")
+    by_key = await world.authored(
+        # Its statement quotes the working file, and it cites only a committed one.
+        claim("quoting", CODE, [1, 1], statement=f"The notes say {secret}."),
+    )
+    person = await claims.propose(
+        database,
+        json.dumps({"schema": claims.SCHEMA, "run": world.identity,
+                    "commit": (await runs.read(database, world.identity))["commit_hash"],  # type: ignore[index]
+                    "claims": [{**claim("mine", TEST, [1, 1]),
+                                "evidence": [{"path": TEST, "lines": [1, 1], "relationship": "supports",
+                                              "rationale": "r", "content": next(
+                                                  each["content"] for each in (await runs.read(database, world.identity))["rows"]  # type: ignore[index]
+                                                  if each["path"] == TEST)}]}]}).encode(),
+        project="shop", by="operator:test",
+    )  # fmt: skip
+    mine = person["recorded"][0]["claim"]
+
+    nothing = await world.start(by_key["quoting"], mine, with_="codex")
+    assert (
+        nothing["state"] == "ended"
+        and nothing["ended_as"] == "nothing of it could be sent to this reviewer"
+    )
+    assert world.codex.requests == [] and len(await call_rows(database)) == 1
+    reasons = {each["claim"]: each["reason"] for each in nothing["attempts"][0]["not_sent"]}
+    assert reasons[by_key["quoting"]].endswith(
+        "its author was given more than this reviewer may be"
+    )
+    assert "was not designated to be sent to this reviewer" in reasons[mine]
+    # Claude was the author's own provider, and may be given all of it; a person's claim
+    # goes where a command says it may.
+    world.claude.results.append(
+        saying(
+            verdict(by_key["quoting"]),
+            verdict(mine, "challenge", "No.", (TEST, 1, 1), investigation="i", resolution="r"),
+        )
+    )
+    sent = await world.start(by_key["quoting"], mine, with_="claude", send_authored=True)
+    assert secret in world.claude.requests[-1].briefing and sent["attempts"][0]["claims_sent"] == 2
+    # A response is a person's words: without a designation for this reviewer the next
+    # round does not carry it.
+    item = next(each for each in sent["claims"] if each["claim"] == mine)["items"][0]["item"]
+    receipt = await world.respond(
+        sent["review"], {"item": item, "kind": "rebut", "statement": "It is so."}, send_to=()
+    )
+    assert receipt["not_sent_to_anyone"] is True
+    held = await world.again(sent["review"])
+    assert held["attempts"][-1]["claims_sent"] == 0
+    assert (
+        "was not designated to be sent to this reviewer"
+        in held["attempts"][-1]["not_sent"][0]["reason"]
+    )
+    assert len(world.claude.requests) == 1
+
+
+async def test_attempts_a_retry_and_three_that_give_nothing(world: World) -> None:
+    """I-6.4, I-6-R2.3, I-6-R3.3: only the attempt that is owed settles its round."""
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    nothing = ProviderResult(Outcome.ERRORED, reason="the provider failed")
+    world.codex.results.append(nothing)
+    first = await world.start(by_key["one"])
+    assert (first["state"], first["rounds_settled"], first["call_state"]) == (
+        "open",
+        0,
+        "gave_nothing",
+    )
+    assert first["attempts"][0]["owed"] is True
+    with pytest.raises(runs.Refused, match="still owed"):
+        await world.again(first["review"])
+    # Codex was launched and failed. Nothing falls back by itself; the operator may ask Claude.
+    world.claude.results.append(saying(verdict(by_key["one"])))
+    retried = await world.again(first["review"], retry=True, with_="claude")
+    assert [(each["reviewer"], each["owed"], each["settled"]) for each in retried["attempts"]] == [
+        ("codex", False, False), ("claude", False, True),
+    ]  # fmt: skip
+    assert (
+        retried["rounds_settled"] == 1
+        and retried["claims"][0]["standing"] == "accepted by a reviewer"
+    )
+    rows = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    assert [each["provider"] for each in rows] == ["codex", "claude"]  # two launches in the account
+    with pytest.raises(runs.Refused):
+        await world.again(first["review"], retry=True)
+
+    # Three attempts with no usable reply: the round is not reviewed, durably.
+    world.codex.results += [nothing, nothing, nothing]
+    failing = await world.start(by_key["one"])
+    for _ in range(2):
+        failing = await world.again(failing["review"], retry=True)
+    assert (
+        failing["state"] == "ended"
+        and failing["ended_as"] == "not reviewed: no usable reply in 3 attempts"
+    )
+    assert len(failing["attempts"]) == 3 and failing["claims"][0]["standing"] == "not reviewed"
+    with pytest.raises(runs.Refused):
+        await world.again(failing["review"], retry=True)
+    # Where Codex is required, Claude does not take a failed round.
+    world.codex.results.append(nothing)
+    required = await world.start(by_key["one"], installation_requires=True)
+    with pytest.raises(runs.Refused, match="not reviewed by Claude in its place"):
+        await world.again(
+            required["review"], retry=True, with_="claude", installation_requires=True
+        )
+
+
+async def test_a_paid_reply_is_settled_once_whoever_finishes_it(world: World) -> None:
+    """I-6.4: a crash after the reply is stored, then two finishers: one charge, one set
+    of verdicts, one receipt; and an unrelated change of the run changes nothing of it."""
+    import asyncio
+
+    by_key = await world.authored(claim("one", CODE, [1, 1]), claim("other", TEST, [1, 1]))
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    reviewer = world.reviewers()["codex"]
+    assert isinstance(reviewer, reviews.Reviewer)
+    original = calls.discover
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    calls.discover = dying  # type: ignore[assignment]
+    try:
+        with pytest.raises(Killed):
+            await world.start(by_key["one"])
+    finally:
+        calls.discover = original  # type: ignore[assignment]
+    [waiting] = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    assert waiting["state"] == "returned"
+    # The next ordinary command of the run finds it and applies it, and makes no call.
+    resumed = await calls.discover(
+        world.database, StandIn(), world.means, project="shop", run=world.identity
+    )
+    assert resumed["resumed"] is True and resumed["receipt"]["settled"] is True
+    # Something else of the run changes afterwards: a claims revision of its own.
+    await world.authored(claim("unrelated", TEST, [1, 1]))
+    one, two = await asyncio.gather(
+        calls.apply(world.database, waiting["call_id"]),
+        calls.apply(world.database, waiting["call_id"]),
+    )
+    assert (
+        one["receipt"]["verdicts"] == two["receipt"]["verdicts"]
+        and one["receipt"]["replayed"]
+        and two["receipt"]["replayed"]
+    )
+    assert await count(world.database, "ingest_review_verdicts") == 1
+    assert (await world.standing(by_key["one"]))["standing"] == "accepted by a reviewer"
+    assert len([each for each in await call_rows(world.database) if each["stage"] == "review"]) == 1
+
+
+async def test_what_a_round_gives_of_a_large_file_and_where_it_stops(
+    world: World, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-6.1, I-6-R2.2, I-6-R3.5: windows of a large file; a request above 64 KiB that
+    reaches the reviewer; and a limit that the manifest agrees with."""
+    from tests.ingest_repository import run as git
+
+    big = "".join(f"line {number} of a large file\n" for number in range(1, 6001))
+    (shop / "billing" / "big.py").write_text(big)
+    git(shop, "add", "-A")
+    git(shop, "commit", "-q", "-m", "a large file")
+    large = World(world.database, await a_run(world.database, shell, shop), world.means)
+    await large.allow("claude", "codex")
+    by_key = await large.authored(
+        claim("windowed", "billing/big.py", [3000, 3001]), {**claim("whole", None), "status": "supported",
+         "evidence": [{"path": "billing/big.py", "relationship": "supports", "rationale": "all of it"}]},
+        claim("small", CODE, [1, 1]),
+    )  # fmt: skip
+    large.codex.results.append(saying())
+    review = await large.start()
+    told = large.codex.requests[-1].briefing
+    assert len(big.encode()) > reviews.WHOLE_FILE
+    assert "2980: line 2980 of a large file" in told and "3021: line 3021 of a large file" in told
+    assert "2979: line 2979" not in told and "3022: line 3022" not in told
+    reasons = {each["claim"]: each["reason"] for each in review["attempts"][0]["not_sent"]}
+    assert reasons == {by_key["whole"]: "cites the whole of a file larger than a round gives"}
+    # A citation is checked against the lines that were given, and no others.
+    manifest = (await large.found())["review_attempts"][-1]["manifest"]
+    assert reviews._checked([{"path": "billing/big.py", "lines": [2990, 2990]}], manifest["files"])
+    assert not reviews._checked([{"path": "billing/big.py", "lines": [10, 10]}], manifest["files"])
+    assert manifest["bytes"] == len(calls.as_written(large.means.definition, told))
+
+    # The limit is on the bytes written, and the manifest says which claims fitted.
+    run_record = await runs.read(world.database, large.identity)
+    assert run_record is not None
+    found = await large.found()
+    async with world.database.connection() as connection:
+        approval = await approvals.latest(connection, "shop", "codex")
+        assert approval is not None
+        chosen = [by_key["windowed"], by_key["small"]]
+        common: dict[str, Any] = {
+            "chosen": chosen, "reviewer": "codex", "approval": approval, "secrets": (), "definition_prompt": "role",
+            "send_authored": False, "by": "operator", "review": None, "round_": 1, "decision": None,
+        }  # fmt: skip
+        _, briefing, whole = await reviews.material(
+            connection, run_record, found, claims.shown(found), limit=10**9, **common
+        )
+        exactly = whole["bytes"]
+        _, _, fits = await reviews.material(
+            connection, run_record, found, claims.shown(found), limit=exactly, **common
+        )
+        _, short, one_less = await reviews.material(
+            connection, run_record, found, claims.shown(found), limit=exactly - 1, **common
+        )
+    assert [each["claim"] for each in fits["claims"]] == chosen and fits["not_sent"] == []
+    assert [each["claim"] for each in one_less["claims"]] == [by_key["windowed"]]
+    assert one_less["not_sent"] == [
+        {"claim": by_key["small"], "reason": "is beyond the round's bounds"}
+    ]
+    assert one_less["bytes"] == len(f"role\n\n---\n\n{short}".encode()) <= exactly - 1
+    assert exactly == len(f"role\n\n---\n\n{briefing}".encode())
