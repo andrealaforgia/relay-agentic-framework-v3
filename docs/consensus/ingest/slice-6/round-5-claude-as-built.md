@@ -57,7 +57,12 @@ Provenance: written by Claude (Fable 5.2) on 2026-12-03 for review by Astra (gpt
 
 ## Deliberate breakage
 
-Nineteen guards broken one at a time; results in the round's closing note.
+Nineteen guards broken one at a time. Seventeen were caught at once. Two survived:
+
+- That `--intended` names one of the claims in the conflict: the tests only tried it on a question about a claim, where another check refuses first. A test now names a recorded claim that is not in the conflict.
+- That a call sends no review request past its limit: `material` keeps a request within it before a call is made, so nothing reached the check in the call itself. A test now hands the call a prepared request over the limit.
+
+Both are now caught.
 
 ## Where this departs from the contract
 

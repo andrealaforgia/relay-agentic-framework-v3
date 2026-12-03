@@ -166,6 +166,10 @@ async def test_intent_is_decided_of_a_part_once_whatever_claims_conflict_under_i
     [(question, _)] = await derived(handing)
     assert set(question["subject"]["claims"]) == set(by_key.values())
     identity = str(question["question_id"])
+    # The rule that is meant is one of the claims in the conflict, and no other claim.
+    elsewhere = await handing.hand_in([handing.claim("elsewhere", TEST)], [])
+    with pytest.raises(runs.Refused, match="not one of the claims this question is between"):
+        await answered(handing, identity, "no decision", intended=elsewhere["recorded"][0]["claim"])
     # Both confirmations were prepared from the same view: one takes.
     first = await answered(handing, identity, "no decision", intended=by_key["doc"])
     second = await answered(handing, identity, "no decision", intended=by_key["other"])

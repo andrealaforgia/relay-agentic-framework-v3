@@ -590,7 +590,7 @@ async def test_what_a_round_gives_of_a_large_file_and_where_it_stops(
             "chosen": chosen, "reviewer": "codex", "approval": approval, "secrets": (), "definition_prompt": "role",
             "send_authored": False, "by": "operator", "review": None, "round_": 1, "decision": None,
         }  # fmt: skip
-        _, briefing, whole = await reviews.material(
+        made, briefing, whole = await reviews.material(
             connection, run_record, found, claims.shown(found), limit=10**9, **common
         )
         exactly = whole["bytes"]
@@ -607,6 +607,16 @@ async def test_what_a_round_gives_of_a_large_file_and_where_it_stops(
     ]
     assert one_less["bytes"] == len(f"role\n\n---\n\n{short}".encode()) <= exactly - 1
     assert exactly == len(f"role\n\n---\n\n{briefing}".encode())
+    # And whoever prepared it, a call sends no request past the limit.
+    before = len(await call_rows(world.database))
+    codex = large.reviewers()["codex"]
+    assert isinstance(codex, reviews.Reviewer)
+    with pytest.raises(runs.Refused, match="would be larger than"):
+        await calls.discover(
+            world.database, large.codex, codex.means, project="shop", run=large.identity,
+            prepared=calls.Prepared(made, "x" * (calls.REVIEW_LIMIT + 1)),
+        )  # fmt: skip
+    assert len(await call_rows(world.database)) == before
 
 
 async def test_a_review_by_codex_through_the_command_and_the_real_adapter(
