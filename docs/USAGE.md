@@ -521,6 +521,44 @@ The stage is said with `--stage`: `relay ingest discover behaviour`, with the wo
 
 If an earlier command left a reply paid for and not applied, the next `discover` applies it and makes no call, whichever stage either was. `--dry-run` never does this.
 
+### Running the project's own tests
+
+`relay ingest verify` runs a command of the project's, such as its test suite, and records what happened. It is the first thing in ingest that executes anything of the repository, and it calls no model.
+
+```console
+relay ingest verify propose                 # by rule, from the commit's manifests
+relay ingest verify propose --in billing -- python -m unittest discover -s tests
+relay ingest verify                         # what is proposed, granted and run
+relay ingest verify export                  # what a command would be given to read
+relay ingest verify allow COMMAND --timeout 120
+relay ingest verify run COMMAND
+relay ingest verify show EXECUTION
+```
+
+- **A command is a program and its arguments, never a shell line,** run in a directory of the checkout. What follows `--` is taken word for word.
+- **Relay proposes by rule** from manifests as the run's commit has them: `python -m unittest`, `python -m pytest`, `npm test`, `go test ./...`, `cargo test`, `make test`. An uncommitted manifest proposes nothing. Anything else, propose yourself.
+- **Nothing runs without your grant.** `verify allow` shows what the command could read and how it would be held, then asks for the passphrase. A grant is of one command, one export, one image and one time limit, for a number of executions (`--runs`, default 3), for some days (`--days`, default 7). `verify disallow` withdraws it; an execution already admitted runs to its end.
+- **It runs against the run's commit, exported,** never your working tree. The export holds the files the run listed, as committed, without anything matching the sensitive-file rules, submodules, or links that lead outside it. A granted command can read and print every exported file. `verify export` lists what is left out, and what the run did not list, whose number is not known.
+- **How it is held:** a container on this machine from the installation's pinned image, with no network, a read-only root, the export mounted read-only, no capabilities, a user of its own, and limits on memory, processes and CPU. None of this machine's environment or credentials is given to it. Docker keeps no log of its output.
+- **The time limit cannot be defeated by the command.** It runs inside the process namespace of a second container that only sleeps; when that ends, the kernel ends the command, whether or not Relay is still running. The limit is at most 300 seconds.
+- **Before it starts, Relay asks the engine what it created** and compares that with the grant, value for value. Any difference, and nothing is started.
+- **What this does not protect against:** the container shares this machine's kernel. A fault in the kernel or in Docker is outside what Relay defends.
+
+What is recorded of an execution keeps facts apart from what is made of them:
+
+- **Facts:** whether it was launched, how the engine says it ended (exited, killed for memory, its time ran out), the exit code, how long it had, and the policy the engine reported.
+- **Output:** each stream's size and digest, and its text only if the stream ended, masked first wherever Relay knows a value to be secret. A command stopped at its deadline shows no output.
+- **The runner's report:** counts, where `unittest`'s or `pytest`'s own summary was recognised in complete output. Otherwise "not established", which is not zero.
+- **Signs of the sandbox:** lines that suggest it failed for want of a network, a writable file system or an installed package.
+
+The outcome shown is derived from those: `passed`; `passed, and ran no tests`; `passed, output incomplete`; `tests failed, by the runner's report`; `failed`; `failed, with signs of the sandbox`; `killed for memory`; `stopped at its deadline`; `did not start`; `not known`. Running a command again makes a second execution; where two comparable ones differ in exit or counts, the command is shown as inconsistent.
+
+**No dependencies are installed.** A suite that needs packages the image lacks will fail with signs of the sandbox. That is the common case, and it is recorded as that and not as a defect of the project.
+
+**No behaviour becomes observed by this.** An execution is a record that a command exited as it did, in that image, at that commit, with no network.
+
+`relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. If a command's caller died, `relay ingest verify recover` records what the engine holds of it and removes what was left; `relay doctor` reports such executions and repairs nothing.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -536,6 +574,7 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest architecture [--run RUN]` | The recorded architecture, by directory, and what was not covered |
 | `relay ingest discover --stage behaviour` | One call to a model about behaviour |
 | `relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]` | The recorded behaviours, part by part, and what was looked at for each component |
+| `relay ingest verify [propose \| export \| allow \| disallow \| run \| show \| recover]` | Propose, grant, run and read a command of the project's, in the sandbox |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
 

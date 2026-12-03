@@ -461,6 +461,16 @@ async def test_nothing_starts_unless_the_engine_created_what_was_granted(world: 
     assert await world.containers() == [] and world.exports() == []
     world.engine = sandbox.Engine()
     assert (await world.run(command))["outcome"] == "passed"
+    # A grant is for a number of executions, and each admission takes one: the one
+    # the inspection stopped was admitted, and took its own.
+    once = await world.proposed(["python", "-c", "print('once')"])
+    await world.granted(once, uses=1)
+    assert (await world.run(once))["outcome"] == "passed"
+    with pytest.raises(sandbox.NotGranted, match="they are used"):
+        await world.run(once)
+    async with world.database.connection() as connection:
+        of_command = await verify.grant_of(connection, command["proposal_id"])
+    assert of_command is not None and of_command["used"] == 2
 
 
 async def test_a_grant_is_checked_again_at_admission_and_staging_has_an_owner(world: World) -> None:
@@ -483,6 +493,21 @@ async def test_a_grant_is_checked_again_at_admission_and_staging_has_an_owner(wo
     events = [each.event_type for each in await read_events(world.database, "shop")]
     assert "ingest.verification.requested" not in events
 
+    # And one that ran out while it was being staged: the same revision, no longer in
+    # force by the database's clock.
+    await world.granted(command, uses=2)
+
+    async def expired(point: str) -> None:
+        if point == "staged":
+            async with world.database.connection() as connection:
+                await connection.execute(
+                    "UPDATE ingest_verify_grants SET until = clock_timestamp() - interval '1 second' "
+                    "WHERE standing = 'in_force'"
+                )
+
+    late = await world.run(command, hold=expired)
+    assert late["outcome"] == "did not start" and "ran out" in late["reason"]
+    assert await world.containers() == [] and world.exports() == []
     await world.granted(command, uses=2)
     # Its caller is alive, with no session: recovery leaves it alone, and nothing new
     # is reserved for the run.
@@ -591,3 +616,100 @@ def test_what_is_kept_of_a_stream_and_what_two_executions_are_called() -> None:
         verify.label_of({**row, "stderr": {"capture": "interrupted"}, "report": None})
         == "passed, output incomplete"
     )
+
+
+async def test_the_baseline_through_the_commands_on_the_real_engine(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path, runner_image: str
+) -> None:
+    """I-5.8: propose, allow, run and show as an operator runs them, on the local
+    engine with the pinned image. This test needs the engine: without it, it fails."""
+    from relay.runtime import configure
+    from tests.integration.person import at_a_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    root = make(tmp_path)
+    run(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
+    run(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    await configure(database, image=runner_image)
+    identity = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, root).out)["run"]
+    before = tree_of(root)
+
+    def relay(*words: str) -> Any:
+        return with_no_terminal(["ingest", "verify", *words], shell, root)
+
+    assert "No command is proposed" in relay().printed
+    proposed = json.loads(relay("propose", "--json").out)["proposed"]
+    by_directory = {each["directory"]: each["command"] for each in proposed}
+    assert set(by_directory) == {"calc", "broken", "needs", "web"}
+    assert all(each["new"] for each in proposed)
+    assert not any(each["new"] for each in json.loads(relay("propose", "--json").out)["proposed"])
+    calc, broken = by_directory["calc"], by_directory["broken"]
+    listed = relay().printed
+    assert "not granted" in listed and "what else it needs: not known" in listed
+
+    # Nothing runs without the Product Owner's grant.
+    ungranted = relay("run", calc, "--json")
+    assert ungranted.code == 3 and "verify allow" in json.loads(ungranted.out)["message"]
+    assert await count(database, "ingest_verifications") == 0
+    allowing = at_a_terminal(
+        ["ingest", "verify", "allow", calc, "--timeout", "30"], [PASSPHRASE], shell, root
+    )
+    assert allowing.code == 0, allowing.printed
+    for said in ("It has no network", "deploy/server.pem", "by a timer it cannot reach",
+                 "shares this machine's kernel", "it can print any of them"):  # fmt: skip
+        assert said in " ".join(allowing.shown.split()), said
+    assert at_a_terminal(["ingest", "verify", "allow", broken], [PASSPHRASE], shell, root).code == 0
+    assert (
+        with_no_terminal(["ingest", "verify", "allow", calc, "--calls", "3"], shell, root).code == 2
+    )
+
+    ran = relay("run", calc)
+    assert ran.code == 0, ran.printed
+    assert ": passed" in ran.printed and "network none, read-only root True" in ran.printed
+    assert "the runner's report, by unittest's own summary: " in ran.printed
+    assert "0 failures" in ran.printed and "2 ran" in ran.printed
+    assert "Tool versions were not established. This makes no behaviour observed." in ran.printed
+    failed = json.loads(relay("run", broken, "--json").out)
+    assert (failed["exit"], failed["outcome"]) == (0, "tests failed, by the runner's report")
+    assert failed["runner_report"]["counts"]["failures"] == 1
+    again = json.loads(relay("run", calc, "--json").out)
+    assert again["outcome"] == "passed"
+    shown = json.loads(relay("show", again["execution"], "--json").out)
+    assert shown["argv"] == ["python", "-m", "unittest", "discover", "-s", "tests"]
+    assert (shown["directory"], shown["image"], shown["exit_code"]) == ("calc", runner_image, 0)
+    assert shown["enforced_policy"]["network"] == "none" and len(shown["export"]) == 64
+    assert (
+        "Ran 2 tests" in shown["stderr"]["text"]
+        and "OK" in relay("show", again["execution"]).printed
+    )
+    listed = relay().printed
+    assert "across executions: consistent" in listed and "2 of 3 execution(s) used" in listed
+
+    # A person's proposal, after `--`; and what a command would be given.
+    mine = json.loads(
+        relay("propose", "--in", "calc", "--json", "--", "python", "-c", "print(1)").out
+    )
+    assert "proposed" in mine, mine
+    assert mine["proposed"][0]["argv"] == ["python", "-c", "print(1)"]
+    export = json.loads(relay("export", "--json").out)
+    assert {"path": "deploy/server.pem", "reason": verify.SENSITIVE} in export["left_out"]
+    assert "calc/calc.py" in export["exported"] and "deploy/server.pem" not in export["exported"]
+
+    # Withdrawn: nothing more is admitted.
+    assert (
+        at_a_terminal(["ingest", "verify", "disallow", calc], [PASSPHRASE], shell, root).code == 0
+    )
+    assert relay("run", calc).code == 3
+    status = json.loads(with_no_terminal(["ingest", "status", "--json"], shell, root).out)
+    assert status["verification"] == {
+        "commands_proposed": 5, "executions": 3, "ran_to_an_exit": 3, "unfinished": 0,
+        "observed_behaviours": 0,
+    }  # fmt: skip
+    assert relay("run").code == 2 and relay("show", "not-an-identity").code == 2
+    assert relay("recover", "--json").code == 0 and relay("nonsense", "x").code == 2
+    assert tree_of(root) == before
+    assert identity in status["run"]
+    doctor = with_no_terminal(["doctor"], shell, root).printed
+    assert "verification runs: none is unfinished" in doctor

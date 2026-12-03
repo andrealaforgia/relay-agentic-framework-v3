@@ -421,6 +421,7 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
     calls and the cost. Said in full before it is confirmed: what may leave the project,
     to where, until when, and what a withdrawal does not undo (D-34)."""
     from relay.ingest import approvals
+    from relay.ingest.runs import Refused as IngestRefused
 
     typed = (asked or "").split("|")
     doing = typed[0]
@@ -557,11 +558,105 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 f"for the source of {project_id}"
             )
             basis = f"ingest:{doing}:{provider}:{held_to}"
+        elif doing in ("verify-allow", "verify-disallow") and len(typed) == (
+            5 if doing == "verify-allow" else 2
+        ):
+            import asyncio
+
+            from relay.ingest import runs, verify
+
+            async with relay.pool.connection() as connection:
+                proposal = await verify.proposal_of(connection, project_id, typed[1])
+                if proposal is None:
+                    raise CannotDecide(
+                        f"{project_id} has no verification command {typed[1]}: `relay ingest "
+                        "verify` lists them"
+                    )
+                stands = await verify.grant_of(connection, proposal["proposal_id"])
+                under_way = await (
+                    await connection.execute(
+                        "SELECT execution_id FROM ingest_verifications WHERE proposal_id = %s "
+                        "AND state <> 'ended'",
+                        (proposal["proposal_id"],),
+                    )
+                ).fetchall()
+            identity = str(proposal["proposal_id"])
+            held_to = verify.as_shown(stands)
+            in_force = stands if stands is not None and stands["in_force"] else None
+            if doing == "verify-disallow":
+                if in_force is None:
+                    raise CannotDecide(f"no grant of command {identity} is in force")
+                shown = (
+                    f"In {project_id}, you are about to withdraw the grant to run:\n\n"
+                    f"  {json.dumps(proposal['argv'])}  in {proposal['directory']}\n\n"
+                    "What this does: no new execution of it is admitted.\n"
+                    "What it does not stop: an execution already admitted runs to its end or "
+                    f"to its limit of {in_force['timeout_seconds']} seconds.\n"
+                    + (
+                        "\nUnder way now, and not stopped by this: "
+                        + ", ".join(str(each["execution_id"]) for each in under_way)
+                        + ".\n"
+                        if under_way
+                        else "\nNone is under way now.\n"
+                    )
+                )
+                action = "ingest_verify_disallow"
+                payload = {"asked": asked or "", "proposal": identity, "as_shown": held_to}
+            else:
+                numbers = [_minutes(each) for each in typed[2:5]]
+                if any(each is None for each in numbers):
+                    raise CannotDecide("--timeout, --runs and --days are whole numbers")
+                timeout, uses, days = (int(each) for each in numbers if each is not None)
+                if not 0 < timeout <= verify.LONGEST_TIMEOUT:
+                    raise CannotDecide(
+                        f"--timeout is between 1 and {verify.LONGEST_TIMEOUT} seconds"
+                    )
+                if not 0 < uses <= verify.MOST_USES or not 0 < days <= verify.LONGEST_DAYS:
+                    raise CannotDecide(
+                        f"--runs is between 1 and {verify.MOST_USES}, and --days between 1 "
+                        f"and {verify.LONGEST_DAYS}"
+                    )
+                of_run = await runs.read(relay.pool, str(proposal["run_id"]))
+                assert of_run is not None
+                export = await asyncio.to_thread(verify.export_of, of_run)
+                image = str(relay.settings["image"])
+                shown = (
+                    f"In {project_id}, you are about to grant that this project's own code be "
+                    f"run, {uses} time(s) at most, within {days} day(s).\n\n"
+                    + verify.preview(of_run, proposal, export)
+                    + "\n\nHow: in a container on this machine, made from the image "
+                    f"{image}. It has no network. It can write nowhere but a temporary "
+                    "directory of its own. It is given none of this machine's environment, "
+                    "credentials or files but the export above, read-only. It is ended after "
+                    f"{timeout} second(s) at most, by a timer it cannot reach.\n\n"
+                    "What that does not protect against: the container shares this "
+                    "machine's kernel, and a fault in the kernel or the engine is outside "
+                    "what Relay defends. Whatever the command prints is kept, masked where "
+                    "Relay knows a value to be secret.\n\n"
+                    "Nothing it shows makes a behaviour observed. No network is granted, "
+                    "and none can be.\n"
+                    + (
+                        f"\nThis replaces revision {in_force['revision']}, of which "
+                        f"{in_force['used']} of {in_force['uses']} execution(s) were used.\n"
+                        if in_force
+                        else ""
+                    )
+                )
+                action = "ingest_verify_allow"
+                payload = {"asked": asked or "", "proposal": identity, "timeout": str(timeout),
+                           "runs": str(uses), "days": str(days), "export": export.identity,
+                           "image": image, "as_shown": held_to}  # fmt: skip
+            to = (
+                f"{'grant' if doing == 'verify-allow' else 'withdraw the grant of'} "
+                f"verification command {identity} of {project_id}"
+            )
+            basis = f"ingest:{doing}:{identity}:{held_to}"
         else:
             raise CannotDecide(
-                "an ingest decision is `allow` a provider, `disallow` one, or `limit` a run"
+                "an ingest decision is `allow` a provider, `disallow` one, `limit` a run, or "
+                "`verify allow` or `verify disallow` a command"
             )
-    except approvals.Refused as refused:
+    except (approvals.Refused, IngestRefused) as refused:
         raise CannotDecide(str(refused)) from None
 
     async def carry_out(request_id: str) -> Receipt:

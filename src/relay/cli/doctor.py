@@ -112,6 +112,28 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
             )
         ]
     found = [Finding("the database", True, "reached, and its schema is current")]
+    # Reported, and nothing more: what a verification's caller left is put right by
+    # `relay ingest verify recover`, never by looking (I-5-R2.5).
+    async with pool.connection() as connection:
+        left = await (
+            await connection.execute(
+                "SELECT count(*) AS unfinished, count(*) FILTER (WHERE cleanup_owed) AS owed, "
+                "min(project_id) AS project FROM ingest_verifications "
+                "WHERE state <> 'ended' OR cleanup_owed"
+            )
+        ).fetchone()
+    assert left is not None
+    found.append(
+        Finding(
+            "verification runs",
+            left["unfinished"] == 0,
+            "none is unfinished"
+            if left["unfinished"] == 0
+            else f"{left['unfinished']} not settled or with something left behind, "
+            f"{left['owed']} of them with cleanup owed",
+            f"relay ingest verify recover --project {left['project']}",
+        )
+    )
     settings = await settings_of(pool)
     async with pool.connection() as connection:
         installation = await installation_of(connection)

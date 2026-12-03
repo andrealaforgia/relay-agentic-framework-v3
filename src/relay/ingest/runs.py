@@ -626,6 +626,22 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
     async with pool.connection() as connection:
         # By the rule the project's budget settles by: one account, said the same way.
         spent, unknown = await spent_by(connection, found["run_id"])
+    async with pool.connection() as connection:
+        ran = await (
+            await connection.execute(
+                "SELECT (SELECT count(*) FROM ingest_verify_proposals WHERE run_id = %s) AS "
+                "proposed, count(*) AS executions, count(*) FILTER (WHERE state <> 'ended') "
+                "AS unfinished, count(*) FILTER (WHERE ended_as = 'exited') AS ran_to_an_exit "
+                "FROM ingest_verifications WHERE run_id = %s",
+                (found["run_id"], found["run_id"]),
+            )
+        ).fetchone()
+    assert ran is not None
+    verification = {
+        "commands_proposed": ran["proposed"], "executions": ran["executions"],
+        "ran_to_an_exit": ran["ran_to_an_exit"], "unfinished": ran["unfinished"],
+        "observed_behaviours": 0,
+    }  # fmt: skip
     return {
         "run": run,
         "project": found["project_id"],
@@ -646,6 +662,8 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
         "cost_limit_usd": None if found["cost_limit_usd"] is None else str(found["cost_limit_usd"]),
         "spent_usd": str(spent),
         "calls_of_unknown_cost": unknown,
+        # What has been run of the project's own commands, in the sandbox (I-5).
+        "verification": verification,
         "next": (f"relay ingest resume {run}" if found["state"] == "inventoried" else None),
     }
 

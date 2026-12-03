@@ -53,6 +53,8 @@ NEVER = "0001-01-01T00:00:00Z"
 class NotGranted(Refused):
     """Nothing runs without a grant in force: the Product Owner's to give (exit 3)."""
 
+    code = 3
+
 
 class Unfinished(Refused):
     """An earlier execution of the run is not settled, and nothing new is reserved."""

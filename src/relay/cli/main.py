@@ -1918,8 +1918,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     starting.add_argument("--request-id", help=repeat)
     ingesting.add_parser(commands, which)
     given = list(sys.argv[1:] if argv is None else argv)
+    # `relay ingest verify propose ... -- PROGRAM ARGUMENT...`: what follows `--` is the
+    # command proposed, word for word, and is read by nothing here: an argument of the
+    # project's command that looks like an option of Relay's is not one (I-5).
+    proposed: list[str] | None = None
+    if given[:3] == ["ingest", "verify", "propose"] and "--" in given:
+        cut = given.index("--")
+        given, proposed = given[:cut], given[cut + 1 :]
     try:
         asked = parser.parse_args(given)
+        if proposed is not None:
+            asked.words = [*asked.words, *proposed]
     except SystemExit as wrong:
         # An invocation that cannot be read is answered in the form that was asked for
         # (I-1-B1.8).
@@ -1930,7 +1939,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         raise
     try:
-        if asked.command == "ingest" and asked.words[:1] in (["allow"], ["disallow"], ["limit"]):
+        if asked.command == "ingest" and (
+            asked.words[:1] in (["allow"], ["disallow"], ["limit"])
+            or asked.words[:2] in (["verify", "allow"], ["verify", "disallow"])
+        ):
             # The Product Owner's decisions about ingestion: shown, confirmed with the
             # passphrase, and answered with a receipt, as every decision is (D-34).
             try:

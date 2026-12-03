@@ -3031,6 +3031,10 @@ ON_INGEST = {
     "ingest_allow": frozenset({"asked", "provider", "days", "uncommitted", "as_shown"}),
     "ingest_disallow": frozenset({"asked", "provider", "as_shown"}),
     "ingest_limit": frozenset({"asked", "run", "calls", "cost_usd", "as_shown"}),
+    "ingest_verify_allow": frozenset(
+        {"asked", "proposal", "timeout", "runs", "days", "export", "image", "as_shown"}
+    ),
+    "ingest_verify_disallow": frozenset({"asked", "proposal", "as_shown"}),
 }
 
 
@@ -3070,6 +3074,51 @@ async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receip
                         f"run {now['run_id']} may make {now['call_limit']} ingestion call(s) in "
                         f"all, {now['calls_admitted']} admitted so far"
                         + ("" if cost is None else f"; and spend at most ${cost} at API prices"),
+                    )
+            elif action.action.startswith("ingest_verify_"):
+                from relay.ingest import verify
+                from relay.ingest.runs import Refused as IngestRefused
+
+                proposal = await verify.proposal_of(connection, project_id, said["proposal"])
+                if proposal is None:
+                    raise ActionRefused(
+                        f"{project_id} has no verification command {said['proposal']}"
+                    )
+                granted = await verify.grant_of(connection, proposal["proposal_id"], lock=True)
+                if verify.as_shown(granted) != said["as_shown"]:
+                    receipt = Receipt(
+                        "stale",
+                        "nothing changed: the grant of this command has changed, or been "
+                        "used, since it was shown",
+                    )
+                elif action.action == "ingest_verify_disallow":
+                    gone = await verify.disallow(connection, proposal, action.principal.identity)
+                    receipt = (
+                        Receipt("stale", "nothing changed: no grant was in force")
+                        if gone is None
+                        else Receipt(
+                            "effective",
+                            f"command {said['proposal']} may no longer be run: no new "
+                            "execution is admitted. One admitted before this runs to its "
+                            "end or its limit",
+                        )
+                    )
+                else:
+                    try:
+                        given = await verify.allow(
+                            connection, proposal, timeout=int(said["timeout"]),
+                            uses=int(said["runs"]), days=int(said["days"]),
+                            export_identity=said["export"], image=said["image"],
+                            by=action.principal.identity,
+                        )  # fmt: skip
+                    except IngestRefused as refused:
+                        raise ActionRefused(str(refused)) from None
+                    receipt = Receipt(
+                        "effective",
+                        f"command {said['proposal']} may be run {given['uses']} time(s), each "
+                        f"for at most {given['timeout_seconds']} second(s), with no network, "
+                        f"until {given['until']:%Y-%m-%d %H:%M:%S %Z}, as revision "
+                        f"{given['revision']}",
                     )
             else:
                 stands = await approvals.latest(connection, project_id, said["provider"], lock=True)

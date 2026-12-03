@@ -10,6 +10,14 @@
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
+    relay ingest verify [--run RUN]
+    relay ingest verify propose [--in DIR] [-- PROGRAM ARGUMENT...]
+    relay ingest verify export
+    relay ingest verify allow COMMAND [--timeout S] [--runs N] [--days N]
+    relay ingest verify disallow COMMAND
+    relay ingest verify run COMMAND
+    relay ingest verify show EXECUTION
+    relay ingest verify recover
 
 A proposal is JSON, and is judged whole: a claim is recorded only if Relay itself finds
 every line it cites, in that file, with that content identity. That is all Relay checks.
@@ -38,14 +46,14 @@ import psycopg_pool
 from relay.application import authority
 from relay.cli import terminal
 from relay.cli.selection import NoProject, select_project
-from relay.ingest import approvals, claims, projections, runs
+from relay.ingest import approvals, claims, projections, runs, verify
 from relay.ingest.inventory import SENSITIVE, Limits
 from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
-    "architecture", "behaviours",
+    "architecture", "behaviours", "verify",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -119,6 +127,9 @@ def add_parser(commands: Any, which: str) -> None:
         help="for discover: what the model is asked about (default architecture)",
     )
     ingesting.add_argument("--capability", help="for behaviours: only those of this capability")
+    ingesting.add_argument("--timeout", help="for verify allow: seconds a run of it may take")
+    ingesting.add_argument("--runs", help="for verify allow: how many executions (default 3)")
+    ingesting.add_argument("--in", dest="directory", help="for verify propose: the directory")
     ingesting.add_argument("--status", help="for claims: only those asserted with this status")
     ingesting.add_argument(
         "--disputed",
@@ -138,6 +149,8 @@ def as_a_decision(asked: argparse.Namespace) -> str:
     """One of ingest's three decisions as the deciding path takes it: one text holding
     everything that was asked. Raises `ValueError`, saying why, if the command is not one
     of them as typed."""
+    if asked.words[0] == "verify":
+        return _a_verify_decision(asked)
     doing, rest = asked.words[0], asked.words[1:]
     takes = {
         "allow": {"days", "with_uncommitted"},
@@ -169,6 +182,33 @@ def as_a_decision(asked: argparse.Namespace) -> str:
             "`relay ingest limit RUN` sets --calls, --budget, or both: neither was given"
         )
     return f"limit|{rest[0]}|{asked.calls or 'keep'}|{asked.budget or 'keep'}"
+
+
+def _a_verify_decision(asked: argparse.Namespace) -> str:
+    """`relay ingest verify allow|disallow COMMAND`, as the deciding path takes it."""
+    doing, rest = asked.words[1], asked.words[2:]
+    takes = ({"timeout", "runs", "days"} if doing == "allow" else set()) | {
+        "project", "request_id", "words",
+    }  # fmt: skip
+    given = {
+        name
+        for name, value in vars(asked).items()
+        if name not in ("command", "verb", "target", "text", "reason")
+        and value not in (None, False, [], "none", "auto", "standard")
+    }
+    if stray := sorted(given - takes):
+        named = ", ".join("--" + each.replace("_", "-") for each in stray)
+        raise ValueError(f"`relay ingest verify {doing}` does not take {named}: nothing was done")
+    if len(rest) != 1:
+        raise ValueError(f"`relay ingest verify {doing}` takes one command, by its identity")
+    if any("|" in str(each) for each in (rest[0], asked.timeout, asked.runs, asked.days)):
+        raise ValueError("that is not something that can be asked")
+    if doing == "disallow":
+        return f"verify-disallow|{rest[0]}"
+    return (
+        f"verify-allow|{rest[0]}|{asked.timeout or verify.DEFAULT_TIMEOUT}|"
+        f"{asked.runs or verify.DEFAULT_USES}|{asked.days or verify.DEFAULT_DAYS}"
+    )
 
 
 def _limits(asked: argparse.Namespace) -> Limits:
@@ -622,6 +662,197 @@ async def _discovered(
     return ended(code, done["state"], None, **done)
 
 
+def _execution_text(said: dict[str, Any]) -> str:
+    """One execution, for a terminal: the facts first, then what was made of them."""
+    lines = [
+        f"execution {said['execution']}: {said['outcome']}"
+        + (f" ({said['reason']})" if said["reason"] else ""),
+        f"  command: {json.dumps(said['argv'])} in {said['directory']}",
+        f"  of run {said['run']}, export {said['export'][:16]}, image {said['image']}",
+    ]
+    policy = said["enforced_policy"]
+    if policy:
+        lines.append(
+            f"  as the engine created it: network {policy['network']}, read-only root "
+            f"{policy['read_only_root']}, user {policy['user']}, "
+            f"{len(policy['mounts'])} mount(s), none writable; at most "
+            f"{said['timeout_seconds']} second(s)"
+        )
+    if said["launched"]:
+        code = "" if said["exit_code"] is None else f", exit code {said['exit_code']}"
+        lines.append(
+            f"  how it ended, by the engine: {said['ended']}{code}, after "
+            f"{said['seconds_it_had']} second(s)"
+        )
+    report = said["runner_report"]
+    lines.append(
+        "  the runner's report: not established"
+        if report == "not established"
+        else f"  the runner's report, by {report['by']}: "
+        + ", ".join(f"{count} {name}" for name, count in report["counts"].items())
+    )
+    for sign in said["signs_of_the_sandbox"]:
+        lines.append(_line("  ", f"a sign of the sandbox: {sign['rule']}: {sign['line']}"))
+    for name in ("stdout", "stderr"):
+        stream = said[name]
+        if stream is None:
+            continue
+        lines.append(
+            f"  {name}: {stream['capture']}, {stream['bytes_received']} byte(s) received"
+            + (f". {stream['text_note']}" if stream["text_note"] else "")
+        )
+        for line in (stream["text"] or "").splitlines():
+            lines.append(_line("    | ", line))
+    lines.append("  Tool versions were not established. This makes no behaviour observed.")
+    if said["cleanup_owed"]:
+        lines.append("  CLEANUP IS OWED: `relay ingest verify recover` looks again")
+    return "\n".join(lines)
+
+
+async def _verify(
+    asked: argparse.Namespace, pool: Pool, broker: Any, project: str, run: str,
+    words: list[str], ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest verify …`: propose a command, see what one would be given, run a
+    granted one in the sandbox, and read what was recorded (slice I-5)."""
+    import asyncio
+
+    from relay.application.redaction import known_secrets
+    from relay.ingest import sandbox
+    from relay.runtime import assemble
+
+    what, rest = (words[0] if words else "list"), words[1:]
+    found = await runs.read(pool, run)
+    if found is None or found["project_id"] != project:
+        return ended(2, "refused", f"{project} has no ingestion run {run}")
+    if what in ("list", "export", "recover") and rest:
+        return ended(2, "refused", f"`relay ingest verify {what}` takes no {' '.join(rest)!r}")
+    if asked.directory is not None and what != "propose":
+        return ended(2, "refused", "--in is for `relay ingest verify propose`")
+    if what == "list":
+        async with pool.connection() as connection:
+            listed = await verify.listing(connection, found["run_id"])
+        if not asked.json:
+            print(f"Verification commands of run {run}. {listed['note']}")
+            for each in listed["commands"]:
+                grant = each["grant"]
+                standing = (
+                    "not granted"
+                    if grant is None
+                    else f"granted, revision {grant['revision']}: {grant['used']} of "
+                    f"{grant['executions']} execution(s) used, each at most "
+                    f"{grant['timeout_seconds']} s, no network"
+                    if grant["in_force"]
+                    else f"its grant (revision {grant['revision']}) is {grant['standing']}".replace(
+                        "in_force", "expired"
+                    )
+                )
+                print(
+                    _line(
+                        "", f"{each['command']}  {json.dumps(each['argv'])} in {each['directory']}"
+                    )
+                )
+                print(
+                    _line(
+                        "  ", f"proposed by {each['proposed_by']}, from {each['from']}; {standing}"
+                    )
+                )
+                for need in each["needs"]["recognised"]:
+                    print(_line("  ", f"needs: {need}"))
+                print(f"  what else it needs: {each['needs']['otherwise']}")
+                for execution in each["executions"]:
+                    print(_line("    ", f"{execution['execution']}: {execution['outcome']}"))
+                if each["executions"]:
+                    print(f"  across executions: {each['across_executions']}")
+            if not listed["commands"]:
+                print("No command is proposed: `relay ingest verify propose` proposes by rule.")
+        return ended(0, "listed", None, **listed)
+    export = await asyncio.to_thread(verify.export_of, found)
+    if what == "export":
+        view = {
+            "run": run, "identity": export.identity, "files": len(export.files),
+            "bytes": export.size, "exported": [each.path for each in export.files],
+            "left_out": [{"path": path, "reason": why} for path, why in export.left_out],
+            "not_listed_by_the_run": export.not_listed, "scopes": export.scopes,
+        }  # fmt: skip
+        if not asked.json:
+            print(f"export {export.identity}: {len(export.files)} file(s), {export.size} bytes")
+            for path, why in export.left_out:
+                print(_line("  ", f"left out: {path}, which {why}"))
+            for gap in export.not_listed:
+                print(_line("  ", f"not listed by the run; how many is not known: {gap}"))
+        return ended(0, "shown", None, **view)
+    if what == "propose":
+        made: list[tuple[dict[str, Any], bool]] = []
+        notes: list[str] = []
+        async with pool.connection() as connection, connection.transaction():
+            if rest:
+                row, new = await verify.propose_in(
+                    connection, found, export, rest, asked.directory or ".", "operator"
+                )
+                made.append((row, new))
+            else:
+                detected, notes = verify.detect(found, export)
+                for each in detected:
+                    made.append(
+                        await verify.propose_in(
+                            connection, found, export, each["argv"], each["directory"], "relay",
+                            origin="rule", rule=each["rule"], needs=each["needs"],
+                            cited=each["cited"],
+                        )
+                    )  # fmt: skip
+        proposed = [
+            {"command": str(row["proposal_id"]), "argv": row["argv"],
+             "directory": row["directory"], "new": new}
+            for row, new in made
+        ]  # fmt: skip
+        if not asked.json:
+            for each in proposed:
+                again = "" if each["new"] else " (proposed before)"
+                print(_line("", f"{each['command']}  {json.dumps(each['argv'])} in "
+                                f"{each['directory']}{again}"))  # fmt: skip
+            for note in notes:
+                print(_line("", f"relay: note: {note}"))
+            if not proposed:
+                print("Relay's rules found no command to propose: propose one after `--`.")
+            else:
+                print("Nothing was run. `relay ingest verify allow COMMAND` grants one.")
+        return ended(0, "proposed", None, run=run, proposed=proposed, notes=notes)
+    relay = await assemble(pool, broker)
+    engine = sandbox.Engine()
+    if what == "recover":
+        done = await sandbox.recover(pool, engine, project, found["run_id"])
+        if not asked.json:
+            print(
+                f"{len(done['settled'])} execution(s) settled, {len(done['live'])} with an "
+                f"owner or still running, {len(done['owed'])} with cleanup owed"
+            )
+        return ended(0, "recovered", None, **done)
+    if what not in ("show", "run"):
+        return ended(2, "refused", f"`relay ingest verify` does not know {what!r}")
+    if len(rest) != 1:
+        return ended(2, "refused", f"`relay ingest verify {what}` takes one identity")
+    if what == "show":
+        try:
+            said = await sandbox.shown(pool, rest[0])
+        except ValueError, AssertionError:
+            return ended(2, "refused", f"{project} has no execution {rest[0]}")
+        if said["run"] != str(found["run_id"]):
+            return ended(2, "refused", f"execution {rest[0]} is not of run {run}")
+        if not asked.json:
+            print(_execution_text(said))
+        return ended(0, "shown", None, **said)
+    said = await sandbox.execute(
+        pool, engine, project=project, proposal=rest[0],
+        workspaces=Path(relay.settings["workspaces"]), image=str(relay.settings["image"]),
+        secrets=known_secrets(os.environ),
+    )  # fmt: skip
+    if not asked.json:
+        print(_execution_text(said))
+    # A baseline was recorded where the command ran to an exit, whatever it showed.
+    return ended(0 if said["ended"] == "exited" else 4, said["outcome"], None, **said)
+
+
 def _behaviour_decisions(receipt: dict[str, Any]) -> list[str]:
     """What a receipt says was decided of each behaviour, for a terminal (I-4-B1.6)."""
     if "behaviours_not_read" in receipt:
@@ -735,6 +966,8 @@ async def run(
         "--request-id": asked.request_id is not None,
         "--finish": asked.finish, "--stage": asked.stage is not None,
         "--conflicts": asked.conflicts, "--capability": asked.capability is not None,
+        "--timeout": asked.timeout is not None, "--runs": asked.runs is not None,
+        "--in": asked.directory is not None,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -743,6 +976,9 @@ async def run(
             "--stage",
             "--conflicts",
             "--capability",
+            "--timeout",
+            "--runs",
+            "--in",
             "--status",
             "--disputed",
             "--days",
@@ -752,6 +988,7 @@ async def run(
             "--finish",
         },
         "status": {"--run", "--project"},
+        "verify": {"--run", "--project", "--in"},
         "report": {"--run", "--project"},
         "resume": set(),
         "forget": set(),
@@ -942,6 +1179,10 @@ async def run(
                 whose = await runs.read(pool, identity)
                 if whose is None or whose["project_id"] != project:
                     return ended(2, "refused", f"{project} has no ingestion run {identity}")
+            if doing == "verify":
+                if project is None or identity is None:
+                    return ended(2, "refused", "which run is meant could not be told")
+                return await _verify(asked, pool, broker, project, identity, words, ended)
             if doing == "status":
                 found = await runs.status(pool, identity)
                 if not asked.json:
