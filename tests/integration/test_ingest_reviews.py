@@ -763,3 +763,81 @@ async def test_a_review_by_codex_through_the_command_and_the_real_adapter(
     assert (
         "## Reviews" in (root / ".relay" / "ingest" / "runs" / identity / "claims.md").read_text()
     )
+
+
+async def test_a_reply_for_a_round_that_is_no_longer_owed_settles_nothing(world: World) -> None:
+    """I-6.4, I-6-R2.3: the reply stays on record, charged, and settles nothing."""
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    original = calls.discover
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    calls.discover = dying  # type: ignore[assignment]
+    try:
+        with pytest.raises(Killed):
+            await world.start(by_key["one"])
+    finally:
+        calls.discover = original  # type: ignore[assignment]
+    [waiting] = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    [review] = reviews.shown(await world.found())
+    # Meanwhile the operator ends the review: its round is owed by nobody now.
+    run_record = await runs.read(world.database, world.identity)
+    assert run_record is not None
+    async with world.database.connection() as connection, connection.transaction():
+        row = await (await connection.execute("SELECT * FROM ingest_reviews")).fetchone()
+        assert row is not None
+        await reviews.escalate(connection, run_record, dict(row))
+    late = await calls.apply(world.database, waiting["call_id"])
+    assert late["state"] == "applied" and late["receipt"]["settled"] is False
+    assert "settles nothing" in late["receipt"]["why"]
+    assert await count(world.database, "ingest_review_verdicts") == 0
+    assert (await world.standing(by_key["one"]))["standing"] == "not reviewed"
+    [kept] = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    assert (
+        kept["state"] == "applied"
+        and kept["provider_cost_usd"] is not None
+        and review["rounds_settled"] == 0
+    )
+
+
+async def test_a_launch_is_on_the_account_even_where_writing_it_down_failed(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-6-R3.4: through ingestion and the real Codex adapter, with an executable
+    standing in for the client. The callback fails; the client is ended; the account
+    says a launch occurred; there is one call."""
+    from relay.ingest import package
+    from tests.integration.test_codex_adapter import Codex
+
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    standing_in = Codex(home)
+    standing_in.script(
+        {"when": "CLAIM", "reply": {"verdicts": [verdict(by_key["one"])]}, "linger": 30}
+    )
+
+    def cannot(self: Any, text: str) -> None:
+        raise OSError("the note could not be written")
+
+    monkeypatch.setattr(package.Written, "note", cannot)
+    reviewers = world.reviewers()
+    codex = reviewers["codex"]
+    assert isinstance(codex, reviews.Reviewer)
+    reviewers["codex"] = reviews.Reviewer(standing_in.adapter, codex.means)
+    made = await world.start(by_key["one"], reviewers=reviewers)
+    assert made["call_state"] == "uncertain" and made["rounds_settled"] == 0
+    [row] = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    assert row["state"] == "uncertain" and row["launched_at"] is not None
+    # The client was ended at once: it may not even have read what it was told.
+    assert not (home / "launched.jsonl").exists() or len(standing_in.launched()) == 1
