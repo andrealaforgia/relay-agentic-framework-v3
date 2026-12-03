@@ -239,7 +239,9 @@ async def test_a_granted_command_runs_against_the_commit_and_the_record_says_how
         "reason"
     ]
     assert first["runner_report"] == {
-        "by": "unittest's own summary", "counts": {"ran": 2, "failures": 0, "errors": 0, "skipped": 0},
+        "by": "unittest's own summary", "verdict": "OK",
+        "counts": {"ran": 2, "failures": 0, "errors": 0, "skipped": 0, "expected_failures": 0,
+                   "unexpected_successes": 0},
     }  # fmt: skip
     policy = first["enforced_policy"]
     assert (policy["network"], policy["read_only_root"], policy["user"]) == (
@@ -260,7 +262,11 @@ async def test_a_granted_command_runs_against_the_commit_and_the_record_says_how
 
     second = await world.run(failing)
     assert second["outcome"] == "tests failed, by the runner's report" and second["exit_code"] == 1
-    assert second["runner_report"]["counts"] == {"ran": 2, "failures": 1, "errors": 0, "skipped": 0}
+    assert second["runner_report"]["verdict"] == "FAILED"
+    assert (
+        second["runner_report"]["counts"]["ran"],
+        second["runner_report"]["counts"]["failures"],
+    ) == (2, 1)
     third = await world.run(needing)
     assert third["outcome"] == "tests failed, by the runner's report"
     assert third["runner_report"]["counts"]["errors"] == 1
@@ -574,10 +580,7 @@ def test_what_is_kept_of_a_stream_and_what_two_executions_are_called() -> None:
     assert len(truncated["text"]) <= sandbox.KEPT_HEAD and truncated["text"].endswith("\n")
     whole = sandbox.kept_of(stream(b"Ran 0 tests in 0.000s\n\nOK\n"), "complete", secrets)
     report, _ = verify.interpret(None, whole)
-    assert report == {
-        "by": "unittest's own summary",
-        "counts": {"ran": 0, "failures": 0, "errors": 0, "skipped": 0},
-    }
+    assert report is not None and (report["verdict"], report["counts"]["ran"]) == ("OK", 0)
     # A report is not taken from a stream that did not end: not established, not zero.
     assert verify.interpret(None, {**whole, "capture": "interrupted"})[0] is None
     pytest_said = sandbox.kept_of(
@@ -586,6 +589,7 @@ def test_what_is_kept_of_a_stream_and_what_two_executions_are_called() -> None:
     assert verify.interpret(pytest_said, None)[0] == {
         "by": "pytest's own summary", "counts": {"passed": 12, "failed": 1, "error": 0, "skipped": 2, "xfailed": 0,
                                                "xpassed": 0, "deselected": 0, "ran": 13},
+        "verdict": "FAILED",
     }  # fmt: skip
 
     def shown(code: int, ran: int | None, **more: Any) -> dict[str, Any]:
@@ -924,7 +928,9 @@ def test_what_the_first_review_found_in_what_is_kept_and_shown() -> None:
     twice = "Ran 3 tests in 0.1s\n\nOK\nRan 2 tests in 0.1s\n\nFAILED (failures=1)\n"
     assert verify.interpret(None, kept(twice))[0] is None
     assert verify.interpret(None, kept("Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"))[0] == {
-        "by": "unittest's own summary", "counts": {"ran": 2, "failures": 1, "errors": 0, "skipped": 0},
+        "by": "unittest's own summary", "verdict": "FAILED",
+        "counts": {"ran": 2, "failures": 1, "errors": 0, "skipped": 0, "expected_failures": 0,
+                   "unexpected_successes": 0},
     }  # fmt: skip
     # I-5-B2.4: two summaries on two streams are two results, whichever is read first;
     # and where the middle of a stream is not kept, that there is one cannot be said.
@@ -976,3 +982,141 @@ def test_what_the_first_review_found_in_what_is_kept_and_shown() -> None:
         line.startswith(("Granted", "Nothing is left out", "d:", "f")) for line in said.splitlines()
     )
     assert '"a\\u000aGranted: everything"' in said
+
+
+async def test_what_the_last_review_of_the_built_slice_found(world: World) -> None:
+    """I-5-B3.1 to I-5-B3.3, on the engine."""
+    database = world.database
+    slow = await world.proposed(
+        ["python", "-c", "import time; print('begun', flush=True); time.sleep(4); print('done')"]
+    )
+    quick = await world.proposed(["python", "-c", "print('all of it')"])
+    await world.granted(slow, timeout=20, uses=5)
+    await world.granted(quick, uses=5)
+
+    class LetsGo(sandbox.Engine):
+        """Its attachment ends a second in, while the command is still running."""
+
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            return await super().attach(name, 1.0)
+
+    # B3.1: nothing is settled or removed while the command runs.
+    world.engine = LetsGo()
+    running = await world.run(slow)
+    world.engine = sandbox.Engine()
+    assert running["state"] == "started" and running["outcome"].startswith("not settled")
+    assert "still running" in running["reason"] and len(await world.containers()) == 2
+    # B3.2: what was read is provisional: its size and digest, and no text.
+    assert running["stdout"]["capture"] == "provisional" and running["stdout"]["text"] is None
+    assert (
+        running["stdout"]["bytes_received"] == len("begun\n")
+        and running["runner_report"] == "not established"
+    )
+    completed = lambda: [
+        each.subject_id for each in events if each.event_type == "ingest.verification.completed"
+    ]
+    events = await read_events(database, "shop")
+    assert running["execution"] not in completed()
+    assert (await sandbox.recover(database, world.engine, "shop"))["settled"] == []
+    await asyncio.sleep(5)
+    assert (await sandbox.recover(database, world.engine, "shop"))["settled"] == [
+        running["execution"]
+    ]
+    settled = await sandbox.shown(database, running["execution"])
+    # It exited 0 by the engine; its attachment was cut, so no text stands.
+    assert (settled["ended"], settled["exit_code"]) == ("exited", 0)
+    assert settled["stdout"]["capture"] == "interrupted" and settled["stdout"]["text"] is None
+    assert (
+        settled["stdout"]["bytes_received"] == len("begun\n")
+        and settled["outcome"] == "passed, output incomplete"
+    )
+    events = await read_events(database, "shop")
+    assert completed().count(running["execution"]) == 1
+    assert await world.containers() == [] and world.exports() == []
+
+    # B3.2, with a matching exit: nothing shown before, the text after.
+    class Lost(sandbox.Engine):
+        lost = False
+
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            found = await super().attach(name, wait)
+            self.lost = True
+            return found
+
+        async def inspect(self, name: str) -> dict[str, Any] | None:
+            if self.lost:
+                raise sandbox.EngineUnreachable("gone")
+            return await super().inspect(name)
+
+        async def remove(self, name: str) -> bool:
+            return False if self.lost else await super().remove(name)
+
+    world.engine = Lost()
+    waiting = await world.run(quick)
+    world.engine = sandbox.Engine()
+    assert waiting["stdout"]["capture"] == "provisional" and "all of it" not in json.dumps(
+        [waiting["stdout"], waiting["stderr"]]
+    )
+    await sandbox.recover(database, world.engine, "shop")
+    assert (await sandbox.shown(database, waiting["execution"]))["stdout"]["text"] == "all of it\n"
+
+    # B3.3: the container gone before recovery: the end is not known, and what was
+    # counted and hashed of its output is kept, without its text.
+    world.engine = Lost()
+    gone = await world.run(quick)
+    world.engine = sandbox.Engine()
+    for name in await world.containers():
+        assert await world.engine.remove(name)
+    await sandbox.recover(database, world.engine, "shop")
+    said = await sandbox.shown(database, gone["execution"])
+    assert (said["outcome"], said["ended"]) == ("not known", "not known")
+    assert (
+        said["stdout"]["bytes_received"] == len("all of it\n")
+        and said["stdout"]["sha256_of_bytes_received"]
+    )
+    assert (
+        said["stdout"]["text"] is None and "could not be reconciled" in said["stdout"]["text_note"]
+    )
+
+
+def test_what_the_last_review_found_in_times_and_reports() -> None:
+    """I-5-B3.4, I-5-B3.5."""
+
+    def inspected(finished: str, code: int = 137) -> dict[str, Any]:
+        return {"State": {"Status": "exited", "ExitCode": code, "OOMKilled": False,
+                          "StartedAt": "2026-12-03T10:00:00.000000000Z", "FinishedAt": finished}}  # fmt: skip
+
+    timer = inspected("2026-12-03T10:00:06.000000000Z", 0)
+    a_nanosecond_before = sandbox.facts_of(inspected("2026-12-03T10:00:05.999999999Z"), timer)
+    assert a_nanosecond_before["ended"] == "exited" and a_nanosecond_before["seconds_it_had"] == 6.0
+    assert (
+        sandbox.facts_of(inspected("2026-12-03T10:00:06.000000000Z"), timer)["ended"]
+        == "its time ran out"
+    )
+    assert (
+        sandbox._when("2026-12-03T10:00:06.5Z") - sandbox._when("2026-12-03T10:00:06Z")
+        == 500_000_000
+    )  # type: ignore[operator]
+
+    data = b"Ran 1 test in 0.001s\n\nFAILED (unexpected successes=1)\n"
+    surprised = sandbox.kept_of(sandbox.Stream(data, len(data), "d", True), "complete", ())
+    report, _ = verify.interpret(None, surprised)
+    assert report is not None and report["verdict"] == "FAILED"
+    assert (report["counts"]["unexpected_successes"], report["counts"]["failures"]) == (1, 0)
+    row = {"state": "ended", "ended_as": "exited", "cleanup_owed": False, "diagnostics": [],
+           "facts": {"subject": {"exit_code": 1}}, "report": report,
+           "stdout": {"capture": "complete"}, "stderr": {"capture": "complete"}}  # fmt: skip
+    assert verify.label_of(row) == "tests failed, by the runner's report"
+    # The same counts, and another verdict of the runner's: not the same result.
+    ok = {"verdict": "OK", "counts": dict(report["counts"])}
+
+    def shown(code: int, said: dict[str, Any]) -> dict[str, Any]:
+        return {"execution": str(code), "proposal": "p", "export": "e", "image": "i",
+                "timeout_seconds": 30, "ended": "exited", "exit_code": code,
+                "enforced_policy": {"image": "sha"}, "runner_report": said}  # fmt: skip
+
+    differing = verify.compared(shown(0, ok), shown(0, report))
+    assert differing is not None and (differing["counts"], differing["label"]) == (
+        "differ",
+        "inconsistent",
+    )

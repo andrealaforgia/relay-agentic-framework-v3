@@ -473,15 +473,15 @@ def kept_of(stream: Stream, capture: str, secrets: tuple[str, ...]) -> dict[str,
     return record
 
 
-def _when(written: Any) -> float | None:
-    """A time as the engine writes it, in seconds. None for none."""
+def _when(written: Any) -> int | None:
+    """A time as the engine writes it, in whole nanoseconds, as it wrote it: two instants
+    a nanosecond apart stay apart (I-5-B3.4). None for none."""
     if not isinstance(written, str) or written.startswith("0001-"):
         return None
     try:
         whole, _, fraction = written.rstrip("Z").partition(".")
-        return datetime.fromisoformat(whole + "+00:00").timestamp() + float(
-            "0." + (fraction[:9] or "0")
-        )
+        seconds = int(datetime.fromisoformat(whole + "+00:00").timestamp())
+        return seconds * 1_000_000_000 + int((fraction[:9] or "0").ljust(9, "0"))
     except ValueError:
         return None
 
@@ -519,7 +519,8 @@ def facts_of(subject: dict[str, Any] | None, timer: dict[str, Any] | None) -> di
     if state.get("Status") != "exited" or finished is None:
         facts["ended"] = "not known"
         return facts
-    facts["seconds_it_had"] = round(finished - began, 3)
+    # Rounded only here, for a person: every decision below is of the engine's times.
+    facts["seconds_it_had"] = round((finished - began) / 1_000_000_000, 3)
     if state.get("OOMKilled"):
         facts["ended"] = "killed for memory"
     elif (
@@ -535,7 +536,7 @@ def facts_of(subject: dict[str, Any] | None, timer: dict[str, Any] | None) -> di
         if (
             state.get("ExitCode") == 137
             and timer_finished is not None
-            and timer_finished - finished < 1.0
+            and timer_finished - finished < 1_000_000_000
         ):
             # It ended by itself, by the engine's times, a moment before its timer did.
             # The times do not establish more than that, and no more is said (I-5-B2.5).
@@ -785,7 +786,9 @@ async def execute(
         async def not_launched(why: str, facts: dict[str, Any] | None = None) -> dict[str, Any]:
             return await ended("not launched", why, facts)
 
-        async def pending(attached: Attached | None, failed: BaseException) -> dict[str, Any]:
+        async def pending(
+            attached: Attached | None, failed: BaseException | None
+        ) -> dict[str, Any]:
             """It was started, or may have been, and the engine cannot now be asked how
             it ended. Nothing is concluded: what was read is kept with the row, the
             caller lets go of it, and recovery settles it from the engine's account
@@ -802,7 +805,11 @@ async def execute(
                         Jsonb({"pending": {
                             "attached_exit_code": attached.exit_code if attached else None}}),
                         safe(
-                            "the engine could not be asked how it ended "
+                            "its output stopped being read while it was still running: "
+                            "its timer ends it, and `relay ingest verify recover` then "
+                            "records how"
+                            if failed is None
+                            else "the engine could not be asked how it ended "
                             f"({type(failed).__name__}: {failed}): `relay ingest verify "
                             "recover` settles it once the engine answers",
                             secrets,
@@ -913,6 +920,11 @@ async def execute(
             except (EngineUnreachable, RuntimeError, OSError) as failed:
                 return await pending(attached, failed)
             facts = facts_of(subject, timer)
+            if ((subject or {}).get("State") or {}).get("Status") == "running":
+                # The attachment ended, and the command has not: nothing is settled or
+                # removed while it runs. Its timer ends it, and recovery records how
+                # (I-5-B3.1).
+                return await pending(attached, None)
             if facts["ended"] == "not launched":
                 return await not_launched(
                     "the engine did not start it: its timer had ended, or it could not be "
@@ -1006,6 +1018,17 @@ async def recover(
         nothing["text_note"] = "nothing was read of it: its caller was gone"
         records = [nothing, nothing] if subject is not None else None
         waiting = (row["facts"] or {}).get("pending")
+        if waiting is not None and row["stdout"] is not None and subject is None:
+            # The container is gone, and with it how the command ended. What its caller
+            # counted and hashed of its output was received all the same: that is kept,
+            # and the text is not, since nothing can now say whether it may stand
+            # (I-5-B3.3).
+            records = [
+                {**each, "capture": "interrupted", "text": None,
+                 "text_note": "no text is kept: the engine holds nothing of the container, "
+                              "and what was read could not be reconciled with how it ended"}
+                for each in (row["stdout"], row["stderr"])
+            ]  # fmt: skip
         if waiting is not None and row["stdout"] is not None and subject is not None:
             # What its caller read, kept with the row, settled now by the engine's
             # account of the exit.

@@ -564,12 +564,16 @@ def interpret(
     ran, ends = _UNITTEST_RAN.findall(text), list(_UNITTEST_END.finditer(text))
     last = _PYTEST_END.findall(text)
     if len(ran) == 1 and len(ends) == 1 and not last:
-        counts = {"ran": int(ran[0]), "failures": 0, "errors": 0, "skipped": 0}
+        # Every category unittest names, and its own verdict: a suite it calls FAILED
+        # for an unexpected success has no failure or error to count (I-5-B3.5).
+        counts = {"ran": int(ran[0]), "failures": 0, "errors": 0, "skipped": 0,
+                  "expected_failures": 0, "unexpected_successes": 0}  # fmt: skip
         for part in (ends[0].group(2) or "").split(","):
             name, _, number = part.strip().partition("=")
+            name = name.strip().replace(" ", "_")
             if name in counts and number.isdigit():
                 counts[name] = int(number)
-        report = {"by": "unittest's own summary", "counts": counts}
+        report = {"by": "unittest's own summary", "verdict": ends[0].group(1), "counts": counts}
     elif len(last) == 1 and not ran:
         found = {
             "error" if name.startswith("error") else name: int(number)
@@ -579,13 +583,17 @@ def interpret(
             # Every category pytest named is kept as it named it.
             counts = {name: found.get(name, 0) for name in _PYTEST_CATEGORIES}
             counts["ran"] = sum(counts[name] for name in _PYTEST_RAN)
-            report = {"by": "pytest's own summary", "counts": counts}
+            failed = counts["failed"] or counts["error"]
+            report = {"by": "pytest's own summary", "counts": counts,
+                      "verdict": "FAILED" if failed else "NO TESTS RAN" if not counts["ran"] else "OK"}  # fmt: skip
     return report, signs
 
 
 def _failed_tests(report: dict[str, Any] | None) -> bool:
     counts = (report or {}).get("counts") or {}
-    return any(counts.get(each, 0) for each in ("failures", "errors", "failed", "error"))
+    return (report or {}).get("verdict") == "FAILED" or any(
+        counts.get(each, 0) for each in ("failures", "errors", "failed", "error")
+    )
 
 
 def label_of(row: dict[str, Any]) -> str:
@@ -615,6 +623,22 @@ def label_of(row: dict[str, Any]) -> str:
     return "failed"
 
 
+def _stream_shown(row: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """A stream as it may be shown. Until the execution is settled, what was read of it
+    is provisional: how many bytes and their digest are shown, and no text, since
+    settlement may yet find that the text cannot stand (I-5-B3.2)."""
+    stream: dict[str, Any] | None = row[name]
+    if stream is None or row["state"] == "ended":
+        return stream
+    return {
+        "capture": "provisional",
+        "bytes_received": stream["bytes_received"],
+        "sha256_of_bytes_received": stream["sha256_of_bytes_received"],
+        "text": None,
+        "text_note": "not shown until the execution is settled",
+    }
+
+
 def as_shown_execution(row: dict[str, Any]) -> dict[str, Any]:
     facts = row["facts"] or {}
     return {
@@ -637,9 +661,11 @@ def as_shown_execution(row: dict[str, Any]) -> dict[str, Any]:
         if row["ended_as"] == "exited" else None,
         "seconds_it_had": facts.get("seconds_it_had"),
         "engine": facts,
-        "stdout": row["stdout"],
-        "stderr": row["stderr"],
-        "runner_report": row["report"] or "not established",
+        "stdout": _stream_shown(row, "stdout"),
+        "stderr": _stream_shown(row, "stderr"),
+        "runner_report": (row["report"] or "not established")
+        if row["state"] == "ended"
+        else "not established",
         "signs_of_the_sandbox": row["diagnostics"] or [],
         "tool_versions": "not established",
         "observed_behaviour": "none: an execution makes no behaviour observed",
@@ -667,7 +693,10 @@ def compared(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any] | 
     if any(each == "not established" for each in reports):
         counts = "could not be compared"
     else:
-        counts = "the same" if reports[0]["counts"] == reports[1]["counts"] else "differ"
+        # The runner's verdict with its counts: a suite that failed for an unexpected
+        # success is not the same result as one that passed.
+        alike = all(reports[0].get(each) == reports[1].get(each) for each in ("verdict", "counts"))
+        counts = "the same" if alike else "differ"
     label = (
         "inconsistent" if "differ" in (exits, counts)
         else "not comparable" if counts == "could not be compared"

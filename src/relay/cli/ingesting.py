@@ -688,7 +688,7 @@ def _execution_text(said: dict[str, Any]) -> str:
     lines.append(
         "  the runner's report: not established"
         if report == "not established"
-        else f"  the runner's report, by {report['by']}: "
+        else f"  the runner's report, by {report['by']}: {report.get('verdict', '')} "
         + ", ".join(f"{count} {name}" for name, count in report["counts"].items())
     )
     for sign in said["signs_of_the_sandbox"]:
