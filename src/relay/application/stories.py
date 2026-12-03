@@ -3035,6 +3035,7 @@ ON_INGEST = {
         {"asked", "proposal", "timeout", "runs", "days", "export", "image", "as_shown"}
     ),
     "ingest_verify_disallow": frozenset({"asked", "proposal", "as_shown"}),
+    "ingest_answer": frozenset({"asked", "question", "kind", "text", "intended", "as_shown"}),
 }
 
 
@@ -3075,6 +3076,47 @@ async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receip
                         f"all, {now['calls_admitted']} admitted so far"
                         + ("" if cost is None else f"; and spend at most ${cost} at API prices"),
                     )
+            elif action.action == "ingest_answer":
+                from relay.ingest import claims, questions
+                from relay.ingest.runs import Refused as CannotAnswer
+                from relay.ingest.runs import _lock as lock_ingest
+
+                about = await (
+                    await connection.execute(
+                        "SELECT run_id FROM ingest_questions WHERE question_id::text = %s "
+                        "AND project_id = %s",
+                        (said["question"], project_id),
+                    )
+                ).fetchone()
+                if about is None:
+                    raise ActionRefused(f"{project_id} has no question {said['question']}")
+                # Under the lock every change of what a run's readers see takes.
+                await lock_ingest(connection, project_id)
+                of_run = await claims._read(connection, about["run_id"])
+                try:
+                    made = await questions.answer(
+                        connection, of_run, said["question"], kind=said["kind"],
+                        text=None if said["text"] == "(none)" else said["text"],
+                        intended=None if said["intended"] == "(none)" else said["intended"],
+                        held_to=said["as_shown"], by=action.principal.identity,
+                    )  # fmt: skip
+                except CannotAnswer as refused:
+                    raise ActionRefused(str(refused)) from None
+                receipt = (
+                    Receipt(
+                        "stale",
+                        "nothing changed: this question has been decided since it was shown",
+                    )
+                    if made is None
+                    else Receipt(
+                        "effective",
+                        f"question {said['question']} is {made['kind'].replace('_', ' ')}, as "
+                        f"decision revision {made['revision']}"
+                        + (f"; intended: claim {made['intended_claim']}"
+                           if made["intended_claim"] else "")
+                        + ". It is not evidence of what the code does",
+                    )
+                )  # fmt: skip
             elif action.action.startswith("ingest_verify_"):
                 from relay.ingest import verify
                 from relay.ingest.runs import Refused as IngestRefused

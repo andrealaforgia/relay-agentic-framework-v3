@@ -558,6 +558,79 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 f"for the source of {project_id}"
             )
             basis = f"ingest:{doing}:{provider}:{held_to}"
+        elif doing == "answer":
+            from relay.ingest import behaviours, claims, questions, runs
+
+            # The text is last, and may hold anything: it is not split.
+            _, named, kind, intended, said_text = (asked or "").split("|", 4)
+            async with relay.pool.connection() as connection:
+                about = await (
+                    await connection.execute(
+                        "SELECT run_id FROM ingest_questions WHERE question_id::text = %s "
+                        "AND project_id = %s",
+                        (named.lower(), project_id),
+                    )
+                ).fetchone()
+            if about is None:
+                raise CannotDecide(
+                    f"{project_id} has no question {named}: `relay ingest questions` lists them"
+                )
+            found = await claims.read(relay.pool, str(about["run_id"]))
+            everything = claims.shown(found)
+            question = next(
+                each for each in questions.shown(found) if each["question"] == named.lower()
+            )
+            by_claim = {each["claim"]: each for each in everything}
+            between = [by_claim[each] for each in question["subject"].get("claims", [])
+                       if each in by_claim]  # fmt: skip
+            if "claim" in question["subject"] and question["subject"]["claim"] in by_claim:
+                between = [by_claim[question["subject"]["claim"]]]
+            if intended and intended.lower() not in [each["claim"] for each in between]:
+                raise CannotDecide(f"{intended} is not one of the claims this question is between")
+            if intended and question["about"] != "part":
+                raise CannotDecide("--intended is for a question about a part of a behaviour")
+            if kind == "answered" and not (said_text.strip() or intended):
+                raise CannotDecide("an answer says something")
+            del behaviours, runs
+            answering = {
+                "answered": "answer", "deferred": "defer", "unknown": "say it is not known of",
+                "not_applicable": "say it does not apply:",
+            }[kind]  # fmt: skip
+            shown = (
+                f"In {project_id}, you are about to {answering} this question:\n\n"
+                f"  {visible(question['prompt'])}\n\n"
+                f"Why it is asked: {visible(question['why_it_cannot_be_established'])}\n"
+                f"It holds up: {', '.join(claims.quoted(each) for each in question['holds_up'])}\n"
+                + "".join(
+                    f"\nClaim {each['claim']}: {visible(each['statement'])}\n"
+                    + "".join(f"    cites {cited['citation']}\n" for cited in each["citations"])
+                    for each in between
+                )
+                + (f"\nYou say: {visible(said_text.strip())}\n" if said_text.strip() else "")
+                + (
+                    f"\nYou name claim {intended.lower()} as the rule that is intended.\n"
+                    if intended
+                    else ""
+                )
+                + (
+                    f"\nThe decision in force now is revision "
+                    f"{question['decision']['revision']}: "
+                    f"{question['decision']['kind'].replace('_', ' ')}. This replaces it; it "
+                    "is kept.\n"
+                    if question["decision"]
+                    else "\nNo decision has been made of it yet.\n"
+                )
+                + f"\n{questions.NOT_EVIDENCE}\n"
+            )
+            action = "ingest_answer"
+            payload = {"asked": asked or "", "question": named.lower(), "kind": kind,
+                       # A decision carries every field it has, each saying something:
+                       # where there is no text, or no claim, that is what is said.
+                       "text": said_text.strip() or "(none)",
+                       "intended": intended.lower() or "(none)",
+                       "as_shown": question["held_to"]}  # fmt: skip
+            to = f"{answering} question {named.lower()} of {project_id}"
+            basis = f"ingest:answer:{named.lower()}:{question['held_to']}"
         elif doing in ("verify-allow", "verify-disallow") and len(typed) == (
             5 if doing == "verify-allow" else 2
         ):

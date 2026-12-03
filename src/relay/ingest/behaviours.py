@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from relay.ingest import inventory
+from relay.ingest import inventory, questions
 from relay.persistence.database import Connection
 
 SCHEMA = "relay.ingest.proposal/2"
@@ -359,7 +359,15 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
                 == (identity, part["kind"], part["position"])
                 and str(each["claim_id"]) in by_claim
             ]
-            parts.append(_part(part, under, by_claim, contradicts))
+            made = _part(part, under, by_claim, contradicts)
+            made["intent"] = _intent(found, str(identity), made, by_claim)
+            made["differs_from_a_confirmed_rule"] = bool(
+                made["intent"]
+                and made["intent"]["claim"]
+                and made["earned_by"]
+                and made["intent"]["claim"] not in [each["claim"] for each in made["earned_by"]]
+            )
+            parts.append(made)
         counts = {state: sum(each["state"] == state for each in parts) for state in
                   (INFERRED, DOCUMENTED, UNQUALIFIED, NOTHING)}  # fmt: skip
         said.append(
@@ -380,7 +388,18 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
                 else "in part"
                 if counts[INFERRED]
                 else "no",
-                "intended": None,
+                # Unset until the Product Owner has decided of a part which claim states the
+                # rule that is meant (I-6). A document saying something decides nothing.
+                "intended": (
+                    f"decided for {decided} of {len(parts)} part(s)"
+                    if (
+                        decided := sum(
+                            bool(each["intent"] and each["intent"]["claim"]) for each in parts
+                        )
+                    )
+                    else None
+                ),
+                "for_investigation": any(each["differs_from_a_confirmed_rule"] for each in parts),
                 "desired": None,
                 "nothing_was_run": True,
                 "disputed": any(each["contradictions"] for each in parts),
@@ -388,6 +407,40 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
             }
         )
     return said
+
+
+def _intent(
+    found: dict[str, Any], behaviour: str, part: dict[str, Any], by_claim: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """What the Product Owner has decided of a part, if anything: the decision in force
+    for the part's one question, and what earlier ones said. Intent is decided of a
+    part, once: two decisions cannot give it two rules (I-6-R2.7)."""
+    key = questions.part_key(behaviour, part["kind"], part["position"])
+    question = next(
+        (each for each in found.get("questions", []) if each["subject_key"] == key), None
+    )
+    if question is None:
+        return None
+    mine = [each for each in found["decisions"] if each["question_id"] == question["question_id"]]
+    if not mine:
+        return None
+    latest = mine[-1]
+    claim = None if latest["intended_claim"] is None else str(latest["intended_claim"])
+    return {
+        "question": str(question["question_id"]),
+        "decision": str(latest["decision_id"]),
+        "revision": latest["revision"],
+        "kind": latest["kind"],
+        "by": latest["decided_by"],
+        "text": latest["text"],
+        "claim": claim,
+        "statement": by_claim[claim]["statement"] if claim in by_claim else None,
+        "earlier": [
+            {"revision": each["revision"], "kind": each["kind"],
+             "claim": None if each["intended_claim"] is None else str(each["intended_claim"])}
+            for each in mine[:-1]
+        ],
+    }  # fmt: skip
 
 
 def _part(
@@ -523,6 +576,31 @@ def _under(part: dict[str, Any], strong: bool = False) -> list[str]:
             f"The document: {_one_line(otherwise['document']['statement'])} (claim "
             f"{otherwise['document']['claim']}, {cites(otherwise['document']['citations'])}). "
             "Reported by their proposer; Relay checked that the cited lines exist"
+        )
+    intent = part.get("intent")
+    if intent is not None:
+        whose = f"by decision {intent['revision']} of the Product Owner ({_one_line(intent['by'])})"
+        if intent["claim"]:
+            said.append(
+                f"intended, {whose}: {_one_line(intent['statement'] or '')} (claim "
+                f"{intent['claim']}). A decision is not evidence of what the code does"
+            )
+        else:
+            said.append(
+                f"intended is {intent['kind'].replace('_', ' ')}, {whose}"
+                + (f": {_one_line(intent['text'])}" if intent["text"] else "")
+            )
+        for earlier in intent["earlier"]:
+            said.append(
+                f"an earlier decision, revision {earlier['revision']}, was "
+                f"{earlier['kind'].replace('_', ' ')}"
+                + (f" and named claim {earlier['claim']}" if earlier["claim"] else "")
+            )
+    if part.get("differs_from_a_confirmed_rule"):
+        said.append(
+            ("**for investigation.**" if strong else "for investigation.")
+            + " The implementation differs from a rule the Product Owner confirmed. Both "
+            "claims are kept, each with its own evidence"
         )
     for contradiction in part["contradictions"]:
         if "claims" in contradiction:

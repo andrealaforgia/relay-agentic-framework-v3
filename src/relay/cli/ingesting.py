@@ -10,6 +10,10 @@
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
+    relay ingest questions [derive] [--run RUN]
+    relay ingest ask TEXT... --about CLAIM
+    relay ingest answer QUESTION (--text T | --defer | --unknown | --not-applicable)
+                                 [--intended CLAIM]
     relay ingest verify [--run RUN]
     relay ingest verify propose [--in DIR] [-- PROGRAM ARGUMENT...]
     relay ingest verify export
@@ -53,7 +57,7 @@ from relay.persistence.database import Pool
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
-    "architecture", "behaviours", "verify",
+    "architecture", "behaviours", "verify", "questions", "ask",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -127,6 +131,16 @@ def add_parser(commands: Any, which: str) -> None:
         help="for discover: what the model is asked about (default architecture)",
     )
     ingesting.add_argument("--capability", help="for behaviours: only those of this capability")
+    ingesting.add_argument("--about", help="for ask: the claim the question is about")
+    ingesting.add_argument("--text", dest="answer_text", help="for answer: what you answer")
+    ingesting.add_argument("--defer", action="store_true", help="for answer: not now")
+    ingesting.add_argument("--unknown", action="store_true", help="for answer: it is not known")
+    ingesting.add_argument(
+        "--not-applicable", action="store_true", help="for answer: the question does not apply"
+    )
+    ingesting.add_argument(
+        "--intended", help="for answer: the claim that states the rule that is meant"
+    )
     ingesting.add_argument("--timeout", help="for verify allow: seconds a run of it may take")
     ingesting.add_argument("--runs", help="for verify allow: how many executions (default 3)")
     ingesting.add_argument("--in", dest="directory", help="for verify propose: the directory")
@@ -151,6 +165,8 @@ def as_a_decision(asked: argparse.Namespace) -> str:
     of them as typed."""
     if asked.words[0] == "verify":
         return _a_verify_decision(asked)
+    if asked.words[0] == "answer":
+        return _an_answer(asked)
     doing, rest = asked.words[0], asked.words[1:]
     takes = {
         "allow": {"days", "with_uncommitted"},
@@ -182,6 +198,39 @@ def as_a_decision(asked: argparse.Namespace) -> str:
             "`relay ingest limit RUN` sets --calls, --budget, or both: neither was given"
         )
     return f"limit|{rest[0]}|{asked.calls or 'keep'}|{asked.budget or 'keep'}"
+
+
+def _an_answer(asked: argparse.Namespace) -> str:
+    """`relay ingest answer QUESTION …`, as the deciding path takes it. The text is last,
+    since it may hold anything."""
+    kinds = [
+        name
+        for name, given in (("answered", asked.answer_text is not None or asked.intended),
+                            ("deferred", asked.defer), ("unknown", asked.unknown),
+                            ("not_applicable", asked.not_applicable))
+        if given
+    ]  # fmt: skip
+    takes = {"project", "request_id", "words", "answer_text", "defer", "unknown",
+             "not_applicable", "intended", "run"}  # fmt: skip
+    given = {
+        name
+        for name, value in vars(asked).items()
+        if name not in ("command", "verb", "target", "text", "reason")
+        and value not in (None, False, [], "none", "auto", "standard")
+    }
+    if stray := sorted(given - takes):
+        named = ", ".join("--" + each.replace("_", "-") for each in stray)
+        raise ValueError(f"`relay ingest answer` does not take {named}: nothing was done")
+    if len(asked.words) != 2:
+        raise ValueError("`relay ingest answer` takes one question, by its identity")
+    if len(kinds) != 1:
+        raise ValueError(
+            "an answer is one of: --text (with or without --intended), --defer, --unknown, "
+            "--not-applicable"
+        )
+    if "|" in asked.words[1] or "|" in (asked.intended or ""):
+        raise ValueError("that is not something that can be asked")
+    return f"answer|{asked.words[1]}|{kinds[0]}|{asked.intended or ''}|{asked.answer_text or ''}"
 
 
 def _a_verify_decision(asked: argparse.Namespace) -> str:
@@ -662,6 +711,83 @@ async def _discovered(
     return ended(code, done["state"], None, **done)
 
 
+async def _questions(
+    asked: argparse.Namespace, pool: Pool, doing: str, project: str, run: str,
+    words: list[str], ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest questions [derive]` and `relay ingest ask`: what is asked of the
+    Product Owner, and why. Answering is `relay ingest answer`, which is theirs."""
+    from relay.ingest import behaviours, questions
+
+    if doing == "questions" and words not in ([], ["derive"]):
+        return ended(2, "refused", "`relay ingest questions` takes `derive`, or nothing")
+    made: list[tuple[dict[str, Any], bool]] = []
+    if doing == "ask" or words == ["derive"]:
+        async with pool.connection() as connection, connection.transaction():
+            found = await claims._read(connection, uuid.UUID(run))
+            if found["project_id"] != project:
+                return ended(2, "refused", f"run {run} is not of {project}")
+            await runs._lock(connection, project)
+            everything = claims.shown(found)
+            if doing == "ask":
+                if asked.about is None or not words:
+                    return ended(2, "refused", "`relay ingest ask TEXT... --about CLAIM`")
+                made.append(
+                    await questions.ask(
+                        connection, found, everything, asked.about, " ".join(words), "operator"
+                    )
+                )
+            else:
+                made = await questions.derive(
+                    connection, found, behaviours.shown(found, everything)
+                )
+            if any(new for _, new in made):
+                at = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+                assert at is not None
+                await claims._revise(
+                    connection, found["run_id"], found["claims_revision"] + 1, "decision",
+                    None, at["at"],
+                )  # fmt: skip
+        await _publish_claims(pool, [run])
+    found = await claims.read(pool, run)
+    if found["project_id"] != project:
+        return ended(2, "refused", f"run {run} is not of {project}")
+    listed = questions.shown(found)
+    new = [str(row["question_id"]) for row, is_new in made if is_new]
+    if not asked.json:
+        for each in listed:
+            mark = " (new)" if each["question"] in new else ""
+            print(_line("", f"{each['question']}  [{each['state']}]{mark} {each['prompt']}"))
+            print(_line("  ", f"holds up: {', '.join(each['holds_up'])}"))
+            print(_line("  ", f"why it is asked: {each['why_it_cannot_be_established']}"))
+            if each["decision"] is None:
+                print(_line("  ", f"without an answer: {each['without_an_answer']}"))
+            else:
+                decision = each["decision"]
+                print(
+                    _line(
+                        "  ",
+                        f"decision {decision['revision']} by {decision['by']}: "
+                        f"{decision['kind'].replace('_', ' ')}"
+                        + (f". {decision['text']}" if decision["text"] else "")
+                        + (f" Intended: claim {decision['intended_claim']}"
+                           if decision["intended_claim"] else ""),
+                    )
+                )  # fmt: skip
+            for claim in each["subject"].get("claims", []):
+                print(f"  between: claim {claim}")
+        if not listed:
+            print(
+                "No question is asked of this run. `relay ingest questions derive` makes "
+                "those that follow by rule from what is recorded."
+            )
+        else:
+            print(
+                f"`relay ingest answer QUESTION` is the Product Owner's. {questions.NOT_EVIDENCE}"
+            )
+    return ended(0, "listed", None, run=run, questions=listed, new=new)
+
+
 def _execution_text(said: dict[str, Any]) -> str:
     """One execution, for a terminal: the facts first, then what was made of them."""
     lines = [
@@ -987,7 +1113,10 @@ async def run(
         "--finish": asked.finish, "--stage": asked.stage is not None,
         "--conflicts": asked.conflicts, "--capability": asked.capability is not None,
         "--timeout": asked.timeout is not None, "--runs": asked.runs is not None,
-        "--in": asked.directory is not None,
+        "--in": asked.directory is not None, "--about": asked.about is not None,
+        "--text": asked.answer_text is not None, "--defer": asked.defer,
+        "--unknown": asked.unknown, "--not-applicable": asked.not_applicable,
+        "--intended": asked.intended is not None,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -999,6 +1128,12 @@ async def run(
             "--timeout",
             "--runs",
             "--in",
+            "--about",
+            "--text",
+            "--defer",
+            "--unknown",
+            "--not-applicable",
+            "--intended",
             "--status",
             "--disputed",
             "--days",
@@ -1009,6 +1144,8 @@ async def run(
         },
         "status": {"--run", "--project"},
         "verify": {"--run", "--project", "--in"},
+        "questions": {"--run", "--project"},
+        "ask": {"--run", "--project", "--about"},
         "report": {"--run", "--project"},
         "resume": set(),
         "forget": set(),
@@ -1199,6 +1336,10 @@ async def run(
                 whose = await runs.read(pool, identity)
                 if whose is None or whose["project_id"] != project:
                     return ended(2, "refused", f"{project} has no ingestion run {identity}")
+            if doing in ("questions", "ask"):
+                if project is None or identity is None:
+                    return ended(2, "refused", "which run is meant could not be told")
+                return await _questions(asked, pool, doing, project, identity, words, ended)
             if doing == "verify":
                 if project is None or identity is None:
                     return ended(2, "refused", "which run is meant could not be told")

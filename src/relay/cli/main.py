@@ -1942,6 +1942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if asked.command == "ingest" and (
             asked.words[:1] in (["allow"], ["disallow"], ["limit"])
             or asked.words[:2] in (["verify", "allow"], ["verify", "disallow"])
+            or asked.words[:1] == ["answer"]
         ):
             # The Product Owner's decisions about ingestion: shown, confirmed with the
             # passphrase, and answered with a receipt, as every decision is (D-34).
