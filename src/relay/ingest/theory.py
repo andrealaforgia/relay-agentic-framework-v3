@@ -1,0 +1,698 @@
+"""A published theory (slice I-7): an immutable record of what Relay holds of a project
+at one moment, from one ingestion run, with readiness as it was assessed.
+
+A candidate is built from one consistent read of everything it rests on, and validated
+with no model. It becomes the project's accepted theory only where its run is of the
+trunk, nothing of what it was built from has changed, the accepted version is still the
+one it was built against, and the remote's trunk is at its commit. Anything else is
+kept as what it was, and the accepted theory is unchanged. A theory is published even
+when partial: what is missing is in it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+from relay.application.redaction import Unclassifiable, redact_text
+from relay.ingest import (
+    behaviours,
+    claims,
+    projections,
+    questions,
+    readiness,
+    reviews,
+    runs,
+    verify,
+)
+from relay.ingest.runs import Refused
+from relay.persistence.database import Connection, Pool
+from relay.persistence.ledger import append_event
+
+SCHEMA = "relay.theory/1"
+THEORY, OVERVIEW = "theory.json", "overview.md"
+Hold = Callable[[str], Awaitable[None]]
+
+
+async def observe_trunk(project: dict[str, Any], root: str) -> dict[str, Any]:
+    """Where the remote has the project's trunk, read now. `commit` is None where it
+    could not be read: nothing is then said of the trunk (I-7-R3.2)."""
+    from relay.git.checkout import resolve_ref  # the lookup the workflow itself makes
+
+    ref = f"refs/heads/{project['trunk']}"
+    del root
+    try:
+        head = await resolve_ref(str(project["repository"]), ref, timeout=20.0)
+    except Exception as unreachable:  # noqa: BLE001 - whatever it is, nothing is known of the trunk
+        return {"repository": project["repository"], "ref": ref, "commit": None,
+                "why": str(unreachable)[:200]}  # fmt: skip
+    return {"repository": project["repository"], "ref": ref, "commit": head,
+            "why": None if head else "the remote has no such ref"}  # fmt: skip
+
+
+async def _inputs(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
+    """Everything a candidate rests on, read in this transaction."""
+    found = await claims._read(connection, run)
+    record = await (
+        await connection.execute("SELECT * FROM ingestion_runs WHERE run_id = %s", (run,))
+    ).fetchone()
+    assert record is not None
+    rows = await (
+        await connection.execute(
+            "SELECT path, version, state, kind, content FROM ingest_inventory WHERE run_id = %s "
+            "ORDER BY path",
+            (run,),
+        )
+    ).fetchall()
+    gaps = await (
+        await connection.execute(
+            "SELECT directory, reason FROM ingest_gaps WHERE run_id = %s ORDER BY position", (run,)
+        )
+    ).fetchall()
+    listed = await verify.listing(connection, run)
+    exports = {
+        each["identity"]: each["manifest"]
+        for each in await (
+            await connection.execute(
+                "SELECT identity, manifest FROM ingest_verify_exports WHERE run_id = %s", (run,)
+            )
+        ).fetchall()
+    }
+    handoff = await (
+        await connection.execute(
+            "SELECT * FROM ingest_handoff_checks WHERE run_id = %s ORDER BY checked_at DESC LIMIT 1",
+            (run,),
+        )
+    ).fetchone()
+    acknowledged = await (
+        await connection.execute(
+            "SELECT event_id, payload FROM events WHERE project_id = %s "
+            "AND event_type = 'behaviour.integrated' AND payload->>'push_acknowledged' = 'true' "
+            "ORDER BY sequence DESC LIMIT 1",
+            (record["project_id"],),
+        )
+    ).fetchone()
+    return {
+        "found": found,
+        "run": {**dict(record), "rows": [dict(each) for each in rows], "gaps": [dict(each) for each in gaps]},
+        "commands": listed["commands"],
+        "exports": exports,
+        "handoff": None if handoff is None else {
+            "check": str(handoff["check_id"]), "commit": handoff["commit_hash"],
+            "findings": handoff["findings"], "remote_commit": handoff["remote_commit"],
+            "configuration_digest": handoff["configuration_digest"],
+            "checked_at": handoff["checked_at"].isoformat(),
+            "valid_until": handoff["valid_until"].isoformat(),
+            "in_time": None,
+        },
+        "acknowledged": None if acknowledged is None else {
+            "event": str(acknowledged["event_id"]), "revision": acknowledged["payload"].get("revision"),
+            "trunk": acknowledged["payload"].get("trunk"),
+        },
+    }  # fmt: skip
+
+
+def identity_of(inputs: dict[str, Any]) -> str:
+    """A digest of everything a candidate was built from: the run and its claims
+    revision, every verification of it, its handoff check, what its integration rests
+    on, and the version of the rules. The same inputs are the same version (I-7.1)."""
+    found, run = inputs["found"], inputs["run"]
+    said = {
+        "rules": readiness.RULES,
+        "schema": SCHEMA,
+        "run": str(run["run_id"]),
+        "forgotten": run["forgotten_at"] is not None,
+        "claims_revision": found["claims_revision"],
+        "claims_digest": found["revisions"][-1]["digest"] if found["revisions"] else None,
+        "commands": [
+            {"command": each["command"], "grant": each["grant"],
+             "executions": [
+                 {name: execution[name] for name in ("execution", "state", "ended", "exit_code",
+                                                     "export", "image", "runner_report")}
+                 | {"captures": [(execution[stream] or {}).get("capture") for stream in ("stdout", "stderr")]}
+                 for execution in each["executions"]
+             ]}
+            for each in inputs["commands"]
+        ],
+        "exports": sorted(inputs["exports"]),
+        "handoff": None if inputs["handoff"] is None else inputs["handoff"]["check"],
+        "acknowledged": inputs["acknowledged"],
+    }  # fmt: skip
+    return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
+    """The content of a candidate, from what was read. Nothing else is asked."""
+    found, run = inputs["found"], inputs["run"]
+    everything = claims.shown(found)
+    shown_behaviours = behaviours.shown(found, everything)
+    asked = questions.shown(found)
+    standing = reviews.standing(found)
+    handoff = inputs["handoff"]
+    if handoff is not None:
+        handoff = {**handoff, "in_time": handoff["valid_until"] >= at.isoformat()
+                   and handoff["commit"] == run["commit_hash"]}  # fmt: skip
+    assessed = readiness.assess(
+        run=run, claims_shown=everything, shown_behaviours=shown_behaviours,
+        questions_shown=asked, standing=standing, commands=inputs["commands"],
+        exports=inputs["exports"],
+        handoff=handoff if handoff and handoff["in_time"] else None,
+        acknowledged_integration=inputs["acknowledged"],
+    )  # fmt: skip
+    nothing_inferred = [
+        each["behaviour"] for each in shown_behaviours
+        if not any(part["kind"] == "outcome" and part["state"] == behaviours.INFERRED for part in each["parts"])
+    ]  # fmt: skip
+    return {
+        "schema": SCHEMA,
+        "project": run["project_id"],
+        "run": str(run["run_id"]),
+        "snapshot": {"commit": run["commit_hash"], "branch": run["branch"],
+                     "of_the_projects_trunk": run["on_trunk"],
+                     "with_uncommitted_source": run["include_dirty"],
+                     "scopes": run["configuration"]["scopes"] or ["the whole checkout"]},
+        "claims_revision": found["claims_revision"],
+        "generated_at": at.isoformat(),
+        "claims": everything,
+        "behaviours": shown_behaviours,
+        "questions": asked,
+        "review_standing": standing,
+        "reviews": reviews.shown(found),
+        "verification": inputs["commands"],
+        "readiness": {**assessed, "assessed_at": at.isoformat(), "handoff_check": handoff,
+                      "integration": inputs["acknowledged"]},
+        "not_known": {
+            "not_listed_by_the_run": [f"{each['directory']}: {each['reason']}" for each in run["gaps"]],
+            "questions_with_no_decision": [each["question"] for each in asked if each["decision"] is None],
+            "claims_not_reviewed": sorted(
+                each["claim"] for each in everything
+                if not any(about["standing"] == "accepted by a reviewer"
+                           for about in standing.get(each["claim"], []))
+            ),
+            "behaviours_with_no_inferred_outcome": nothing_inferred,
+            # A part with nothing under it is a gap, and is said as one (I-7-R2.3).
+            "parts_with_nothing_under_them": [
+                f"{each['behaviour']} {part['kind']} {part['position']}"
+                for each in shown_behaviours for part in each["parts"]
+                if part["state"] == behaviours.NOTHING
+            ],
+            "observed": "nothing: no execution is related to a behaviour",
+        },
+    }  # fmt: skip
+
+
+async def validated(
+    connection: Connection,
+    inputs: dict[str, Any],
+    content: dict[str, Any],
+    secrets: tuple[str, ...],
+) -> list[str]:
+    """Why a candidate cannot be a theory, with no model asked. None of these is that it
+    is partial (I-7 section 1)."""
+    run, found = inputs["run"], inputs["found"]
+    why: list[str] = []
+    if run["state"] != "published":
+        why.append(f"the run is {run['state']}, and not published")
+    if run["forgotten_at"] is not None and run["include_dirty"]:
+        why.append("the run was forgotten: what it kept of uncommitted source is gone")
+    known = {each["claim"] for each in content["claims"]}
+    rows = {each["path"]: each for each in run["rows"]}
+    for claim in content["claims"]:
+        for cited in claim["citations"]:
+            row = rows.get(cited["path"])
+            if row is None or row["content"] != cited["content"]:
+                why.append(
+                    f"claim {claim['claim']} cites {cited['path']} as the run does not have it"
+                )
+                continue
+            data = await claims._content(connection, run, {**row, "version": cited["version"]})
+            if isinstance(data, str):
+                why.append(f"claim {claim['claim']}: {cited['path']}: {data}")
+            elif cited["lines"] and cited["lines"][1] > claims.lines_of(data):
+                why.append(
+                    f"claim {claim['claim']} cites lines of {cited['path']} that are not there"
+                )
+    for relation in found["relations"]:
+        if (
+            relation["type"] == "contradicts"
+            and not {str(relation["source_claim"]), str(relation["target_claim"])} <= known
+        ):
+            why.append("a recorded contradiction has an end that is not in the theory")
+    for behaviour in content["behaviours"]:
+        for part in behaviour["parts"]:
+            if any(each["claim"] not in known for each in part["claims"]):
+                why.append(
+                    f"behaviour {behaviour['behaviour']} rests on a claim that is not in the theory"
+                )
+    try:
+        if redact_text(json.dumps(content, sort_keys=True, default=str), secrets) != json.dumps(
+            content, sort_keys=True, default=str
+        ):
+            why.append("it holds a value that is known to be secret")
+    except Unclassifiable:
+        why.append("redaction could not classify something in it")
+    return why
+
+
+def overview(content: dict[str, Any], version: int | None) -> bytes:
+    """The theory for a person: made from the stored version alone."""
+    said = [
+        f"# Project theory of {content['project']}",
+        "",
+        (
+            f"Version {version if version is not None else 'not accepted'}, schema `{content['schema']}`, "
+            f"from run `{content['run']}` at commit `{content['snapshot']['commit']}`, generated at "
+            f"{content['generated_at']}."
+        ),
+        "",
+        (
+            "This is what Relay holds, with what it rests on. Nothing in it was observed by "
+            "running a behaviour. A reviewer's acceptance verifies nothing. Readiness is by "
+            "component, and is not a grade of the repository."
+        ),
+        "",
+        (
+            f"{len(content['claims'])} claim(s), {len(content['behaviours'])} behaviour(s), "
+            f"{len(content['questions'])} question(s)."
+        ),
+        "",
+        "## Readiness, by component",
+        "",
+    ]
+    for each in content["readiness"]["components"]:
+        levels = ", ".join(
+            name.replace("_", " ") for name in ("discovered", "verified", "maintenance_ready")
+            if each[name]["holds"]
+        ) or "none"  # fmt: skip
+        said.append(f"- `{claims._plain(each['component'])}`: {levels}")
+        for name in ("discovered", "verified", "maintenance_ready"):
+            for gate in each[name]["gates"]:
+                if not gate["holds"]:
+                    said.append(f"  - not {name.replace('_', ' ')}: {claims._plain(gate['gate'])}. "
+                                f"{claims._plain(gate['why_not'] or '')}")  # fmt: skip
+                    break
+    said += ["", "## For investigation", ""]
+    marked = [
+        (behaviour, part) for behaviour in content["behaviours"] for part in behaviour["parts"]
+        if part["differs_from_a_confirmed_rule"]
+    ]  # fmt: skip
+    for behaviour, part in marked:
+        said.append(
+            f"- `{claims._plain(behaviour['component'])}`, {part['kind']} {part['position']}: the "
+            "implementation differs from a rule the Product Owner confirmed (decision "
+            f"`{part['intent']['decision']}`, claim `{part['intent']['claim']}`). Both claims "
+            "are kept, each with its own evidence."
+        )
+        for otherwise in part["a_document_says_otherwise"]:
+            for side in ("inferred", "document"):
+                said.append(
+                    f"  - {side}: claim `{otherwise[side]['claim']}`, "
+                    + ", ".join(f"`{cited}`" for cited in otherwise[side]["citations"])
+                )
+    if not marked:
+        said.append("Nothing is marked for investigation.")
+    said += ["", "## Not known", ""]
+    for name, value in content["not_known"].items():
+        count = len(value) if isinstance(value, list) else value
+        said.append(f"- {name.replace('_', ' ')}: {count}")
+    return ("\n".join(said) + "\n").encode()
+
+
+def files_of(content: dict[str, Any], version: int | None) -> dict[str, bytes]:
+    whole = {**content, "version": version}
+    return {
+        THEORY: (json.dumps(whole, indent=2, sort_keys=True, default=str) + "\n").encode(),
+        OVERVIEW: overview(content, version),
+    }
+
+
+async def accepted_of(connection: Connection, project: str) -> dict[str, Any] | None:
+    row = await (
+        await connection.execute(
+            "SELECT t.* FROM ingest_accepted_theory a JOIN ingest_theories t USING (theory_id) "
+            "WHERE a.project_id = %s",
+            (project,),
+        )
+    ).fetchone()
+    return dict(row) if row else None
+
+
+async def publish(
+    pool: Pool, project: str, run: str, *, secrets: tuple[str, ...] = (), hold: Hold | None = None,
+    observe: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] = observe_trunk,
+) -> dict[str, Any]:  # fmt: skip
+    """Publish a run's theory: build a candidate, validate it, and accept it where it
+    may be accepted. What came of it, and the theory the project has accepted now."""
+
+    async def at(point: str) -> None:
+        if hold is not None:
+            await hold(point)
+
+    try:
+        identity = uuid.UUID(run)
+    except ValueError:
+        raise Refused(f"there is no ingestion run {run}") from None
+    # A failing baseline's question is derived first, in a transaction of its own: so
+    # that publication does not change what it is about to read (I-7-R3.5).
+    async with pool.connection() as connection, connection.transaction():
+        await runs._lock(connection, project)
+        before = await _inputs(connection, identity)
+        if before["run"]["project_id"] != project:
+            raise Refused(f"{project} has no ingestion run {run}")
+        if await derive_baselines(connection, before):
+            now = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+            assert now is not None
+            await claims._revise(
+                connection,
+                identity,
+                before["found"]["claims_revision"] + 1,
+                "decision",
+                None,
+                now["at"],
+            )
+    async with pool.connection() as connection:
+        await connection.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        try:
+            inputs = await _inputs(connection, identity)
+            based_on = await accepted_of(connection, project)
+            now = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+            assert now is not None
+            content = built(inputs, now["at"])
+            reasons = await validated(connection, inputs, content, secrets)
+            the_project = await (
+                await connection.execute("SELECT * FROM projects WHERE project_id = %s", (project,))
+            ).fetchone()
+            assert the_project is not None
+        finally:
+            await connection.execute("ROLLBACK")
+    input_identity = identity_of(inputs)
+    digest = hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+    await at("built")
+    observed = await observe(dict(the_project), str(inputs["run"]["root"]))
+    await at("observed")
+    async with pool.connection() as connection, connection.transaction():
+        # Under the lock every writer of a candidate's inputs takes (I-7-R3.3).
+        await runs._lock(connection, project)
+        same = await (
+            await connection.execute(
+                "SELECT * FROM ingest_theories WHERE project_id = %s AND input_identity = %s "
+                "AND state = 'accepted'",
+                (project, input_identity),
+            )
+        ).fetchone()
+        if same is not None:
+            made = dict(same)  # the same inputs are the same version
+        else:
+            again = identity_of(await _inputs(connection, identity))
+            current = await accepted_of(connection, project)
+            run_now = inputs["run"]
+            state, why = "accepted", list(reasons)
+            if reasons:
+                state = "failed"
+            elif again != input_identity:
+                state, why = "superseded", ["what it was built from changed before it was accepted"]
+            elif (None if current is None else current["theory_id"]) != (
+                None if based_on is None else based_on["theory_id"]
+            ):
+                state, why = "superseded", ["another theory was accepted while this was built"]
+            elif not run_now["on_trunk"]:
+                state, why = (
+                    "not_of_the_trunk",
+                    [
+                        (
+                            "its run is not of the project's trunk: it is a theory of its own "
+                            "snapshot, and is not the project's accepted one"
+                        )
+                    ],
+                )
+            elif observed["commit"] != run_now["commit_hash"]:
+                state, why = "trunk_not_established", [
+                    "the remote's trunk could not be read" if observed["commit"] is None
+                    else f"the remote's trunk is at {observed['commit']}, and not at this run's commit"
+                ]  # fmt: skip
+            elif (
+                current is not None
+                and current["content"]["snapshot"]["commit"] == run_now["commit_hash"]
+            ):
+                # Two runs of one commit: the later pin is the later observation.
+                earlier = await (
+                    await connection.execute(
+                        "SELECT (SELECT recorded_at FROM ingestion_runs WHERE run_id = %s) < "
+                        "(SELECT recorded_at FROM ingestion_runs WHERE run_id = %s) AS older",
+                        (identity, current["run_id"]),
+                    )
+                ).fetchone()
+                if earlier is not None and earlier["older"]:
+                    state, why = "superseded", ["a later run of this commit is already accepted"]
+            version = None
+            if state == "accepted":
+                row = await (
+                    await connection.execute(
+                        "SELECT coalesce(max(version), 0) + 1 AS next FROM ingest_theories "
+                        "WHERE project_id = %s",
+                        (project,),
+                    )
+                ).fetchone()
+                assert row is not None
+                version = row["next"]
+            files = files_of(content, version)
+            inserted = await (
+                await connection.execute(
+                    "INSERT INTO ingest_theories (theory_id, project_id, run_id, version, state, "
+                    "input_identity, based_on, content, digest, reasons, trunk_observation, files) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
+                    (uuid.uuid7(), project, identity, version, state, input_identity,
+                     None if based_on is None else based_on["theory_id"],
+                     Jsonb(json.loads(json.dumps(content, default=str))), digest, Jsonb(why),
+                     Jsonb(observed),
+                     Jsonb({name: projections.digest(data) for name, data in files.items()})),
+                )
+            ).fetchone()  # fmt: skip
+            assert inserted is not None
+            made = dict(inserted)
+            if state == "accepted":
+                await connection.execute(
+                    "INSERT INTO ingest_accepted_theory (project_id, theory_id) VALUES (%s, %s) "
+                    "ON CONFLICT (project_id) DO UPDATE SET theory_id = EXCLUDED.theory_id",
+                    (project, made["theory_id"]),
+                )
+            await append_event(
+                connection, project,
+                "ingest.theory.published" if state == "accepted" else "ingest.theory.not_accepted",
+                subject_id=str(made["theory_id"]),
+                payload={"theory": str(made["theory_id"]), "run": run, "version": version,
+                         "state": state, "reasons": why, "digest": digest,
+                         "input_identity": input_identity},
+            )  # fmt: skip
+    await at("accepted")
+    return {
+        "theory": str(made["theory_id"]), "state": made["state"], "version": made["version"],
+        "reasons": made["reasons"], "digest": made["digest"], "run": run,
+        "trunk": made["trunk_observation"],
+    }  # fmt: skip
+
+
+async def derive_baselines(connection: Connection, inputs: dict[str, Any]) -> bool:
+    """Make the question of each reproducible failing baseline that has none: of that
+    command, that export, that runtime and that result. Whether any was made."""
+    made = False
+    for command in inputs["commands"]:
+        about = readiness.history_of(command)
+        if about["history"] != "reproducible" or not about["failing"]:
+            continue
+        counts = (about["report"] or {}).get("counts")
+        _, new = await questions._make(
+            connection, inputs["found"], kind="baseline", key=about["key"],
+            subject={"key": about["key"], "command": command["command"], "export": about["export"],
+                     "argv": command["argv"], "directory": command["directory"],
+                     "report": about["report"], "executions": about["qualifying"]},
+            prompt=f"The baseline of {json.dumps(command['argv'])} in {command['directory']} fails "
+                   f"the same way each time ({json.dumps(counts)}). Is that a known limitation "
+                   "that maintenance work can go on with?",
+            reason="its executions agree, and they fail: only the Product Owner can say "
+                   "whether work may proceed on that baseline",
+            consequence="the component is not verified while this is not accepted",
+            scopes=[command["directory"]], priority=questions.CONFLICT, by="relay",
+        )  # fmt: skip
+        made = made or new
+    return made
+
+
+async def project_files(pool: Pool, project: str, root: Path) -> dict[str, Any]:
+    """Write the accepted theory's two files, from the pointer and nothing else: the
+    version that is accepted now, whoever asks and whenever (I-7-R2.3). Each file is
+    written over nothing or over something Relay wrote; a person's edit is kept, and
+    said. What became of each file."""
+    async with pool.connection() as connection:
+        accepted = await accepted_of(connection, project)
+        if accepted is None:
+            return {"version": None, "files": {}}
+        ours = await (
+            await connection.execute(
+                "SELECT files FROM ingest_theories WHERE project_id = %s AND files IS NOT NULL",
+                (project,),
+            )
+        ).fetchall()
+    files = files_of(accepted["content"], accepted["version"])
+    said: dict[str, str] = {}
+    try:
+        place = projections.Place(root)
+    except projections.Boundary as refused:
+        raise runs.BoundaryRefused(str(refused)) from None
+    with place:
+        held = place.knowledge()
+        for name, data in files.items():
+            written = {each["files"][name] for each in ours if name in each["files"]}
+            left = projections.advance(held, name, data, written | {projections.digest(data)})
+            said[name] = "at this version" if left is None else left
+    return {"version": accepted["version"], "theory": str(accepted["theory_id"]), "files": said}
+
+
+# The handoff check, and whether an assessment still applies.
+
+VALID_FOR_HOURS = 24
+ROLES_OF_THE_PATH = ("analyst", "verifier", "builder")
+GATE_ROLES = ("qa", "sentinel")
+
+
+def established_by(findings: list[Any], project: str) -> dict[str, dict[str, Any]]:
+    """What `relay doctor` found, as the prerequisites of maintenance work, one at a
+    time: each established, or not, with what was seen. A pass with no eligible worker
+    is a prerequisite met and a route not established (I-7.6, I-7-R2.1)."""
+
+    def of(*named: str, roles: tuple[str, ...] = ()) -> dict[str, Any]:
+        mine = [
+            each for each in findings
+            if each.what in named
+            or any(each.what in (f"a worker for the {role}", f"the bounds of a {role}",
+                                 f"the {role}'s definition") for role in roles)
+        ]  # fmt: skip
+        wanted = len(named) + 3 * len(roles)
+        failing = [f"{each.what}: {each.saw}" for each in mine if not each.ok]
+        missing = wanted - len(mine)
+        return {
+            "established": not failing and missing <= 0,
+            "saw": [f"{each.what}: {each.saw}" for each in mine],
+            "why_not": "; ".join(failing)
+            or (f"{missing} of what it needs was not looked at" if missing > 0 else None),
+        }
+
+    return {
+        "workspace": of("the installation's settings", "Git", "Docker", "the oracle's image"),
+        "worker_route": of("the Claude CLI", roles=ROLES_OF_THE_PATH),
+        "gates": of(roles=GATE_ROLES),
+        "trunk_can_be_read": of(f"the repository of {project}"),
+    }
+
+
+async def handoff_check(
+    pool: Pool, project: str, run: str, findings: list[Any], configuration: dict[str, Any],
+    observe: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] = observe_trunk,
+) -> dict[str, Any]:  # fmt: skip
+    """Record the non-mutating check before maintenance work: what was established, on
+    what configuration, where the remote has the trunk, and until when it is good. It
+    makes no commit, pushes nothing and starts no worker. It does not establish that
+    this installation may integrate: only an acknowledged push does (I-7-R3.1)."""
+    found = await runs.read(pool, run)
+    if found is None or found["project_id"] != project:
+        raise Refused(f"{project} has no ingestion run {run}")
+    async with pool.connection() as connection:
+        the_project = await (
+            await connection.execute("SELECT * FROM projects WHERE project_id = %s", (project,))
+        ).fetchone()
+    assert the_project is not None
+    observed = await observe(dict(the_project), str(found["root"]))
+    established = established_by(findings, project)
+    if observed["commit"] is None:
+        established["trunk_can_be_read"] = {
+            "established": False, "saw": [], "why_not": f"the remote's trunk could not be read: {observed['why']}",
+        }  # fmt: skip
+    digest = hashlib.sha256(
+        json.dumps(configuration, sort_keys=True, default=str).encode()
+    ).hexdigest()
+    async with pool.connection() as connection, connection.transaction():
+        await runs._lock(connection, project)
+        row = await (
+            await connection.execute(
+                "INSERT INTO ingest_handoff_checks (check_id, run_id, project_id, commit_hash, "
+                "findings, configuration_digest, remote_commit, valid_until) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, clock_timestamp() + make_interval(hours => %s)) "
+                "RETURNING *",
+                (uuid.uuid7(), found["run_id"], project, found["commit_hash"], Jsonb(established),
+                 digest, observed["commit"], VALID_FOR_HOURS),
+            )
+        ).fetchone()  # fmt: skip
+        assert row is not None
+        await append_event(
+            connection, project, "ingest.handoff.checked", subject_id=str(row["check_id"]),
+            payload={"check": str(row["check_id"]), "run": run,
+                     "established": {name: each["established"] for name, each in established.items()},
+                     "remote_commit": observed["commit"]},
+        )  # fmt: skip
+    return {
+        "check": str(row["check_id"]), "run": run, "commit": found["commit_hash"],
+        "remote_commit": observed["commit"], "established": established,
+        "integration": "not established by this check: only an acknowledged push to the trunk is",
+        "checked_at": row["checked_at"].isoformat(), "valid_until": row["valid_until"].isoformat(),
+    }  # fmt: skip
+
+
+async def applies_now(
+    pool: Pool, accepted: dict[str, Any], *, observed: dict[str, Any],
+    configuration: dict[str, Any] | None, worker_route_now: bool | None, at: Any = None,
+) -> dict[str, Any]:  # fmt: skip
+    """Whether an accepted theory's assessment still applies, read now and written
+    nowhere: its handoff check is within its time and is still the run's latest; the
+    remote's trunk is at its commit; the configuration is what that check read; and the
+    worker route is still there (I-7-R2.2, I-7-R3.2). Each is yes, no or not known."""
+    content = accepted["content"]
+    check = content["readiness"]["handoff_check"]
+    async with pool.connection() as connection:
+        now = await (
+            await connection.execute(
+                "SELECT clock_timestamp() AS at, (SELECT check_id FROM ingest_handoff_checks "
+                "WHERE run_id = %s ORDER BY checked_at DESC LIMIT 1) AS latest, "
+                "(SELECT configuration_digest FROM ingest_handoff_checks WHERE check_id::text = %s) "
+                "AS digest",
+                (accepted["run_id"], (check or {}).get("check", "")),
+            )
+        ).fetchone()
+    assert now is not None
+
+    def said(holds: bool | None) -> str:
+        return "not known" if holds is None else "yes" if holds else "no"
+
+    digest_now = (
+        None if configuration is None
+        else hashlib.sha256(json.dumps(configuration, sort_keys=True, default=str).encode()).hexdigest()
+    )  # fmt: skip
+    facts = {
+        "the_trunk_is_at_its_commit": said(
+            None
+            if observed["commit"] is None
+            else observed["commit"] == content["snapshot"]["commit"]
+        ),
+        "its_handoff_check_is_in_time": said(
+            # By the time the assessment itself says it is good until: nothing is written
+            # when that time passes, and nothing needs to be. `at` is for tests.
+            None if check is None else check["valid_until"] >= (at or now["at"]).isoformat()
+        ),
+        "its_handoff_check_is_the_latest": said(
+            None if check is None else str(now["latest"]) == check["check"]
+        ),
+        "the_configuration_is_unchanged": said(
+            None if check is None or digest_now is None else digest_now == now["digest"]
+        ),
+        "the_worker_route_is_there": said(worker_route_now),
+    }
+    return {
+        "applies": "yes" if all(each == "yes" for each in facts.values())
+        else "no" if "no" in facts.values() else "not known",
+        **facts,
+        "remote_trunk": observed,
+    }  # fmt: skip

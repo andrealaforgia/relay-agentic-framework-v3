@@ -100,6 +100,8 @@ def _decision(row: dict[str, Any]) -> dict[str, Any]:
         "kind": row["kind"],
         "text": row["text"],
         "intended_claim": None if row["intended_claim"] is None else str(row["intended_claim"]),
+        # The one effect that lets a failing baseline stand: said explicitly, or not at all.
+        "accepts_limitation": bool(row.get("accepts_limitation")),
         "by": row["decided_by"],
         "at": row["decided_at"].isoformat(),
     }
@@ -208,6 +210,7 @@ async def ask(
 async def answer(
     connection: Connection, found: dict[str, Any], question: str, *, kind: str,
     text: str | None, intended: str | None, held_to: str, by: str,
+    accepts_limitation: bool = False,
 ) -> dict[str, Any] | None:  # fmt: skip
     """Record a decision, as a new revision, and a claims revision for what readers now
     see. None where the decision in force is not the one the answer was shown against:
@@ -231,7 +234,12 @@ async def answer(
     # As it was written: what is known to be secret in it is matched as it is, wherever
     # the text is later sent (I-6-B2.2).
     text = (text or "").strip() or None
-    if kind == "answered" and text is None and intended is None:
+    if accepts_limitation and (row["subject_kind"] != "baseline" or kind != "answered"):
+        raise Refused(
+            "--accept-limitation accepts a failing baseline as a known limitation: it is "
+            "for a question about a baseline"
+        )
+    if kind == "answered" and text is None and intended is None and not accepts_limitation:
         raise Refused("an answer says something: --text, or for a conflict --intended")
     if text is not None and (len(text) > LONGEST or not claims._can_store(text)):
         raise Refused(f"an answer's text is at most {LONGEST} characters that can be stored")
@@ -257,11 +265,12 @@ async def answer(
     made = await (
         await connection.execute(
             "INSERT INTO ingest_decisions (decision_id, question_id, revision, kind, text, "
-            "intended_claim, affected, decided_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-            "RETURNING *",
+            "intended_claim, affected, decided_by, accepts_limitation) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
             (uuid.uuid7(), identity, (latest["revision"] if latest else 0) + 1, kind, text,
              chosen, Jsonb(row["subject"].get("claims") or
-                           ([row["subject"]["claim"]] if "claim" in row["subject"] else [])), by),
+                           ([row["subject"]["claim"]] if "claim" in row["subject"] else [])), by,
+             accepts_limitation),
         )
     ).fetchone()  # fmt: skip
     assert made is not None

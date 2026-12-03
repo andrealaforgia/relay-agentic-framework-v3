@@ -279,6 +279,12 @@ class Place:
             self.close()
             raise
 
+    def knowledge(self) -> int:
+        """`.relay/knowledge/`, where the accepted theory's files are (I-7)."""
+        held = _below(self._held[1], "knowledge")
+        self._held.append(held)
+        return held
+
     def of_run(self, run: str) -> int:
         runs = _below(self.ingest, "runs")
         self._held.append(runs)

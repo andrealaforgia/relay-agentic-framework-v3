@@ -1030,7 +1030,9 @@ class Integration:
         if not sent:
             async with self._pool.connection() as connection:
                 return _receipt_of(await _intent(connection, intent_id))
-        return await self._converged(intent_id)
+        # The remote accepted this installation's push of this revision to this ref:
+        # the one thing that establishes that it may integrate there (I-7-R3.1).
+        return await self._converged(intent_id, acknowledged=True)
 
     async def _heard(self, send_id: uuid.UUID, heard: str, reason: str) -> None:
         """Put on record what Git said to one send, and wait until it is."""
@@ -1223,7 +1225,9 @@ class Integration:
             return IntegrationReceipt(Outcome.PENDING, intent["batch_id"], intent["refusal"])
         return await self._send(intent_id)
 
-    async def _converged(self, intent_id: uuid.UUID) -> IntegrationReceipt:
+    async def _converged(
+        self, intent_id: uuid.UUID, acknowledged: bool = False
+    ) -> IntegrationReceipt:
         async with self._pool.connection() as connection, connection.transaction():
             located = await _intent(connection, intent_id)
             behaviour, row = await _locked_behaviour(
@@ -1277,6 +1281,9 @@ class Integration:
                     "intent_id": str(intent_id),
                     "revision": intent["candidate_revision"],
                     "trunk": intent["trunk"],
+                    # Whether the remote acknowledged this push, or the revision was
+                    # only found on the trunk afterwards: the second shows no permission.
+                    "push_acknowledged": acknowledged,
                 },
                 correlation_id=row["correlation_id"],
             )

@@ -562,7 +562,7 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
             from relay.ingest import behaviours, claims, questions, runs
 
             # The text is last, and may hold anything: it is not split.
-            _, named, kind, intended, said_text = (asked or "").split("|", 4)
+            _, named, kind, intended, accepting, said_text = (asked or "").split("|", 5)
             async with relay.pool.connection() as connection:
                 about = await (
                     await connection.execute(
@@ -589,7 +589,9 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 raise CannotDecide(f"{intended} is not one of the claims this question is between")
             if intended and question["about"] != "part":
                 raise CannotDecide("--intended is for a question about a part of a behaviour")
-            if kind == "answered" and not (said_text.strip() or intended):
+            if accepting and question["about"] != "baseline":
+                raise CannotDecide("--accept-limitation is for a question about a baseline")
+            if kind == "answered" and not (said_text.strip() or intended or accepting):
                 raise CannotDecide("an answer says something")
             del behaviours, runs
             answering = {
@@ -613,6 +615,20 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                     else ""
                 )
                 + (
+                    # As it was shown: this command, this export, this result (I-7-R3.5).
+                    "\nYOU ACCEPT THIS FAILING BASELINE AS A KNOWN LIMITATION: "
+                    f"{json.dumps(question['subject'].get('argv'))} in "
+                    f"{claims.quoted(str(question['subject'].get('directory')))}, of export "
+                    f"{str(question['subject'].get('export'))[:16]}, which gives "
+                    f"{json.dumps(question['subject'].get('report'))}. A different failure is "
+                    "another question.\n"
+                    if accepting
+                    else "\nThis answer does not accept the failing baseline: the component "
+                    "stays not verified.\n"
+                    if question["about"] == "baseline"
+                    else ""
+                )
+                + (
                     f"\nThe decision in force now is revision "
                     f"{question['decision']['revision']}: "
                     f"{question['decision']['kind'].replace('_', ' ')}. This replaces it; it "
@@ -628,6 +644,7 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                        # where there is no text, or no claim, that is what is said.
                        "text": said_text.strip() or "(none)",
                        "intended": intended.lower() or "(none)",
+                       "accepts": "yes" if accepting else "no",
                        "as_shown": question["held_to"]}  # fmt: skip
             to = f"{answering} question {named.lower()} of {project_id}"
             basis = f"ingest:answer:{named.lower()}:{question['held_to']}"

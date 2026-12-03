@@ -628,6 +628,16 @@ async def _end(
         facts = {**facts, "subject": {**facts["subject"],
                                       "error": safe(facts["subject"]["error"], secrets)}}  # fmt: skip
     async with pool.connection() as connection, connection.transaction():
+        # Under the lock a publication holds from its last read to its acceptance: an
+        # execution ends before that read, or after that acceptance (I-7-R3.3).
+        whose = await (
+            await connection.execute(
+                "SELECT project_id FROM ingest_verifications WHERE execution_id = %s", (execution,)
+            )
+        ).fetchone()
+        if whose is None:
+            return False
+        await runs._lock(connection, whose["project_id"])
         row = await (
             await connection.execute(
                 "UPDATE ingest_verifications SET state = 'ended', ended_as = %s, reason = %s, "
@@ -751,6 +761,14 @@ async def execute(
                     f"execution {unfinished['execution_id']} of this run is not finished: "
                     "`relay ingest verify recover` settles what a caller left"
                 )
+            # What the export holds, kept by its identity: so that a path can be credited
+            # to an execution of it later (I-7-R3.6).
+            await connection.execute(
+                "INSERT INTO ingest_verify_exports (run_id, identity, manifest) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING",
+                (found["run_id"], export.identity,
+                 Jsonb({each.path: each.oid for each in export.files})),
+            )  # fmt: skip
             await connection.execute(
                 "INSERT INTO ingest_verifications (execution_id, run_id, project_id, proposal_id, "
                 "grant_revision, state, owner_token, owner_host, owner_pid, owner_started, "

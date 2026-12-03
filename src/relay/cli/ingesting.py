@@ -10,6 +10,9 @@
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
+    relay ingest publish [--run RUN]
+    relay ingest readiness [--component C]
+    relay ingest handoff-check [--run RUN]
     relay ingest review [--claim CLAIM]... [--with codex|claude] [--rounds N]
                         [--send-authored] [--informed-by DECISION]
     relay ingest review round REVIEW | retry REVIEW [--with claude] | escalate REVIEW
@@ -18,7 +21,7 @@
     relay ingest questions [derive] [--run RUN]
     relay ingest ask TEXT... --about CLAIM
     relay ingest answer QUESTION (--text T | --defer | --unknown | --not-applicable)
-                                 [--intended CLAIM]
+                                 [--intended CLAIM] [--accept-limitation]
     relay ingest verify [--run RUN]
     relay ingest verify propose [--in DIR] [-- PROGRAM ARGUMENT...]
     relay ingest verify export
@@ -63,6 +66,7 @@ SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
     "architecture", "behaviours", "verify", "questions", "ask", "review", "reviews",
+    "publish", "readiness", "handoff-check",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -156,6 +160,12 @@ def add_parser(commands: Any, which: str) -> None:
         help="for review respond: a provider this response may be sent to",
     )
     ingesting.add_argument("--about", help="for ask: the claim the question is about")
+    ingesting.add_argument("--component", help="for readiness: one component, by its path")
+    ingesting.add_argument(
+        "--accept-limitation",
+        action="store_true",
+        help="for answer: accept a failing baseline, as shown, as a known limitation",
+    )
     ingesting.add_argument("--text", dest="answer_text", help="for answer: what you answer")
     ingesting.add_argument("--defer", action="store_true", help="for answer: not now")
     ingesting.add_argument("--unknown", action="store_true", help="for answer: it is not known")
@@ -229,13 +239,14 @@ def _an_answer(asked: argparse.Namespace) -> str:
     since it may hold anything."""
     kinds = [
         name
-        for name, given in (("answered", asked.answer_text is not None or asked.intended),
+        for name, given in (("answered", asked.answer_text is not None or asked.intended
+                             or asked.accept_limitation),
                             ("deferred", asked.defer), ("unknown", asked.unknown),
                             ("not_applicable", asked.not_applicable))
         if given
     ]  # fmt: skip
     takes = {"project", "request_id", "words", "answer_text", "defer", "unknown",
-             "not_applicable", "intended", "run"}  # fmt: skip
+             "not_applicable", "intended", "run", "accept_limitation"}  # fmt: skip
     given = {
         name
         for name, value in vars(asked).items()
@@ -254,7 +265,11 @@ def _an_answer(asked: argparse.Namespace) -> str:
         )
     if "|" in asked.words[1] or "|" in (asked.intended or ""):
         raise ValueError("that is not something that can be asked")
-    return f"answer|{asked.words[1]}|{kinds[0]}|{asked.intended or ''}|{asked.answer_text or ''}"
+    accepting = "accept" if asked.accept_limitation else ""
+    return (
+        f"answer|{asked.words[1]}|{kinds[0]}|{asked.intended or ''}|{accepting}|"
+        f"{asked.answer_text or ''}"
+    )
 
 
 def _a_verify_decision(asked: argparse.Namespace) -> str:
@@ -735,6 +750,113 @@ async def _discovered(
             for note in published:
                 print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
+
+
+def _readiness_text(component: dict[str, Any]) -> list[str]:
+    lines = [_line("", f"{component['component']}:")]
+    for level in ("discovered", "verified", "maintenance_ready"):
+        about = component[level]
+        lines.append(f"  {level.replace('_', ' ')}: {'yes' if about['holds'] else 'no'}")
+        for gate in about["gates"]:
+            lines.append(
+                _line("    ", f"{'holds' if gate['holds'] else 'DOES NOT HOLD'}: {gate['gate']}"
+                              + ("" if gate["holds"] else f". {gate['why_not']}"))
+            )  # fmt: skip
+    lines.append(
+        "  can: " + ", ".join(
+            f"{name.removeprefix('can_').replace('_', ' ')} "
+            f"({value if isinstance(value, str) else 'yes' if value else 'no'})"
+            for name, value in component["capabilities"].items()
+        )
+    )  # fmt: skip
+    return lines
+
+
+async def _theory(
+    asked: argparse.Namespace, pool: Pool, broker: Any, doing: str, project: str,
+    run: str | None, ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest publish`, `readiness` and `handoff-check` (slice I-7)."""
+    from relay.application.redaction import known_secrets
+    from relay.cli import doctor
+    from relay.ingest import theory
+    from relay.runtime import settings_of
+
+    if doing == "handoff-check":
+        assert run is not None
+        findings = await doctor.examine(pool, broker)
+        made = await theory.handoff_check(pool, project, run, findings, await settings_of(pool))
+        if not asked.json:
+            for name, each in made["established"].items():
+                print(
+                    _line("", f"{name.replace('_', ' ')}: "
+                              + ("established" if each["established"] else f"NOT established. {each['why_not']}"))
+                )  # fmt: skip
+            print(f"integration: {made['integration']}")
+            print(
+                f"Recorded as check {made['check']}, good until {made['valid_until']}. Nothing "
+                "was committed, pushed or started. `relay ingest publish` assesses readiness with it."
+            )
+        return ended(0, "checked", None, **made)
+    if doing == "publish":
+        assert run is not None
+        made = await theory.publish(pool, project, run, secrets=known_secrets(os.environ))
+        files = await theory.project_files(pool, project, Path.cwd())
+        if not asked.json:
+            if made["state"] == "accepted":
+                print(f"theory version {made['version']} of {project} is accepted (run {run})")
+            else:
+                print(_line("", f"not accepted ({made['state'].replace('_', ' ')}): "
+                                + "; ".join(made["reasons"])))  # fmt: skip
+                print(
+                    f"The accepted theory is unchanged: version {files['version']}."
+                    if files["version"] is not None
+                    else "No theory of this project is accepted."
+                )
+            for name, state in files["files"].items():
+                print(_line("  ", f".relay/knowledge/{name}: {state}"))
+        return ended(
+            0 if made["state"] == "accepted" else 4, made["state"], None, **made, files=files
+        )
+    async with pool.connection() as connection:
+        accepted = await theory.accepted_of(connection, project)
+        the_project = await (
+            await connection.execute("SELECT * FROM projects WHERE project_id = %s", (project,))
+        ).fetchone()
+    if accepted is None:
+        return ended(2, "refused", f"no theory of {project} is accepted: `relay ingest publish`")
+    assert the_project is not None
+    findings = await doctor.examine(pool, broker)
+    route = theory.established_by(findings, project)["worker_route"]["established"]
+    found = await runs.read(pool, str(accepted["run_id"]))
+    assert found is not None
+    now = await theory.applies_now(
+        pool, accepted, observed=await theory.observe_trunk(dict(the_project), str(found["root"])),
+        configuration=await settings_of(pool), worker_route_now=route,
+    )  # fmt: skip
+    assessed = accepted["content"]["readiness"]
+    components = [
+        each
+        for each in assessed["components"]
+        if asked.component is None or each["component"] == asked.component
+    ]
+    if asked.component is not None and not components:
+        return ended(2, "refused", f"the accepted theory has no component {asked.component}")
+    if not asked.json:
+        print(
+            f"Readiness of {project}, as assessed at {assessed['assessed_at']} in theory version "
+            f"{accepted['version']}. {assessed['note']}"
+        )
+        print(
+            f"Does that assessment still apply? {now['applies']}: "
+            + "; ".join(f"{name.replace('_', ' ')}: {value}" for name, value in now.items()
+                        if name not in ("applies", "remote_trunk"))
+        )  # fmt: skip
+        for each in components:
+            for line in _readiness_text(each):
+                print(line)
+    return ended(0, "shown", None, version=accepted["version"], theory=str(accepted["theory_id"]),
+                 assessed_at=assessed["assessed_at"], applies_now=now, components=components)  # fmt: skip
 
 
 def _review_text(view: dict[str, Any]) -> str:
@@ -1409,7 +1531,8 @@ async def run(
         "--intended": asked.intended is not None, "--claim": bool(asked.claim),
         "--with": asked.with_ is not None, "--rounds": asked.review_rounds is not None,
         "--send-authored": asked.send_authored, "--informed-by": asked.informed_by is not None,
-        "--send-to": bool(asked.send_to),
+        "--send-to": bool(asked.send_to), "--component": asked.component is not None,
+        "--accept-limitation": asked.accept_limitation,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -1433,6 +1556,8 @@ async def run(
             "--send-authored",
             "--informed-by",
             "--send-to",
+            "--component",
+            "--accept-limitation",
             "--status",
             "--disputed",
             "--days",
@@ -1445,6 +1570,9 @@ async def run(
         "verify": {"--run", "--project", "--in"},
         "questions": {"--run", "--project"},
         "reviews": {"--run", "--project"},
+        "publish": {"--run", "--project"},
+        "readiness": {"--project", "--component"},
+        "handoff-check": {"--run", "--project"},
         "review": {
             "--run",
             "--project",
@@ -1480,7 +1608,7 @@ async def run(
     unread = (
         words
         if doing in ("discover", "architecture", "behaviours", "allowed", "proposals", "status",
-                     "report")
+                     "report", "publish", "readiness", "handoff-check")
         else words[1:]
         if doing == "claims" and words[:1] == ["publish"]
         else []
@@ -1646,6 +1774,10 @@ async def run(
                 whose = await runs.read(pool, identity)
                 if whose is None or whose["project_id"] != project:
                     return ended(2, "refused", f"{project} has no ingestion run {identity}")
+            if doing in ("publish", "readiness", "handoff-check"):
+                if project is None or (identity is None and doing != "readiness"):
+                    return ended(2, "refused", "which run is meant could not be told")
+                return await _theory(asked, pool, broker, doing, project, identity, ended)
             if doing in ("review", "reviews"):
                 if project is None or identity is None:
                     return ended(2, "refused", "which run is meant could not be told")

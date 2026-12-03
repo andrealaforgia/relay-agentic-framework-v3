@@ -3035,7 +3035,9 @@ ON_INGEST = {
         {"asked", "proposal", "timeout", "runs", "days", "export", "image", "as_shown"}
     ),
     "ingest_verify_disallow": frozenset({"asked", "proposal", "as_shown"}),
-    "ingest_answer": frozenset({"asked", "question", "kind", "text", "intended", "as_shown"}),
+    "ingest_answer": frozenset(
+        {"asked", "question", "kind", "text", "intended", "accepts", "as_shown"}
+    ),
 }
 
 
@@ -3099,6 +3101,7 @@ async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receip
                         text=None if said["text"] == "(none)" else said["text"],
                         intended=None if said["intended"] == "(none)" else said["intended"],
                         held_to=said["as_shown"], by=action.principal.identity,
+                        accepts_limitation=said["accepts"] == "yes",
                     )  # fmt: skip
                 except CannotAnswer as refused:
                     raise ActionRefused(str(refused)) from None
