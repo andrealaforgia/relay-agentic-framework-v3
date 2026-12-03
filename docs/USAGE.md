@@ -559,6 +559,61 @@ The outcome shown is derived from those: `passed`; `passed, and ran no tests`; `
 
 `relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. The end of an execution is recorded before its containers and its export are removed. If a command's caller died, or something could not be removed, `relay ingest verify recover` records what the engine holds, removes what was left, and says cleanup is owed until it is gone; `relay doctor` reports such executions, with the command that recovers each run, and repairs nothing. If Docker cannot be asked how a started command ended, or the command is still running when its output stops being read, the execution is left unsettled: only the size and digest of what was read are shown, and `verify recover` settles it, once, when Docker can say how it ended.
 
+### Review by a counterpart
+
+`relay ingest review` has claims reviewed by another model, in rounds. It is a call to a model, held to the same approval, allowance and accounting as `discover`.
+
+```console
+relay ingest allow codex                  # yours: the project's source may go to Codex
+relay ingest review                       # by rule: disputed claims, behaviour outcomes, architecture
+relay ingest review --claim CLAIM --with codex
+relay ingest reviews
+relay ingest review respond REVIEW response.json --send-to codex
+relay ingest review round REVIEW
+relay ingest review retry REVIEW
+relay ingest review escalate REVIEW
+```
+
+- **What the reviewer is given:** each claim's statement, and the lines it cites, numbered, inside the request. No files, not what its author asserted of it, not who that was, and no other claim. A file over 64 KiB is given as windows around the cited lines. A request is at most 512 KiB.
+- **What it replies:** `accept`, `challenge` or `request_information` for each claim. A challenge must cite counterevidence, which Relay checks against the lines that round supplied; one that cites nothing found there is not taken.
+- **What a claim is sent on:** only if everything that went into it may be given to that reviewer under your approval. A claim from a call that was given uncommitted files is not sent to a reviewer whose approval leaves them out, even if it cites only committed ones. A claim with no citation is never reviewed.
+- **A person's words go nowhere unless you say so.** A claim you handed in is sent only with `--send-authored`; a response only with `--send-to PROVIDER`.
+- **Who reviews** follows how the run was made:
+
+  | `--collaboration` | Reviewer |
+  | --- | --- |
+  | `claude` | Claude, in a separate session that sees only the above |
+  | `auto` | Codex if it can be had; otherwise Claude, and the review says so |
+  | `claude,codex` | Codex. If it cannot be had, the review is blocked (exit `3`) and nothing is done in its place |
+
+  `counterpart.ingest: required` in the installation's settings requires Codex for every run. `--with codex` gets Codex or says why not; `--with claude` is refused where Codex is required.
+- **If a Codex review was launched and failed,** nothing falls back by itself. The round stays owed; `review retry REVIEW` tries it again, and `--with claude` hands it to Claude where Codex is not required. After three attempts with no usable reply the round is not reviewed, and the review ends as that.
+- **A response** is a JSON file with `"schema": "relay.ingest.response/1"`, the `review`, and `responses`: for each open item, `{"item": ..., "kind": "rebut" | "inform" | "concede", "statement": ..., "evidence": [...]}`. `review round` then puts the response to the reviewer.
+- **Conceding accepts nothing.** The challenged claim keeps the evidence cited against it. A better claim is another claim, with a verdict of its own.
+- **The limit is two rounds** (`--rounds`, at most three). **Reaching it is never acceptance:** what is still open is escalated, each item to one question for you. `review escalate` does the same earlier.
+
+A claim's standing is shown beside its own status, never in place of it: `accepted by a reviewer`, `challenged`, `information requested`, `escalated`, `not reviewed` (with why), and by whom: another provider, or the same provider in an independent session. Two models agreeing verifies nothing.
+
+Codex is used only through its own login, and never where `OPENAI_API_KEY` or `CODEX_API_KEY` is set. Its calls have no price Relay can cite: they count against the run's calls and are shown as of unknown cost.
+
+### Questions for you
+
+```console
+relay ingest questions derive      # make the questions that follow from what is recorded
+relay ingest questions
+relay ingest ask Which rate is charged? --about CLAIM
+relay ingest answer QUESTION --text "The document is right." --intended CLAIM
+relay ingest answer QUESTION --defer
+```
+
+- **A question is asked only of something recorded and unresolved:** a part of a behaviour where a document says otherwise than what the code is inferred to do; a claim that is disputed or was asserted unknown; a reviewer's challenge that was escalated. One question a subject.
+- **An answer is yours,** given with the passphrase: `--text`, `--defer`, `--unknown` or `--not-applicable`. Answering again makes a new revision of the decision; the earlier ones are kept, and the latest is the one in force.
+- **An answer is not evidence of what the code does.** It changes no claim and is kept apart from claims and their evidence.
+- **`--intended CLAIM`** says which of the claims in a conflict states the rule you mean. The part of the behaviour then shows what is intended, by your decision. Where that is not what the code is inferred to do, it shows **for investigation**, with both claims and their evidence. Intent is decided once for a part, so two answers cannot give it two rules.
+- **Answering an escalated challenge** closes the question. It does not make the claim accepted by a reviewer. `relay ingest review --claim CLAIM --informed-by DECISION` takes your answer to a reviewer, in a new review.
+
+Ingest's questions are listed by `relay ingest questions`. They are not in `relay inbox`.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -575,6 +630,8 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest discover --stage behaviour` | One call to a model about behaviour |
 | `relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]` | The recorded behaviours, part by part, and what was looked at for each component |
 | `relay ingest verify [propose \| export \| allow \| disallow \| run \| show \| recover]` | Propose, grant, run and read a command of the project's, in the sandbox |
+| `relay ingest review [round \| retry \| respond \| escalate]`, `relay ingest reviews` | A counterpart's review of claims, in rounds |
+| `relay ingest questions [derive]`, `relay ingest ask`, `relay ingest answer` | Questions for the Product Owner, and their decisions |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
 

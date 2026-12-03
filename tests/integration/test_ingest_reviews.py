@@ -607,3 +607,159 @@ async def test_what_a_round_gives_of_a_large_file_and_where_it_stops(
     ]
     assert one_less["bytes"] == len(f"role\n\n---\n\n{short}".encode()) <= exactly - 1
     assert exactly == len(f"role\n\n---\n\n{briefing}".encode())
+
+
+async def test_a_review_by_codex_through_the_command_and_the_real_adapter(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-6.1, AC-05, through `relay ingest review --with codex`: the real Codex adapter,
+    and an executable standing in for the client (D-20). A line present only in the
+    cited source reaches the client's stdin, and its challenge citing it is recorded."""
+    import sys
+
+    from relay.application.boundaries import Boundaries
+    from relay.providers import codex as codex_module
+    from relay.providers.boundary_suite import Observation, SuiteResult
+    from relay.providers.codex_suite import codex_boundary_digest, codex_runtime_for, host_identity
+    from relay.runtime import configure, state_directory, stated_policy
+    from tests.ingest_repository import make_repository
+    from tests.ingest_repository import run as git
+    from tests.integration.person import at_a_terminal, with_no_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    distinctive = "RATE = 1.2  # zq-only-in-the-cited-source"
+    agents = tmp_path / "home" / ".claude" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "alf-problem-analyzer.md").write_text(
+        "---\nname: alf-problem-analyzer\ndescription: Analyses.\n---\nYou review claims.\n"
+    )
+    shell = {**shell, "HOME": str(tmp_path / "home")}
+    root = make_repository(tmp_path).resolve()
+    (root / "billing" / "rate.py").write_text(distinctive + "\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "a rate")
+    git(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
+    git(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    identity = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, root).out)["run"]
+    found = await runs.read(database, identity)
+    assert found is not None
+    content = {each["path"]: each["content"] for each in found["rows"]}
+    path = "billing/rate.py"
+    proposed = await claims.propose(
+        database,
+        json.dumps({"schema": claims.SCHEMA, "run": identity, "commit": found["commit_hash"],
+                    "claims": [{**claim("rate", None), "status": "supported", "statement": "The rate is 1.5.",
+                                "evidence": [{"path": path, "lines": [1, 1], "content": content[path],
+                                              "relationship": "supports", "rationale": "r"}]}]}).encode(),
+        project="shop", by="operator:test",
+    )  # fmt: skip
+    of_rate = proposed["recorded"][0]["claim"]
+
+    # Codex cannot be had yet: asked for, it is refused, and nothing is done in its place.
+    blocked = with_no_terminal(
+        ["ingest", "review", "--with", "codex", "--send-authored", "--json"], shell, root
+    )
+    assert blocked.code == 3 and "cannot review" in json.loads(blocked.out)["message"]
+    listed = json.loads(with_no_terminal(["ingest", "reviews", "--json"], shell, root).out)[
+        "reviews"
+    ]
+    assert [each["state"] for each in listed] == ["blocked"] and await count(
+        database, "ingest_calls"
+    ) == 0
+
+    # The client, standing in; its statement of policy and its pass on this host; and
+    # the Product Owner's approval of the project's source for it.
+    home = tmp_path / "codex"
+    home.mkdir()
+    cli = home / "codex"
+    fixtures = Path(__file__).parent.parent / "fixtures" / "codex" / "acting_codex.py"
+    cli.write_text(f'#!/bin/sh\nCODEX_STANDIN="{home}" exec "{sys.executable}" "{fixtures}" "$@"\n')
+    cli.chmod(0o755)
+    (home / "script.json").write_text(json.dumps([{
+        "when": "CLAIM", "reply": {"verdicts": [verdict(
+            of_rate, "challenge", "The line says 1.2.", (path, 1, 1),
+            investigation="Read the rate.", resolution="State the rate the line has.")]},
+    }]))  # fmt: skip
+    await configure(database, codex_cli=str(cli))
+    host = host_identity(state_directory(shell))  # where the command keeps its own
+    statement = "no managed policy applies to this host"
+    # The installation's own statement first: the host's is kept beside it.
+    assert at_a_terminal(["policy", "state", statement], [PASSPHRASE], shell, root).code == 0
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE installation SET policy = coalesce(policy, '{}'::jsonb) || jsonb_build_object("
+            "'hosts', coalesce(policy->'hosts', '{}'::jsonb) || jsonb_build_object(%s::text, "
+            "jsonb_build_object('statement', %s::text)))",
+            (host, statement),
+        )
+    adapter = codex_module.CodexAdapter(
+        str(cli),
+        environment={
+            name: value for name, value in shell.items() if name in codex_module._NEEDED_TO_START
+        },
+    )
+    runtime = codex_runtime_for(adapter, host, statement, "gpt-6.2-astra", "")
+    await Boundaries(database).record(
+        SuiteResult(
+            "counterpart",
+            codex_boundary_digest(runtime),
+            dict(runtime),
+            (Observation("held", True, ""),),
+            None,
+        )
+    )
+    assert at_a_terminal(["ingest", "allow", "codex"], [PASSPHRASE], shell, root).code == 0
+    async with database.connection() as connection, connection.transaction():
+        await approvals.set_limit(connection, "shop", identity, "5", "keep", "product-owner")
+
+    async with database.connection() as connection:
+        assert await stated_policy(connection, host) == statement, await (
+            await connection.execute("SELECT policy FROM installation")
+        ).fetchone()
+    # Without the designation, a person's claim goes nowhere.
+    held = with_no_terminal(["ingest", "review", "--with", "codex", "--json"], shell, root)
+    assert json.loads(held.out).get("ended_as") == "nothing of it could be sent to this reviewer", (
+        held.out
+    )
+    assert not (home / "launched.jsonl").exists()
+    ran = with_no_terminal(["ingest", "review", "--with", "codex", "--send-authored"], shell, root)
+    assert ran.code == 0, ran.printed
+    [launched] = [json.loads(each) for each in (home / "launched.jsonl").read_text().splitlines()]
+    assert f"1: {distinctive}" in launched["told"] and "You review claims." in launched["told"]
+    assert "The rate is 1.5." in launched["told"] and "operator:test" not in launched["told"]
+    assert f"claim {of_rate}: challenged, by another provider (codex)" in ran.printed
+    assert f'cited against it: "{path}" lines 1-1' in ran.printed
+    review = json.loads(with_no_terminal(["ingest", "reviews", "--json"], shell, root).out)[
+        "reviews"
+    ][-1]
+    [item] = review["claims"][0]["items"]
+    assert item["counterevidence"] == [{"path": path, "lines": [1, 1], "version": content[path]}]
+    [row] = await call_rows(database)
+    assert (row["provider"], row["stage"], row["state"]) == ("codex", "review", "applied")
+    assert row["launched_at"] is not None and row["provider_cost_usd"] is None  # no price (D-22)
+
+    # The author's side, designated for Codex; and an escalation by the operator.
+    response = tmp_path / "response.json"
+    response.write_text(json.dumps({"schema": "relay.ingest.response/1", "review": review["review"],
+                                    "responses": [{"item": item["item"], "kind": "concede"}]}))  # fmt: skip
+    said = with_no_terminal(
+        ["ingest", "review", "respond", review["review"], str(response), "--send-to", "codex"],
+        shell,
+        root,
+    )
+    assert (
+        said.code == 0
+        and "May be sent to: codex." in said.printed
+        and "conceded by operator" in said.printed
+    )
+    assert with_no_terminal(["ingest", "review", "round", review["review"]], shell, root).code == 2
+    ended = with_no_terminal(
+        ["ingest", "review", "escalate", review["review"], "--json"], shell, root
+    )
+    assert ended.code == 0 and "not acceptance" in json.loads(ended.out)["ended_as"]
+    assert with_no_terminal(["ingest", "review", "nonsense"], shell, root).code == 2
+    assert (
+        "## Reviews" in (root / ".relay" / "ingest" / "runs" / identity / "claims.md").read_text()
+    )

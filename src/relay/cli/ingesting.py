@@ -10,6 +10,11 @@
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
+    relay ingest review [--claim CLAIM]... [--with codex|claude] [--rounds N]
+                        [--send-authored] [--informed-by DECISION]
+    relay ingest review round REVIEW | retry REVIEW [--with claude] | escalate REVIEW
+    relay ingest review respond REVIEW FILE [--send-to PROVIDER]...
+    relay ingest reviews [--run RUN]
     relay ingest questions [derive] [--run RUN]
     relay ingest ask TEXT... --about CLAIM
     relay ingest answer QUESTION (--text T | --defer | --unknown | --not-applicable)
@@ -57,7 +62,7 @@ from relay.persistence.database import Pool
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
-    "architecture", "behaviours", "verify", "questions", "ask",
+    "architecture", "behaviours", "verify", "questions", "ask", "review", "reviews",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -131,6 +136,25 @@ def add_parser(commands: Any, which: str) -> None:
         help="for discover: what the model is asked about (default architecture)",
     )
     ingesting.add_argument("--capability", help="for behaviours: only those of this capability")
+    ingesting.add_argument("--claim", action="append", default=[], help="for review: a claim")
+    ingesting.add_argument(
+        "--with", dest="with_", choices=("codex", "claude"), help="for review: who reviews"
+    )
+    ingesting.add_argument("--rounds", dest="review_rounds", help="for review: its limit (1 to 3)")
+    ingesting.add_argument(
+        "--send-authored",
+        action="store_true",
+        help="for review: claims a person handed in may be sent to this reviewer",
+    )
+    ingesting.add_argument(
+        "--informed-by", help="for review: a decision of the Product Owner's to carry to it"
+    )
+    ingesting.add_argument(
+        "--send-to",
+        action="append",
+        default=[],
+        help="for review respond: a provider this response may be sent to",
+    )
     ingesting.add_argument("--about", help="for ask: the claim the question is about")
     ingesting.add_argument("--text", dest="answer_text", help="for answer: what you answer")
     ingesting.add_argument("--defer", action="store_true", help="for answer: not now")
@@ -711,6 +735,268 @@ async def _discovered(
     return ended(code, done["state"], None, **done)
 
 
+def _review_text(view: dict[str, Any]) -> str:
+    lines = [
+        f"review {view['review']}: {view['state']}"
+        + (f", {view['ended_as']}" if view["ended_as"] else "")
+        + f" ({view['rounds_settled']} of {view['limit_of_rounds']} round(s); a counterpart of "
+        f"another provider is {view['counterpart']})"
+    ]
+    for each in view["attempts"]:
+        lines.append(
+            f"  round {each['round']}, attempt {each['number']}, by {each['reviewer']}: "
+            f"{each['claims_sent']} claim(s) sent, {each['bytes']} bytes"
+            + (", settled" if each["settled"] else ", owed" if each["owed"] else ", not settled")
+        )
+    for claim in view["claims"]:
+        lines.append(
+            _line("  ", f"claim {claim['claim']}: {claim['standing']}"
+                        + (f", by {claim['by']}" if claim["by"] else ""))
+        )  # fmt: skip
+        for item in claim["items"]:
+            lines.append(
+                _line(
+                    "    ", f"{item['kind']} {item['item']} ({item['state']}): {item['statement']}"
+                )
+            )
+            for cited in item["counterevidence"]:
+                lines.append(
+                    _line("      ", f"cited against it: {claims.quoted(cited['path'])} lines "
+                                    f"{cited['lines'][0]}-{cited['lines'][1]}")
+                )  # fmt: skip
+            if item["question"]:
+                lines.append(f"      question {item['question']}: `relay ingest questions`")
+    lines.append(
+        "  A reviewer's acceptance does not change what a claim's citations earn. Reaching "
+        "the limit of rounds is never acceptance."
+    )
+    return "\n".join(lines)
+
+
+async def _reviewers(pool: Pool, broker: Any, project: str) -> dict[str, Any]:
+    """For each provider, the means of a review by it on this host, or why it cannot be
+    had before a launch. Nothing is launched here beyond asking each client what it is.
+    A provider whose calls could be billed beyond a subscription is not available (D-20)."""
+    import asyncio
+
+    from relay.application.redaction import known_secrets
+    from relay.ingest import calls, reviews
+    from relay.providers.boundary_suite import runtime_now
+    from relay.providers.claude import ClaudeAdapter, resolved
+    from relay.providers.codex import CodexAdapter
+    from relay.providers.codex_suite import codex_boundary_digest, codex_runtime_for, host_identity
+    from relay.providers.confinement import boundary_digest
+    from relay.providers.definitions import DEFAULT_DEFINITIONS, find_definition, search_path
+    from relay.runtime import assemble, profile_of, state_directory, stated_policy
+
+    relay = await assemble(pool, broker)
+    role = calls.STAGES[calls.REVIEW][0]
+    packages = Path(relay.settings["workspaces"]) / "ingest-packages"
+    made: dict[str, Any] = {}
+    try:
+        configured = [Path(each) for each in relay.settings.get("definitions", [])]
+        definition = find_definition(
+            DEFAULT_DEFINITIONS[role], search_path(configured, project=None, home=Path.home())
+        )
+    except (LookupError, OSError, ValueError) as missing:
+        why = f"the reviewer's agent definition was not found: {missing}"
+        return {"claude": why, "codex": why}
+    profile = profile_of(relay.settings, role)
+    secrets = known_secrets(os.environ)
+    billed = [name for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                                "CLAUDE_CODE_USE_VERTEX") if os.environ.get(name)]  # fmt: skip
+    async with pool.connection() as connection:
+        policy = await stated_policy(connection)
+    binary = resolved(str(relay.settings.get("cli", "claude")))
+    if billed:
+        made["claude"] = (
+            f"{', '.join(billed)} is set: its calls could be billed beyond a subscription"
+        )
+    else:
+        made["claude"] = reviews.Reviewer(
+            ClaudeAdapter(binary),
+            calls.Means(
+                packages=packages, definition=definition, model=profile.model,
+                timeout=profile.timeout,
+                runtime=await asyncio.to_thread(runtime_now, policy, binary),
+                boundaries=relay.boundaries, stated=stated_policy, digest_of=boundary_digest,
+                effort=profile.effort, budget_usd=profile.budget_usd, secrets=secrets,
+                runtime_now=lambda: runtime_now(policy, binary), stage=calls.REVIEW,
+                provider="claude",
+            ),
+        )  # fmt: skip
+    # Codex, on this host: its client, its own statement of policy, its own pass.
+    billed = [name for name in ("OPENAI_API_KEY", "CODEX_API_KEY") if os.environ.get(name)]
+    codex_binary = str(relay.settings.get("codex_cli", "codex"))
+    model = str(
+        relay.settings.get("profiles", {}).get(role, {}).get("codex_model", "gpt-6.2-astra")
+    )
+    try:
+        host = host_identity(state_directory())
+        async with pool.connection() as connection:
+            statement = await stated_policy(connection, host)
+        adapter = CodexAdapter(codex_binary)
+        runtime = await asyncio.to_thread(codex_runtime_for, adapter, host, statement, model, "")
+    except Exception as cannot:  # noqa: BLE001 - whatever it is, it is why Codex cannot be had
+        made["codex"] = (
+            f"its client on this host could not be asked: {type(cannot).__name__}: {cannot}"
+        )
+        return made
+
+    async def stated_here(connection: Any) -> str | None:
+        return await stated_policy(connection, host)
+
+    if billed:
+        made["codex"] = (
+            f"{', '.join(billed)} is set: its calls could be billed beyond a subscription"
+        )
+    elif runtime.get("cli") in (None, "", "unavailable"):
+        made["codex"] = "its client is not installed, or did not say what it is"
+    elif statement is None:
+        made["codex"] = f"no remote policy is stated for Codex on this host ({host})"
+    elif not await relay.boundaries.holds(codex_boundary_digest(runtime)):
+        made["codex"] = "no pass of its boundary suite stands on this host: `relay doctor`"
+    else:
+        async with pool.connection() as connection:
+            approval = await approvals.latest(connection, project, "codex")
+        if approval is None or not approval["in_force"]:
+            made["codex"] = (
+                "the project's source is not approved for it: `relay ingest allow codex`"
+            )
+        else:
+            made["codex"] = reviews.Reviewer(
+                adapter,
+                calls.Means(
+                    packages=packages, definition=definition, model=model, timeout=profile.timeout,
+                    runtime=runtime, boundaries=relay.boundaries, stated=stated_here,
+                    digest_of=lambda _, at: codex_boundary_digest(at), secrets=secrets,
+                    runtime_now=lambda: codex_runtime_for(adapter, host, statement, model, ""),
+                    stage=calls.REVIEW, provider="codex",
+                ),
+            )  # fmt: skip
+    made["requires"] = relay.settings.get("counterpart", {}).get("ingest") == "required"
+    return made
+
+
+async def _review(
+    asked: argparse.Namespace, pool: Pool, broker: Any, doing: str, project: str, run: str,
+    words: list[str], ended: Callable[..., int],
+) -> int:  # fmt: skip
+    """`relay ingest review …` and `relay ingest reviews`: a counterpart's review of
+    claims, in rounds (slice I-6)."""
+    from relay.ingest import reviews
+
+    found = await claims.read(pool, run)
+    if found["project_id"] != project:
+        return ended(2, "refused", f"run {run} is not of {project}")
+    if doing == "reviews":
+        if words:
+            return ended(2, "refused", "`relay ingest reviews` takes no word")
+        listed = reviews.shown(found)
+        if not asked.json:
+            for each in listed:
+                print(_review_text(each))
+            if not listed:
+                print(
+                    "No claim of this run has been reviewed: `relay ingest review` makes a review."
+                )
+        return ended(0, "listed", None, run=run, reviews=listed)
+    what = words[0] if words else "start"
+    if what not in ("start", "round", "retry", "escalate", "respond"):
+        return ended(2, "refused", f"`relay ingest review` does not know {what!r}")
+    takes = {"start": 0, "round": 1, "retry": 1, "escalate": 1, "respond": 2}[what]
+    if len(words) != (takes + 1 if words else 0):
+        return ended(2, "refused", f"`relay ingest review {what}` takes {takes} word(s) after it")
+    if asked.send_to and what != "respond":
+        return ended(2, "refused", "--send-to is for `relay ingest review respond`")
+    if what != "start" and (
+        asked.claim or asked.send_authored or asked.informed_by or asked.review_rounds
+    ):
+        return ended(
+            2,
+            "refused",
+            "--claim, --rounds, --send-authored and --informed-by are for a new review",
+        )
+    if what in ("escalate", "respond"):
+        whole = await runs.read(pool, run)
+        assert whole is not None
+        async with pool.connection() as connection, connection.transaction():
+            await runs._lock(connection, project)
+            row = await (
+                await connection.execute(
+                    "SELECT * FROM ingest_reviews WHERE review_id::text = %s AND run_id = %s",
+                    (words[1].lower(), found["run_id"]),
+                )
+            ).fetchone()
+            if row is None:
+                return ended(2, "refused", f"run {run} has no review {words[1]}")
+            if what == "escalate":
+                made = await reviews.escalate(connection, whole, dict(row))
+                done: dict[str, Any] = {"questions": made}
+            else:
+                if any(each not in approvals.PROVIDERS for each in asked.send_to):
+                    return ended(
+                        2, "refused", f"--send-to is one of: {', '.join(approvals.PROVIDERS)}"
+                    )
+                try:
+                    with open(words[2], "rb") as handed:  # noqa: ASYNC230 - one bounded read
+                        data = handed.read(1024 * 1024 + 1)
+                except OSError as cannot:
+                    return ended(2, "refused", f"{words[2]} could not be read: {cannot.strerror}")
+                done = {"receipt": await reviews.respond(
+                    connection, whole, dict(row), data, "operator", list(asked.send_to)
+                )}  # fmt: skip
+        await _publish_claims(pool, [run])
+        view = await reviews.view_of(pool, run, str(row["review_id"]))
+        if not asked.json:
+            if what == "respond":
+                receipt = done["receipt"]
+                for each in receipt["responses"]:
+                    print(
+                        _line(
+                            "",
+                            f"{each['item']}: "
+                            + (each.get("kind") or f"refused: {each['refused']}"),
+                        )
+                    )
+                print(
+                    "Sent to nobody: a person's words go to a reviewer only with --send-to."
+                    if receipt["not_sent_to_anyone"]
+                    else f"May be sent to: {', '.join(receipt['sent_to'])}."
+                )
+            else:
+                print(f"{len(done['questions'])} item(s) escalated, each to a question.")
+            print(_review_text(view))
+        return ended(0, "responded" if what == "respond" else "escalated", None, **view, **done)
+    providers = await _reviewers(pool, broker, project)
+    requires = bool(providers.pop("requires", False))
+    if what == "start":
+        try:
+            rounds = int(asked.review_rounds or reviews.DEFAULT_ROUNDS)
+        except ValueError:
+            return ended(2, "refused", "--rounds is a whole number, from 1 to 3")
+        view = await reviews.start(
+            pool, providers, project=project, run=run, named=list(asked.claim),
+            with_=asked.with_, rounds=rounds, installation_requires=requires,
+            send_authored=asked.send_authored, informed_by=asked.informed_by,
+        )  # fmt: skip
+    else:
+        view = await reviews.again(
+            pool, providers, project=project, review=words[1], retry=what == "retry",
+            with_=asked.with_, installation_requires=requires,
+        )  # fmt: skip
+    await _publish_claims(pool, [run])
+    if not asked.json:
+        if view.get("note"):
+            print(view["note"])
+        print(_review_text(view))
+        if view.get("call"):
+            print(f"  its call {view['call']} is {view['call_state']}")
+    # A round that was settled is something to show for the call; one that was not is not.
+    code = 0 if view["call_state"] in ("applied", "nothing to send") else 4
+    return ended(code, view["state"], None, **view)
+
+
 async def _questions(
     asked: argparse.Namespace, pool: Pool, doing: str, project: str, run: str,
     words: list[str], ended: Callable[..., int],
@@ -1116,7 +1402,10 @@ async def run(
         "--in": asked.directory is not None, "--about": asked.about is not None,
         "--text": asked.answer_text is not None, "--defer": asked.defer,
         "--unknown": asked.unknown, "--not-applicable": asked.not_applicable,
-        "--intended": asked.intended is not None,
+        "--intended": asked.intended is not None, "--claim": bool(asked.claim),
+        "--with": asked.with_ is not None, "--rounds": asked.review_rounds is not None,
+        "--send-authored": asked.send_authored, "--informed-by": asked.informed_by is not None,
+        "--send-to": bool(asked.send_to),
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -1134,6 +1423,12 @@ async def run(
             "--unknown",
             "--not-applicable",
             "--intended",
+            "--claim",
+            "--with",
+            "--rounds",
+            "--send-authored",
+            "--informed-by",
+            "--send-to",
             "--status",
             "--disputed",
             "--days",
@@ -1145,6 +1440,17 @@ async def run(
         "status": {"--run", "--project"},
         "verify": {"--run", "--project", "--in"},
         "questions": {"--run", "--project"},
+        "reviews": {"--run", "--project"},
+        "review": {
+            "--run",
+            "--project",
+            "--claim",
+            "--with",
+            "--rounds",
+            "--send-authored",
+            "--informed-by",
+            "--send-to",
+        },
         "ask": {"--run", "--project", "--about"},
         "report": {"--run", "--project"},
         "resume": set(),
@@ -1336,6 +1642,10 @@ async def run(
                 whose = await runs.read(pool, identity)
                 if whose is None or whose["project_id"] != project:
                     return ended(2, "refused", f"{project} has no ingestion run {identity}")
+            if doing in ("review", "reviews"):
+                if project is None or identity is None:
+                    return ended(2, "refused", "which run is meant could not be told")
+                return await _review(asked, pool, broker, doing, project, identity, words, ended)
             if doing in ("questions", "ask"):
                 if project is None or identity is None:
                     return ended(2, "refused", "which run is meant could not be told")
