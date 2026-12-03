@@ -165,6 +165,15 @@ def _numbered(data: bytes, ranges: list[list[int]] | None) -> tuple[str, list[li
     return "\n".join(text), [[first, last] for first, last in spans]
 
 
+def _item_of(entry: Any) -> dict[str, Any]:
+    """An item as a manifest lists it. A manifest made before the response shown was
+    recorded lists the item's identity alone: what it was shown with cannot then be
+    established, and nothing is credited to it (I-6-B2.7)."""
+    if isinstance(entry, dict):
+        return {"item": entry["item"], "response": entry.get("response"), "known": True}
+    return {"item": str(entry), "response": None, "known": False}
+
+
 def _response_digest(response: dict[str, Any] | None) -> str | None:
     if response is None:
         return None
@@ -241,25 +250,41 @@ async def material(
 
     def clean(text: str) -> str:
         """Text as it may be sent: redacted, whoever wrote it. Raises where it cannot be."""
-        return redact_text(" ".join(str(text).split()), secrets)
+        # Redacted as it was written, and only then put on one line: a known value is
+        # matched as it is, spaces and all (I-6-B2.2).
+        return " ".join(redact_text(str(text), secrets).split())
 
     def carried_on(item: dict[str, Any]) -> str | None:
         """Why an earlier reviewer's words may not go to this one, or None. Its words are
         of everything its attempt was sent: files, claims, and any decision or person's
         text designated for it alone (I-6-R3.2, I-6-B1.3)."""
         attempt_row = earlier.get(str(item["raised_by"]))
-        if attempt_row is None or attempt_row["reviewer"] == reviewer:
+        if attempt_row is None:
             return None
         manifest = attempt_row["manifest"]
+        # Asked on every round, of the same provider too: an approval may have narrowed
+        # since that attempt was sent what it was (I-6-B2.1).
         if not all(
             path in given and given[path].digest == about["digest_of_file"]
             for path, about in manifest["files"].items()
         ):
-            return "of evidence this reviewer may not be given"
+            return "of evidence this reviewer may not be given now"
+        if not all(authors_scope_allows(each["claim"]) for each in manifest["claims"]):
+            return "of claims whose authors were given more than this reviewer may be now"
+        if attempt_row["reviewer"] == reviewer:
+            return None
         if manifest.get("decision") is not None or manifest.get("designated_for") is not None:
             return "of text that was designated for that reviewer alone"
-        if not all(authors_scope_allows(each["claim"]) for each in manifest["claims"]):
-            return "of claims whose authors were given more than this reviewer may be"
+        # And of each response it was shown, which was designated for whoever it names.
+        by_item = {str(each["item_id"]): each for each in items}
+        for sent_claim in manifest["claims"]:
+            for shown_item in sent_claim["items"]:
+                about_item = by_item.get(_item_of(shown_item)["item"])
+                response = (about_item or {}).get("response")
+                if _item_of(shown_item)["response"] and (
+                    response is None or reviewer not in response.get("sent_to", [])
+                ):
+                    return "of a response that was not designated for this reviewer"
         return None
 
     sent: list[dict[str, Any]] = []
@@ -267,9 +292,10 @@ async def material(
     files: dict[str, dict[str, Any]] = {}
     blocks: list[str] = []
     try:
-        header = _instructions(
-            round_, None if decision is None else {**decision, "text": clean(decision["text"])}
-        )
+        # The decision as it is sent: its identity and revision, and the redacted text.
+        if decision is not None:
+            decision = {**decision, "text": clean(decision["text"])}
+        header = _instructions(round_, decision)
     except Unclassifiable:
         raise Refused(
             "the decision's text could not be classified by redaction: nothing was sent"
@@ -476,6 +502,23 @@ def _instructions(round_: int, decision: dict[str, Any] | None) -> str:
 Calling = Callable[..., Awaitable[dict[str, Any]]]
 
 
+async def _next_number(connection: Connection, review: dict[str, Any], round_: int) -> int:
+    """The number of a round's next attempt, with the review's row held: after every
+    attempt of the round, those that could send nothing among them (I-6-B2.3)."""
+    await connection.execute(
+        "SELECT 1 FROM ingest_reviews WHERE review_id = %s FOR UPDATE", (review["review_id"],)
+    )
+    row = await (
+        await connection.execute(
+            "SELECT coalesce(max(attempt), 0) + 1 AS next FROM ingest_review_attempts "
+            "WHERE review_id = %s AND round = %s",
+            (review["review_id"], round_),
+        )
+    ).fetchone()
+    assert row is not None
+    return int(row["next"])
+
+
 async def attempt(
     pool: Pool, *, run: dict[str, Any], review: dict[str, Any], round_: int, number: int,
     reviewer: str, chosen: list[str], approval: dict[str, Any], secrets: tuple[str, ...],
@@ -555,8 +598,16 @@ async def attempt(
         await connection.execute(
             "INSERT INTO ingest_review_attempts (attempt_id, review_id, round, attempt, "
             "reviewer, call_id, manifest, manifest_digest) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-            (identity, review["review_id"], round_, number, reviewer, made_call,
-             Jsonb(manifest), digest),
+            (identity, review["review_id"], round_, await _next_number(connection, review, round_),
+             reviewer, made_call, Jsonb(manifest), digest),
+        )  # fmt: skip
+        # A successor becomes a claim of the review with the attempt that sends it, and
+        # not before: a command that sends nothing leaves it to be chosen again.
+        sent_now = [each["claim"] for each in manifest["claims"]]
+        await connection.execute(
+            "UPDATE ingest_reviews SET claims = claims || %s WHERE review_id = %s",
+            (Jsonb([each for each in sent_now if each not in review["claims"]]),
+             review["review_id"]),
         )  # fmt: skip
         await _revised(connection, claims, run["run_id"])
 
@@ -619,9 +670,10 @@ async def settle(
         claim: [
             (
                 current[each["item"]],
-                _response_digest(current[each["item"]]["response"]) == each["response"],
+                each["known"]
+                and _response_digest(current[each["item"]]["response"]) == each["response"],
             )
-            for each in about["items"]
+            for each in (_item_of(entry) for entry in about["items"])
             if each["item"] in current
         ]
         for claim, about in given.items()
@@ -642,8 +694,19 @@ async def settle(
             outcome = "taken"
             of_claim = shown_with.get(claim, [])
             item = of_claim[0][0] if of_claim else None
-            if verdict == "challenge" and item is not None:
+            challenged = next((each for each, _ in of_claim if each["kind"] == "challenge"), None)
+            if verdict == "challenge" and challenged is not None:
                 verdict = "maintain"  # a challenge of what is already challenged
+            elif verdict == "challenge":
+                # A challenge raised on reading the answer to a request: the request
+                # was informed, where its response was the one shown, and the challenge
+                # is an item of its own with its counterevidence (I-6-B2.5).
+                for each, as_shown in of_claim:
+                    if each["kind"] == "request" and as_shown:
+                        await connection.execute(
+                            "UPDATE ingest_review_items SET state = 'informed' WHERE item_id = %s",
+                            (each["item_id"],),
+                        )
             if verdict == "challenge":
                 checked = _checked(one["counterevidence"], manifest["files"])
                 if not checked or not one["investigation"].strip() or not one["resolution"].strip():
@@ -914,22 +977,29 @@ async def respond(
         cited = []
         if why is None and kind != "concede":
             evidence = each.get("evidence", [])
-            if not isinstance(evidence, list) or (kind == "rebut" and not evidence):
-                why = "a rebuttal cites the lines it rests on"
+            if not isinstance(evidence, list) or not evidence:
+                why = "a rebuttal, or information, cites the lines it rests on"
             for given in evidence if why is None else []:
-                row = paths.get(given.get("path")) if isinstance(given, dict) else None
+                path = given.get("path") if isinstance(given, dict) else None
                 lines = given.get("lines") if isinstance(given, dict) else None
+                # The shape first: anything else is this one response's refusal, and
+                # its siblings are judged on their own (I-6-B2.8).
+                if (
+                    not isinstance(path, str)
+                    or not isinstance(lines, list)
+                    or len(lines) != 2
+                    or not all(type(number) is int for number in lines)
+                ):
+                    why = 'a citation is {"path": text, "lines": [first, last]}'
+                    break
+                row = paths.get(path)
                 if row is None or row["state"] != "classified":
-                    why = f"it cites {given.get('path') if isinstance(given, dict) else given!r}, which this run cannot show"
+                    why = f"it cites {path}, which this run cannot show"
                     break
                 # Against the bytes the run pinned, as a claim's citation is (I-6-B1.4).
                 content = await claims._content(connection, run, row)
-                if (
-                    isinstance(content, str)
-                    or not isinstance(lines, list)
-                    or len(lines) != 2
-                    or not all(isinstance(number, int) for number in lines)
-                    or not 1 <= lines[0] <= lines[1] <= claims.lines_of(content)
+                if isinstance(content, str) or not 1 <= lines[0] <= lines[1] <= claims.lines_of(
+                    content
                 ):
                     why = f"it cites lines of {row['path']} that are not there"
                     break
@@ -1197,7 +1267,8 @@ async def _one_attempt(
             await connection.execute(
                 "INSERT INTO ingest_review_attempts (attempt_id, review_id, round, attempt, "
                 "reviewer, manifest, manifest_digest, owed) VALUES (%s, %s, %s, %s, %s, %s, %s, false)",
-                (uuid.uuid7(), review["review_id"], round_, number, means.provider,
+                (uuid.uuid7(), review["review_id"], round_,
+                 await _next_number(connection, review, round_), means.provider,
                  Jsonb(made["manifest"]), "none"),
             )  # fmt: skip
             if round_ == 1 and number == 1:
@@ -1211,22 +1282,41 @@ async def _one_attempt(
             await _revised(connection, claims, run["run_id"])
         return made
     if made["state"] in NO_REPLY:
-        async with pool.connection() as connection, connection.transaction():
-            from relay.ingest import runs
+        await recovered(pool, run["project_id"], run["run_id"])
+    return made
 
-            await runs._lock(connection, run["project_id"])
-            # Attempts that made a call: one that could send nothing is not one of the three.
-            called = await (
+
+async def recovered(pool: Pool, project: str, run: uuid.UUID | None = None) -> list[str]:
+    """End each open review whose owed round has had its three attempts, each a call
+    that ended with no usable reply: from what is durable, whoever finds it, so that a
+    caller lost after the third leaves nothing open that can never be advanced
+    (I-6-R3.3, I-6-B2.4). The reviews it ended."""
+    from relay.ingest import runs
+
+    ended = []
+    async with pool.connection() as connection, connection.transaction():
+        await runs._lock(connection, project)
+        rows = await (
+            await connection.execute(
+                "SELECT r.* FROM ingest_reviews r WHERE r.project_id = %s AND r.state = 'open' "
+                "AND (%s::uuid IS NULL OR r.run_id = %s) AND (SELECT count(*) FROM "
+                "ingest_review_attempts a JOIN ingest_calls c USING (call_id) WHERE "
+                "a.review_id = r.review_id AND a.round = r.rounds_settled + 1 AND c.state IN "
+                "('gave_nothing', 'unusable', 'not_started', 'uncertain')) >= %s FOR UPDATE OF r",
+                (project, run, run, MOST_ATTEMPTS),
+            )
+        ).fetchall()
+        for row in rows:
+            of_run = await (
                 await connection.execute(
-                    "SELECT count(*) AS n FROM ingest_review_attempts WHERE review_id = %s "
-                    "AND round = %s AND call_id IS NOT NULL",
-                    (review["review_id"], round_),
+                    "SELECT run_id, project_id FROM ingestion_runs WHERE run_id = %s",
+                    (row["run_id"],),
                 )
             ).fetchone()
-            assert called is not None
-            if called["n"] >= MOST_ATTEMPTS:
-                await exhausted(connection, run, review)
-    return made
+            assert of_run is not None
+            await exhausted(connection, dict(of_run), dict(row))
+            ended.append(str(row["review_id"]))
+    return ended
 
 
 async def _decision_for(
@@ -1466,13 +1556,6 @@ async def again(
         # A successor is a claim someone handed in: it goes where the response that
         # named it was designated to go, and nowhere else unless this command says so.
         follows = None
-        if set(chosen) - reviewed_already:
-            async with pool.connection() as connection:
-                await connection.execute(
-                    "UPDATE ingest_reviews SET claims = %s WHERE review_id = %s",
-                    (Jsonb([*row["claims"], *[each for each in chosen if each not in reviewed_already]]),
-                     row["review_id"]),
-                )  # fmt: skip
     reviewer = reviewers.get(provider, f"no means of a review by {provider} were given")
     if isinstance(reviewer, str):
         if required or with_ is not None:

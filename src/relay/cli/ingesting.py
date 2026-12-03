@@ -1010,10 +1010,12 @@ async def _questions(
     made: list[tuple[dict[str, Any], bool]] = []
     if doing == "ask" or words == ["derive"]:
         async with pool.connection() as connection, connection.transaction():
+            # The lock first: the revision a question is recorded under is the one that
+            # stands then, whoever else is asking (I-6-B2.9).
+            await runs._lock(connection, project)
             found = await claims._read(connection, uuid.UUID(run))
             if found["project_id"] != project:
                 return ended(2, "refused", f"run {run} is not of {project}")
-            await runs._lock(connection, project)
             everything = claims.shown(found)
             if doing == "ask":
                 if asked.about is None or not words:

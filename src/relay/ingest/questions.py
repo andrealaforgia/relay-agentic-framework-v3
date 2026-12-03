@@ -228,7 +228,9 @@ async def answer(
         raise Refused(f"this run has no question {question}")
     if kind not in KINDS:
         raise Refused(f"an answer is one of: {', '.join(KINDS)}")
-    text = " ".join((text or "").split()) or None
+    # As it was written: what is known to be secret in it is matched as it is, wherever
+    # the text is later sent (I-6-B2.2).
+    text = (text or "").strip() or None
     if kind == "answered" and text is None and intended is None:
         raise Refused("an answer says something: --text, or for a conflict --intended")
     if text is not None and (len(text) > LONGEST or not claims._can_store(text)):

@@ -265,6 +265,40 @@ async def test_what_can_be_asked_and_what_an_answer_can_be(handing: Handing) -> 
     assert disputed["priority"] == questions.DISPUTED
     listed = questions.shown(await read(handing))
     assert [each["priority"] for each in listed] == [questions.DISPUTED, questions.UNKNOWN]
+    # I-6-B2.9: two questions asked at once, of two claims: both stay, under revisions
+    # of their own.
+    import asyncio
+
+    from tests.integration.person import with_no_terminal as command
+
+    del command
+    before = len((await read(handing))["revisions"])
+    more = await handing.hand_in(
+        [handing.claim("u1", status="unknown"), handing.claim("u2", status="unknown")], []
+    )
+    ids = [each["claim"] for each in more["recorded"]]
+
+    async def asking(claim: str) -> None:
+        async with handing.database.connection() as connection, connection.transaction():
+            await runs._lock(connection, "shop")
+            found = await claims._read(connection, uuid.UUID(handing.identity))
+            await questions.ask(
+                connection, found, claims.shown(found), claim, "What is it?", "operator"
+            )
+            at = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+            assert at is not None
+            await claims._revise(
+                connection,
+                found["run_id"],
+                found["claims_revision"] + 1,
+                "decision",
+                None,
+                at["at"],
+            )
+
+    await asyncio.gather(asking(ids[0]), asking(ids[1]))
+    after = await read(handing)
+    assert len(after["questions"]) == 4 and len(after["revisions"]) == before + 3
 
     identity = str(unknown["question_id"])
     for refused in ({"intended": by_key["plain"]}, {"kind": "answered"}, {"kind": "guessed"},
@@ -278,7 +312,7 @@ async def test_what_can_be_asked_and_what_an_answer_can_be(handing: Handing) -> 
         made = await answered(handing, identity, held, kind=kind)
         assert made is not None and (made["revision"], made["kind"]) == (revision, kind)
     final = await answered(handing, identity, "decision revision 3", text="It is  20 per cent.")
-    assert final is not None and final["text"] == "It is 20 per cent."
+    assert final is not None and final["text"] == "It is  20 per cent."  # as it was written
     found = await read(handing)
     assert [each["kind"] for each in found["decisions"]] == [
         "deferred",
@@ -286,7 +320,7 @@ async def test_what_can_be_asked_and_what_an_answer_can_be(handing: Handing) -> 
         "unknown",
         "answered",
     ]
-    assert len(found["claims"]) == 4  # an answer made no claim, and changed none
+    assert len(found["claims"]) == 6  # an answer made no claim, and changed none
 
 
 async def test_the_questions_through_the_commands_after_each_restart(

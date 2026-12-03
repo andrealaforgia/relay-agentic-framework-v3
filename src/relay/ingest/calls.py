@@ -717,6 +717,11 @@ async def recover(
             done["applied" if outcome["state"] == "applied" else "unusable"].append(
                 str(call["call_id"])
             )
+    # And a review whose round has had its three attempts for nothing is ended, here
+    # as wherever it is found (I-6-B2.4).
+    from relay.ingest import reviews  # it imports this module
+
+    await reviews.recovered(pool, project, run)
     return done
 
 
@@ -975,6 +980,9 @@ async def _admit(
     project = run["project_id"]
     async with pool.connection() as connection, connection.transaction():
         await lock_gate(connection, project, exclusive=True)
+        # The ingest lock before the run's row, as `forget` takes them: the other order
+        # is a deadlock with it (I-6-B2.6).
+        await runs._lock(connection, project)
         now = await (
             await connection.execute(
                 "SELECT state, forgotten_at, on_trunk FROM ingestion_runs WHERE run_id = %s FOR UPDATE",
