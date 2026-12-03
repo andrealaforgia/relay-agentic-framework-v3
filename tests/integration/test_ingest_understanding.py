@@ -138,6 +138,10 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     # The approval is narrowed: uncommitted source may no longer be given.
     await world.allow("claude")
     assert await conversations.withheld_from(database, talk) == 1  # the session is not resumed
+    async with database.connection() as connection:
+        # A supply that is not on record establishes nothing.
+        unknown = "01a23a33-1196-74d4-90b5-14bcc3603db1"
+        assert await understanding.may_be_given(connection, [unknown]) is False
     third = await conversations.begin_turn(database, talk, "Where were we?", "m")
     context = await conversations.context(database, "shop", talk)
     before = await conversations.turns_before(database, talk, third.number)

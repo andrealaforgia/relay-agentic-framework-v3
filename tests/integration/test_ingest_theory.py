@@ -298,16 +298,18 @@ async def test_readiness_is_by_component_and_each_gate_says_what_it_rests_on(
 ) -> None:
     """AC-07, I-7.4, I-7-R2.4, I-7-R2.5, I-7-R3.4, I-7-R3.5, I-7-R3.6."""
     by_key = await understood(handing)
-    # Claims that earn nothing: uncited, and a README cited as context.
-    await handing.hand_in(
+    # Claims that earn nothing: uncited; source cited only as context; a document that supports.
+    earned_nothing = await handing.hand_in(
         [
             handing.claim("guess", kind="dependency", scope="web", status="unknown"),
-            {**handing.claim("readme", kind="interface", scope="web"), "status": "supported",
-             "evidence": [{"path": DOC, "lines": [1, 1], "content": handing.content[DOC],
+            {**handing.claim("aside", kind="interface", scope="web"), "status": "inferred",
+             "evidence": [{"path": CODE, "lines": [1, 1], "content": handing.content[CODE],
                            "relationship": "context", "rationale": "background"}]},
+            handing.claim("readme", DOC, [1, 1], kind="dependency", scope="web"),
         ],
         [],
     )  # fmt: skip
+    assert earned_nothing["refused"] == [] and len(earned_nothing["recorded"]) == 3
     first = await ran(handing, report=said(2))
     content = (await accepted_after(handing))["content"]
     billing, web = of(content, "billing"), of(content, "web")
