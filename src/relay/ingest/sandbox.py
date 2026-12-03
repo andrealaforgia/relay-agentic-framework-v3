@@ -70,7 +70,16 @@ class Owner:
 
     @classmethod
     def this_process(cls) -> Owner:
-        return cls(HOST, os.getpid(), _began(os.getpid()) or "not known")
+        began = _began(os.getpid())
+        if not began:
+            # An owner that cannot be told from another process later is no owner: a
+            # start time that is a guess would one day differ from the true one, and a
+            # live caller be taken for gone (I-5-B2.3).
+            raise Refused(
+                "this process could not be identified to the system (`ps` did not answer): "
+                "nothing was reserved or run"
+            )
+        return cls(HOST, os.getpid(), began)
 
     def is_gone(self) -> bool | None:
         """Whether that process is gone. None where it cannot be told: from another
@@ -335,7 +344,10 @@ def stage(root: Path, export: verify.Export, into: Path) -> None:
     Each file's content is checked against the object it is of as it is written."""
     tree = into / "tree"
     tree.mkdir(parents=True, mode=0o755)
-    into.chmod(0o755)
+    # The execution's own directory is its owner's alone, whatever the workspace it is
+    # in allows: the engine mounts `tree` by itself, and nothing else on the host needs
+    # to reach it (I-5-B2.6).
+    into.chmod(0o700)
     for entry in export.files:
         at = tree / entry.path
         at.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -514,14 +526,65 @@ def facts_of(subject: dict[str, Any] | None, timer: dict[str, Any] | None) -> di
         of_timer.get("Status") == "exited"
         and timer_finished is not None
         and state.get("ExitCode") == 137
-        and finished >= timer_finished - 0.5
+        and finished >= timer_finished
     ):
-        # The timer ended, and the subject was killed then: its time ran out.
+        # The timer ended, and the subject was killed at or after that: its time ran out.
         facts["ended"] = "its time ran out"
     else:
         facts["ended"] = "exited"
+        if (
+            state.get("ExitCode") == 137
+            and timer_finished is not None
+            and timer_finished - finished < 1.0
+        ):
+            # It ended by itself, by the engine's times, a moment before its timer did.
+            # The times do not establish more than that, and no more is said (I-5-B2.5).
+            facts["note"] = (
+                "it ended with 137 within a second before its timer: what ended it is not "
+                "established"
+            )
     del timer_began
     return facts
+
+
+def as_received(attached: Attached, secrets: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Each stream as it was received, before the engine has said how the command
+    ended: complete or truncated where the stream ended and the client was not cut."""
+    return [
+        kept_of(
+            stream,
+            "interrupted" if attached.cut or not stream.ended
+            else "truncated" if stream.total > len(stream.held)
+            else "complete",
+            secrets,
+        )
+        for stream in (attached.stdout, attached.stderr)
+    ]  # fmt: skip
+
+
+def settled_captures(
+    facts: dict[str, Any], attached_exit_code: int | None, received: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """What stands of each stream once the engine has said how the command ended. Text
+    stands only where the command exited and the client saw that same exit: stopped at
+    its deadline it is cut off, and otherwise the attachment was interrupted."""
+    agrees = (
+        facts["ended"] == "exited"
+        and attached_exit_code is not None
+        and attached_exit_code == (facts.get("subject") or {}).get("exit_code")
+    )
+    settled = []
+    for record in received:
+        if agrees and record["capture"] in ("complete", "truncated"):
+            settled.append(record)
+            continue
+        capture = "cut_off" if facts["ended"] == "its time ran out" else "interrupted"
+        settled.append(
+            {**record, "capture": capture, "text": None,
+             "text_note": "no text is kept of a stream that did not end: a value could have "
+                          "been cut where it stopped"}
+        )  # fmt: skip
+    return settled
 
 
 # The life of an execution.
@@ -640,7 +703,7 @@ async def execute(
         )
     of_run = await runs.read(pool, str(found["run_id"]))
     assert of_run is not None
-    await recover(pool, engine, project, found["run_id"])
+    await recover(pool, engine, project, found["run_id"], secrets)
     export = await asyncio.to_thread(verify.export_of, of_run)
     engine_id = await engine.identity()
     image_id = await engine.image_id(image)
@@ -721,6 +784,33 @@ async def execute(
 
         async def not_launched(why: str, facts: dict[str, Any] | None = None) -> dict[str, Any]:
             return await ended("not launched", why, facts)
+
+        async def pending(attached: Attached | None, failed: BaseException) -> dict[str, Any]:
+            """It was started, or may have been, and the engine cannot now be asked how
+            it ended. Nothing is concluded: what was read is kept with the row, the
+            caller lets go of it, and recovery settles it from the engine's account
+            once the engine answers (I-5-B2.1)."""
+            received = as_received(attached, secrets) if attached is not None else None
+            async with pool.connection() as connection:
+                await connection.execute(
+                    "UPDATE ingest_verifications SET stdout = %s, stderr = %s, facts = %s, "
+                    "reason = %s, cleanup_owed = true, owner_token = NULL "
+                    "WHERE execution_id = %s AND owner_token = %s AND state <> 'ended'",
+                    (
+                        Jsonb(received[0]) if received else None,
+                        Jsonb(received[1]) if received else None,
+                        Jsonb({"pending": {
+                            "attached_exit_code": attached.exit_code if attached else None}}),
+                        safe(
+                            "the engine could not be asked how it ended "
+                            f"({type(failed).__name__}: {failed}): `relay ingest verify "
+                            "recover` settles it once the engine answers",
+                            secrets,
+                        ),
+                        execution, token,
+                    ),
+                )  # fmt: skip
+            return await shown(pool, str(execution))
 
         async def mark(state: str, more: str = "", *values: Any) -> bool:
             async with pool.connection() as connection:
@@ -817,7 +907,11 @@ async def execute(
             attached = await engine.attach(subject_name, seconds + 30.0)
             await at("returned")
             # 7. What the engine says, recorded before anything is removed.
-            subject, timer = await engine.inspect(subject_name), await engine.inspect(timer_name)
+            try:
+                subject = await engine.inspect(subject_name)
+                timer = await engine.inspect(timer_name)
+            except (EngineUnreachable, RuntimeError, OSError) as failed:
+                return await pending(attached, failed)
             facts = facts_of(subject, timer)
             if facts["ended"] == "not launched":
                 return await not_launched(
@@ -825,33 +919,14 @@ async def execute(
                     "put in the timer's process namespace",
                     facts,
                 )
-            agrees = (
-                not attached.cut
-                and facts["ended"] == "exited"
-                and attached.exit_code == facts["subject"]["exit_code"]
-            )
-            records = []
-            for stream in (attached.stdout, attached.stderr):
-                capture = (
-                    "cut_off" if facts["ended"] == "its time ran out"
-                    else "interrupted" if not (agrees and stream.ended)
-                    else "truncated" if stream.total > len(stream.held)
-                    else "complete"
-                )  # fmt: skip
-                records.append(kept_of(stream, capture, secrets))
-            return await ended(facts["ended"], None, facts, records)
+            return await ended(
+                facts["ended"], None, facts,
+                settled_captures(facts, attached.exit_code, as_received(attached, secrets)),
+            )  # fmt: skip
         except (Refused, EngineUnreachable, OSError, git.GitFailed) as failed:
             # An ordinary failure on the way: ended, and cleaned up, by its owner.
             if may_have_run:
-                # It was started, or may have been, and the engine could not then be
-                # asked: nothing is known of how it ended, and that is what is said.
-                return await ended(
-                    "not known",
-                    "the engine could not be asked how it ended: "
-                    f"{type(failed).__name__}: {failed}",
-                    {"launched": None, "ended": "not known", "subject": None, "timer": None,
-                     "seconds_it_had": None},
-                )  # fmt: skip
+                return await pending(None, failed)
             return await not_launched(f"{type(failed).__name__}: {failed}")
         finally:
             with contextlib.suppress(Exception):
@@ -861,8 +936,9 @@ async def execute(
 
 
 async def recover(
-    pool: Pool, engine: Engine, project: str, run: uuid.UUID | None = None
-) -> dict[str, list[str]]:
+    pool: Pool, engine: Engine, project: str, run: uuid.UUID | None = None,
+    secrets: tuple[str, ...] = (),
+) -> dict[str, list[str]]:  # fmt: skip
     """Settle what earlier commands left: every execution not ended whose owner is gone,
     from its reservation on, by what the engine holds under its recorded names. What
     the engine says is recorded before anything is removed. Nothing is launched. Where
@@ -890,6 +966,10 @@ async def recover(
     for row in rows:
         identity = row["execution_id"]
         gone = Owner(row["owner_host"], row["owner_pid"], row["owner_started"]).is_gone()
+        if row["owner_token"] is None and row["owner_host"] == HOST:
+            # Its caller let go of it, having been unable to ask the engine how it
+            # ended: there is no owner to wait for (I-5-B2.1).
+            gone = True
         if await _held(pool, identity) or gone is False:
             # Its owner is there, or may still act though it has lost its session.
             done["live"].append(str(identity))
@@ -924,10 +1004,30 @@ async def recover(
             reason = "settled by recovery: its caller was gone, and its output was not read"
         nothing = kept_of(Stream(), "none", ())
         nothing["text_note"] = "nothing was read of it: its caller was gone"
+        records = [nothing, nothing] if subject is not None else None
+        waiting = (row["facts"] or {}).get("pending")
+        if waiting is not None and row["stdout"] is not None and subject is not None:
+            # What its caller read, kept with the row, settled now by the engine's
+            # account of the exit.
+            records = settled_captures(
+                facts, waiting.get("attached_exit_code"), [row["stdout"], row["stderr"]]
+            )
+            reason = "settled by recovery, once the engine could be asked how it ended"
+        if (facts.get("subject") or {}).get("error"):
+            # Free text of the engine's, which the caller would have redacted with what
+            # it knew to be secret. Recovery does not know what that was: the text is
+            # not kept, and the engine's structured account is (I-5-B2.2).
+            facts = {
+                **facts,
+                "subject": {
+                    **facts["subject"],
+                    "error": "the engine reported an error, whose text is not kept on recovery",
+                },
+            }
         if await _end(
             pool, identity, None, ended_as=ended_as, reason=reason, facts=facts,
-            stdout=nothing if subject is not None else None,
-            stderr=nothing if subject is not None else None,
+            stdout=records[0] if records else None, stderr=records[1] if records else None,
+            secrets=secrets,
         ):  # fmt: skip
             done["settled"].append(str(identity))
             if not await _tidy(pool, engine, dict(row), identity):

@@ -554,34 +554,32 @@ def interpret(
             for rule, pattern in DIAGNOSTICS:
                 if pattern.search(line) and not any(each["rule"] == rule for each in signs):
                     signs.append({"rule": rule, "stream": name, "line": line[:300]})
+    # One summary in all that the command wrote, or none is taken. Two suites are two
+    # results, on one stream or on both, and neither is the command's; and where a
+    # stream is not whole as kept, that there is only one cannot be said (I-5-B1.8,
+    # I-5-B2.4).
     report = None
-    for stream in streams:
-        if stream["capture"] != "complete" or not stream["text"]:
-            continue
-        text = stream["text"]
-        ran, ends = _UNITTEST_RAN.findall(text), list(_UNITTEST_END.finditer(text))
-        last = _PYTEST_END.findall(text)
-        # One summary, or none is taken: two suites in one output are two results, and
-        # the first of them is not the command's (I-5-B1.8).
-        if len(ran) == 1 and len(ends) == 1 and not last:
-            counts = {"ran": int(ran[0]), "failures": 0, "errors": 0, "skipped": 0}
-            for part in (ends[0].group(2) or "").split(","):
-                name, _, number = part.strip().partition("=")
-                if name in counts and number.isdigit():
-                    counts[name] = int(number)
-            report = {"by": "unittest's own summary", "counts": counts}
-            break
-        if len(last) == 1 and not ran:
-            found = {
-                "error" if name.startswith("error") else name: int(number)
-                for number, name in _PYTEST_COUNT.findall(last[0])
-            }
-            if found or "no tests ran" in last[0]:
-                # Every category pytest named is kept as it named it.
-                counts = {name: found.get(name, 0) for name in _PYTEST_CATEGORIES}
-                counts["ran"] = sum(counts[name] for name in _PYTEST_RAN)
-                report = {"by": "pytest's own summary", "counts": counts}
-                break
+    whole = all(each["capture"] == "complete" and not each["text_note"] for each in streams)
+    text = "\n".join(each["text"] or "" for each in streams) if whole else ""
+    ran, ends = _UNITTEST_RAN.findall(text), list(_UNITTEST_END.finditer(text))
+    last = _PYTEST_END.findall(text)
+    if len(ran) == 1 and len(ends) == 1 and not last:
+        counts = {"ran": int(ran[0]), "failures": 0, "errors": 0, "skipped": 0}
+        for part in (ends[0].group(2) or "").split(","):
+            name, _, number = part.strip().partition("=")
+            if name in counts and number.isdigit():
+                counts[name] = int(number)
+        report = {"by": "unittest's own summary", "counts": counts}
+    elif len(last) == 1 and not ran:
+        found = {
+            "error" if name.startswith("error") else name: int(number)
+            for number, name in _PYTEST_COUNT.findall(last[0])
+        }
+        if found or "no tests ran" in last[0]:
+            # Every category pytest named is kept as it named it.
+            counts = {name: found.get(name, 0) for name in _PYTEST_CATEGORIES}
+            counts["ran"] = sum(counts[name] for name in _PYTEST_RAN)
+            report = {"by": "pytest's own summary", "counts": counts}
     return report, signs
 
 
@@ -594,6 +592,8 @@ def label_of(row: dict[str, Any]) -> str:
     """What an execution is called, derived from what is recorded of it and never
     stored: the engine's facts first, the runner's report second (I-5.6)."""
     if row["state"] != "ended":
+        if (row.get("facts") or {}).get("pending") is not None:
+            return "not settled: the engine has still to be asked how it ended"
         return "cleanup owed" if row["cleanup_owed"] else "under way"
     ended, facts = row["ended_as"], row["facts"] or {}
     if ended != "exited":

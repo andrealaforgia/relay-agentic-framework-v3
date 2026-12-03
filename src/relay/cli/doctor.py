@@ -117,21 +117,26 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
     async with pool.connection() as connection:
         left = await (
             await connection.execute(
-                "SELECT count(*) AS unfinished, count(*) FILTER (WHERE cleanup_owed) AS owed, "
-                "min(project_id) AS project FROM ingest_verifications "
-                "WHERE state <> 'ended' OR cleanup_owed"
+                "SELECT project_id, run_id, count(*) AS n, count(*) FILTER (WHERE cleanup_owed) "
+                "AS owed FROM ingest_verifications WHERE state <> 'ended' OR cleanup_owed "
+                "GROUP BY project_id, run_id ORDER BY project_id, run_id"
             )
-        ).fetchone()
-    assert left is not None
+        ).fetchall()
+    # Each run that has something left, with the command that recovers that run: a
+    # command that named only the project would recover its latest run (I-5-B2.7).
     found.append(
         Finding(
             "verification runs",
-            left["unfinished"] == 0,
+            not left,
             "none is unfinished"
-            if left["unfinished"] == 0
-            else f"{left['unfinished']} not settled or with something left behind, "
-            f"{left['owed']} of them with cleanup owed",
-            f"relay ingest verify recover --project {left['project']}",
+            if not left
+            else f"{sum(each['n'] for each in left)} not settled or with something left "
+            f"behind, {sum(each['owed'] for each in left)} of them with cleanup owed, in "
+            f"{len(left)} run(s)",
+            "; ".join(
+                f"relay ingest verify recover --project {each['project_id']} --run {each['run_id']}"
+                for each in left
+            ),
         )
     )
     settings = await settings_of(pool)

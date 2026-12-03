@@ -782,7 +782,9 @@ async def _verify(
             print(_execution_text(said))
         return ended(0, "shown", None, **said)
     if what == "recover":
-        done = await sandbox.recover(pool, sandbox.Engine(), project, found["run_id"])
+        done = await sandbox.recover(
+            pool, sandbox.Engine(), project, found["run_id"], known_secrets(os.environ)
+        )
         if not asked.json:
             print(
                 f"{len(done['settled'])} execution(s) settled, {len(done['cleaned'])} "

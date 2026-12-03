@@ -548,7 +548,7 @@ What is recorded of an execution keeps facts apart from what is made of them:
 
 - **Facts:** whether it was launched, how the engine says it ended (exited, killed for memory, its time ran out), the exit code, how long it had, and the policy the engine reported.
 - **Output:** each stream's size and digest, and its text only if the stream ended, masked first wherever Relay knows a value to be secret. A command stopped at its deadline shows no output.
-- **The runner's report:** counts, where `unittest`'s or `pytest`'s own summary was recognised in complete output. Otherwise "not established", which is not zero.
+- **The runner's report:** counts, where exactly one summary of `unittest`'s or `pytest`'s was recognised in output that is complete and kept whole. Otherwise "not established", which is not zero. Long output, whose middle is not kept, gives no report.
 - **Signs of the sandbox:** lines that suggest it failed for want of a network, a writable file system or an installed package.
 
 The outcome shown is derived from those: `passed`; `passed, and ran no tests`; `passed, output incomplete`; `tests failed, by the runner's report`; `failed`; `failed, with signs of the sandbox`; `killed for memory`; `stopped at its deadline`; `did not start`; `not known`. Running a command again makes a second execution; where two comparable ones differ in exit or counts, the command is shown as inconsistent.
@@ -557,7 +557,7 @@ The outcome shown is derived from those: `passed`; `passed, and ran no tests`; `
 
 **No behaviour becomes observed by this.** An execution is a record that a command exited as it did, in that image, at that commit, with no network.
 
-`relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. The end of an execution is recorded before its containers and its export are removed. If a command's caller died, or something could not be removed, `relay ingest verify recover` records what the engine holds, removes what was left, and says cleanup is owed until it is gone; `relay doctor` reports such executions and repairs nothing.
+`relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. The end of an execution is recorded before its containers and its export are removed. If a command's caller died, or something could not be removed, `relay ingest verify recover` records what the engine holds, removes what was left, and says cleanup is owed until it is gone; `relay doctor` reports such executions, with the command that recovers each run, and repairs nothing. If Docker cannot be asked how a started command ended, the execution is left unsettled, with what was read kept, and `verify recover` settles it once Docker answers.
 
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 

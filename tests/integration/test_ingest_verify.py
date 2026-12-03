@@ -747,9 +747,21 @@ async def test_what_the_first_review_of_the_built_slice_found(
         True,
     )
     assert row["facts"]["subject"]["exit_code"] == 0 and len(await world.containers()) == 2
+    # I-5-B2.7: with a later run of the project, doctor names the run that has the
+    # debt, and the command it prints is the one that clears it.
+    json.loads(with_no_terminal(["ingest", ".", "--json"], shell, world.root).out)
     doctor = with_no_terminal(["doctor"], shell, world.root).printed
-    assert "relay ingest verify recover" in doctor or "verification runs" in doctor
-    done = await sandbox.recover(database, world.engine, "shop")
+    remedy = f"relay ingest verify recover --project shop --run {world.identity}"
+    assert remedy in doctor and "1 of them with cleanup owed" in doctor
+    assert with_no_terminal(["ingest", "verify", "recover"], shell, world.root).code == 0
+    assert len(await world.containers()) == 2  # the latest run's: nothing of this one
+    ran = with_no_terminal(remedy.split()[1:] + ["--json"], shell, world.root)
+    done = json.loads(ran.out)
+    assert ran.code == 0, ran.printed
+    assert (
+        "verification runs: none is unfinished"
+        in with_no_terminal(["doctor"], shell, world.root).printed
+    )
     assert done["cleaned"] == [str(row["execution_id"])] and done["settled"] == []
     assert await world.containers() == [] and world.exports() == []
     assert (await sandbox.recover(database, world.engine, "shop"))["cleaned"] == []
@@ -779,15 +791,36 @@ async def test_what_the_first_review_of_the_built_slice_found(
             return False if self.lost else await super().remove(name)
 
     world.engine = LostAfterStart()
-    unknown = await world.run(command)
-    assert (unknown["outcome"], unknown["ended"], unknown["launched"]) == (
-        "not known",
-        "not known",
-        None,
+    unsettled = await world.run(command)
+    # I-5-B2.1: nothing is concluded while the engine cannot be asked. What was read is
+    # kept with the row, and the row is not ended.
+    assert unsettled["state"] == "started" and unsettled["outcome"].startswith("not settled")
+    assert unsettled["cleanup_owed"] is True and "could not be asked" in unsettled["reason"]
+    assert (await sandbox.recover(database, world.engine, "shop"))["settled"] == []
+
+    # The engine answers again, and says more than it should: recovery settles the
+    # original exit, with what its caller read, and keeps no free text of the engine's
+    # (I-5-B2.2).
+    class Talkative(sandbox.Engine):
+        async def inspect(self, name: str) -> dict[str, Any] | None:
+            found = await super().inspect(name)
+            if found is not None and "timer" not in name:
+                found["State"]["Error"] = f"the daemon mentions {SECRET}"
+            return found
+
+    recovered = await sandbox.recover(database, Talkative(), "shop")
+    assert recovered["settled"] == [unsettled["execution"]]
+    settled = await sandbox.shown(database, unsettled["execution"])
+    assert (settled["outcome"], settled["ended"], settled["exit_code"]) == ("passed", "exited", 0)
+    assert settled["stdout"]["capture"] == "complete" and settled["stdout"]["bytes_received"] == 5
+    assert (
+        SECRET not in json.dumps(settled)
+        and "not kept on recovery" in settled["engine"]["subject"]["error"]
     )
-    assert unknown["cleanup_owed"] is True and "could not be asked" in unknown["reason"]
+    completions = [each.subject_id for each in await read_events(database, "shop")
+                   if each.event_type == "ingest.verification.completed"]  # fmt: skip
+    assert completions.count(unsettled["execution"]) == 1
     world.engine = sandbox.Engine()
-    assert len((await sandbox.recover(database, world.engine, "shop"))["cleaned"]) == 1
     assert await world.containers() == [] and world.exports() == []
 
     # B1.6: what the engine says is not stored as it came.
@@ -817,6 +850,27 @@ async def test_what_the_first_review_of_the_built_slice_found(
     assert len((await sandbox.recover(database, world.engine, "shop"))["settled"]) == 1
     assert sandbox.Owner(sandbox.HOST, 1, "another time").is_gone() is True
     assert sandbox.Owner.this_process().is_gone() is False
+    # I-5-B2.3: a caller that cannot be identified reserves nothing: a guessed start
+    # time would later tell a live caller from itself.
+    reserved = await count(database, "ingest_verifications")
+    monkeypatch.setattr(sandbox, "_began", lambda pid: None)
+    with pytest.raises(runs.Refused, match="could not be identified"):
+        await world.run(command)
+    monkeypatch.undo()
+    assert await count(database, "ingest_verifications") == reserved
+
+    # I-5-B2.6: the execution's own directory is its owner's alone, in a workspace that
+    # anyone may enter; and the command can still read what is mounted.
+    world.workspaces.chmod(0o777)
+    seen: list[tuple[int, int]] = []
+
+    async def looking(point: str) -> None:
+        if point == "staged":
+            [into] = (world.workspaces / "ingest-verify").iterdir()
+            seen.append((into.stat().st_mode & 0o777, (into / "tree").stat().st_mode & 0o777))
+
+    assert (await world.run(command, hold=looking))["outcome"] == "passed"
+    assert seen == [(0o700, 0o755)]
 
     # B1.4: the run that is named governs.
     other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, world.root).out)["run"]
@@ -872,6 +926,38 @@ def test_what_the_first_review_found_in_what_is_kept_and_shown() -> None:
     assert verify.interpret(None, kept("Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"))[0] == {
         "by": "unittest's own summary", "counts": {"ran": 2, "failures": 1, "errors": 0, "skipped": 0},
     }  # fmt: skip
+    # I-5-B2.4: two summaries on two streams are two results, whichever is read first;
+    # and where the middle of a stream is not kept, that there is one cannot be said.
+    one, two = (
+        kept("Ran 1 test in 0.1s\n\nOK\n"),
+        kept("Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"),
+    )
+    assert verify.interpret(one, two)[0] is None and verify.interpret(two, one)[0] is None
+    assert verify.interpret(kept("dots\n"), two)[0] is not None
+    long = kept("x" * 99 + "\n" + ("y" * 99 + "\n") * 4000 + "Ran 2 tests in 0.1s\n\nOK\n")
+    assert (
+        long["text_note"] == "the first and the last of it"
+        and verify.interpret(None, long)[0] is None
+    )
+
+    # I-5-B2.5: an exit of 137 a moment before the timer ended is an exit, and what
+    # ended it is not established; at or after the timer's end, its time ran out.
+    def inspected(finished: str, code: int = 137) -> dict[str, Any]:
+        return {"State": {"Status": "exited", "ExitCode": code, "OOMKilled": False,
+                          "StartedAt": "2026-12-03T10:00:00.000000000Z", "FinishedAt": finished}}  # fmt: skip
+
+    timer = inspected("2026-12-03T10:00:06.000000000Z", 0)
+    early = sandbox.facts_of(inspected("2026-12-03T10:00:05.800000000Z"), timer)
+    assert early["ended"] == "exited" and "not established" in early["note"]
+    assert (
+        sandbox.facts_of(inspected("2026-12-03T10:00:06.010000000Z"), timer)["ended"]
+        == "its time ran out"
+    )
+    assert "note" not in sandbox.facts_of(inspected("2026-12-03T10:00:02.000000000Z"), timer)
+    received = [kept("all of it\n"), kept("")]
+    assert sandbox.settled_captures(early, 137, received)[0]["text"] == "all of it\n"
+    assert sandbox.settled_captures(early, None, received)[0]["capture"] == "interrupted"
+
     # The limits are of bytes: 220,000 characters of two bytes each.
     wide = kept(("é" * 99 + "\n") * 2200)
     assert len(wide["text"].encode()) <= sandbox.KEPT_HEAD + sandbox.KEPT_TAIL + 64
