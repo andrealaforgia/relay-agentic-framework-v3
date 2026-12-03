@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -801,10 +802,13 @@ async def test_what_the_first_review_of_the_slice_found(
     assert "at most 1048576 bytes" in json.loads(huge.out)["message"]
 
 
-async def test_a_revision_that_does_not_render_as_recorded_is_not_written(
+async def test_a_revision_that_does_not_render_as_recorded_is_written_as_a_new_one(
     database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
 ) -> None:
-    """I-2-B1.7: what is put in place is always something a later writer knows for Relay's."""
+    """I-2-B1.7, I-4-B2.1: what is put in place is always something a later writer knows
+    for Relay's. A revision Relay no longer renders as it recorded it, as after an
+    upgrade, is not written as that revision: a new one is made of what is rendered
+    now, and the earlier keeps its digest."""
     done = ingest(shell, shop)
     identity, commit = done["run"], done["summary"]["commit"]
     await claims.propose(database, proposal(identity, commit, claim("a")), project="shop", by=BY)
@@ -813,8 +817,20 @@ async def test_a_revision_that_does_not_render_as_recorded_is_not_written(
 
     left = await claims.publish(database, identity, shop)
 
-    assert left is not None and "does not render as it was recorded" in left
-    assert not (shop / f".relay/ingest/runs/{identity}/claims.md").exists()
+    assert left is None
+    written = (shop / f".relay/ingest/runs/{identity}/claims.md").read_bytes()
+    found = await claims.read(database, identity)
+    assert [(each["revision"], each["cause"]) for each in found["revisions"]] == [
+        (1, "proposal"), (2, "rendering"),
+    ]  # fmt: skip
+    assert found["revisions"][0]["digest"] == "something else"
+    assert found["revisions"][1]["digest"] == hashlib.sha256(written).hexdigest()
+    assert len(found["claims"]) == 1 and found["claims_revision"] == 2
+    events = [each.event_type for each in await read_events(database, "shop")]
+    assert events.count("ingest.claims_rendered_anew") == 1
+    # Published again, nothing more is made of it.
+    assert await claims.publish(database, identity, shop) is None
+    assert (await claims.read(database, identity))["claims_revision"] == 2
 
 
 async def test_what_the_second_review_of_the_slice_found(
@@ -886,8 +902,8 @@ async def test_what_the_second_review_of_the_slice_found(
         )
     (shop / f".relay/ingest/runs/{identity}/claims.md").unlink()
     said = json.loads(with_no_terminal(["ingest", "claims", "publish", "--json"], shell, shop).out)
-    assert (said["status"], said["in_place"]) == ("not_written", False)
-    assert "does not render as it was recorded" in said["warnings"][0]
+    # A revision that no longer renders as recorded is written as a new one (I-4-B2.1).
+    assert (said["status"], said["in_place"], said["claims_revision"]) == ("published", True, 3)
 
     # B2.6: a refusal of the whole document is one line too.
     file = tmp_path / "twice.json"

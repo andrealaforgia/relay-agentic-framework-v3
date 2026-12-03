@@ -749,7 +749,7 @@ async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_prop
         assert total["files_admitted"] == sum(
             each["files_admitted_of_it"]
             for of in view["components"]
-            if of["under"] is None and of["what"] != behaviours.WHOLE
+            if of["partitions_the_checkout"]
             for each in of["calls"]
             if each["call"] == call
         )
@@ -1059,7 +1059,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
 
 def test_a_label_in_the_catalogue_is_one_line_whatever_a_path_holds() -> None:
     """I-4-B1.9: the parent's name is cleaned with the child's."""
-    entry = {"what": behaviours.DIRECTORY, "behaviours": [], "calls": [],
+    entry = {"what": behaviours.DIRECTORY, "behaviours": [], "calls": [], "partitions_the_checkout": True,
              "no_call_was_admitted_with_any_file_of_it": True}  # fmt: skip
     view = {
         "run": "r", "claims_revision": 0, "note": "n", "calls": [],
@@ -1071,3 +1071,104 @@ def test_a_label_in_the_catalogue_is_one_line_whatever_a_path_holds() -> None:
     assert "  a b/c [2J (under a b): 0 behaviour(s) recorded" in text
     assert "The run covers: a b" in text and "not listed by the run: x y: z" in text
     assert "\x1b" not in text and len(text.splitlines()) == 13
+
+
+async def test_what_the_second_review_of_the_built_slice_found(
+    handing: Handing, means: calls.Means, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-4-B2.2 to I-4-B2.6."""
+    database = handing.database
+    # B2.2: a word these commands do not take is refused before anything is done.
+    await standing.allowed(database, handing.identity)
+    stray = with_no_terminal(["ingest", "discover", "behaviour", "--json"], shell, shop)
+    assert stray.code == 2 and "--stage behaviour" in json.loads(stray.out)["message"]
+    assert await count(database, "ingest_calls") == 0
+    show = with_no_terminal(["ingest", "behaviours", "show", "x", "--json"], shell, shop)
+    assert (
+        show.code == 2 and "one behaviour is read from the list" in json.loads(show.out)["message"]
+    )
+    assert with_no_terminal(["ingest", "architecture", "now"], shell, shop).code == 2
+
+    # B2.3: two paths that differ by a space are two, in both views.
+    for name in ("test a.py", "test  a.py"):
+        (shop / "billing" / name).write_text("def test_it(): pass\n")
+    run(shop, "add", "-A")
+    run(shop, "commit", "-q", "-m", "two files named nearly alike")
+    made = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    found = await runs.read(database, made)
+    assert found is not None
+    spaced = Handing(
+        database,
+        made,
+        found["commit_hash"],
+        {each["path"]: each["content"] for each in found["rows"]},
+    )
+    await spaced.hand_in(
+        [spaced.claim("one", "billing/test a.py"), spaced.claim("two", "billing/test  a.py"),
+         spaced.claim("readme", "settings.yaml")],
+        [behaviour("spaced", [part("x", "one", "two")]),
+         # B2.4: a file at the top, declared as a component.
+         {**behaviour("of-a-file", [part("y", "readme")]), "component": "settings.yaml"}],
+    )  # fmt: skip
+    read = await claims.read(database, made)
+    markdown = claims.render(read).decode()
+    view = (await calls.behaviours_of(database, made))["view"]
+    text = behaviours.catalogue_text(view, view["behaviours"])
+    for view_text in (markdown, text):
+        assert '"billing/test a.py":1-1' in view_text and '"billing/test  a.py":1-1' in view_text
+
+    # B2.4: its files are counted once among the entries that partition the checkout.
+    await standing.allowed(database, made)
+    done = await calls.discover(
+        database,
+        standing.StandIn(answering([], [])),
+        means,
+        project="shop",
+        run=made,
+        scopes=("settings.yaml",),
+    )
+    view = (await calls.behaviours_of(database, made))["view"]
+    by_name = {(each["component"], each["what"]): each for each in view["components"]}
+    of_file = by_name[("settings.yaml", behaviours.DIRECTORY)]
+    assert (of_file["under"], of_file["partitions_the_checkout"]) == (".", False)
+    assert of_file["calls"][0]["files_admitted_of_it"] == 1
+    [total] = [each for each in view["calls"] if each["call"] == done["call"]]
+    assert (
+        total["files_admitted"]
+        == 1
+        == sum(
+            each["files_admitted_of_it"]
+            for of in view["components"]
+            if of["partitions_the_checkout"]
+            for each in of["calls"]
+        )
+    )
+    assert (
+        "settings.yaml (under the files at the top of the checkout)"
+        in behaviours.catalogue_text(view, [])
+    )
+
+    # B2.6: the architecture view does not deny the behaviour call.
+    said = with_no_terminal(["ingest", "architecture", "--run", made], shell, shop).printed
+    assert "No architecture call has been made for this run." in said
+    assert "no call to a model" not in said
+
+    # B2.5: a capped run takes a behaviour of what it listed, and none of the whole.
+    capped = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--max-files", "3"], shell, shop).out
+    )["run"]
+    found = await runs.read(database, capped)
+    assert found is not None and found["gaps"]
+    listed = {each["path"]: each["content"] for each in found["rows"] if each["content"]}
+    path = next(each for each in sorted(listed) if "/" in each)
+    partial = Handing(database, capped, found["commit_hash"], listed)
+    receipt = await partial.hand_in(
+        [partial.claim("c", path, scope=path.split("/")[0])],
+        [{**behaviour("of-part", [part("x", "c")]), "component": path.split("/")[0]},
+         {**behaviour("of-all", [part("x", "c")]), "component": "."}],
+    )  # fmt: skip
+    assert [each["key"] for each in receipt["recorded"]] == ["c"]
+    assert [each["key"] for each in receipt["behaviours"]["recorded"]] == ["of-part"]
+    [whole] = receipt["behaviours"]["refused"]
+    assert (whole["key"], whole["check"]) == ("of-all", "component")
+    assert "does not cover the whole checkout" in whole["reason"]

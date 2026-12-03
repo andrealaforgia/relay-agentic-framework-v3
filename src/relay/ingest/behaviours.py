@@ -87,6 +87,7 @@ def judge(
     asked: tuple[str, ...],
     can_store: Any,
     already: Any = None,
+    gaps: bool = False,
 ) -> list[Judged]:
     """Each behaviour of a document, judged on its own after its claims: `recorded` is
     the claims of this proposal that were recorded, by key; `of_the_proposal`, every key
@@ -132,6 +133,16 @@ def judge(
         behaviour.capability = " ".join(capability.split())
         if not usable:
             behaviour.refused = ("component", '"component" is a path of the checkout, or "."')
+            continue
+        if component == "." and gaps and not scopes:
+            # The rule a claim of the whole checkout is held to (I-4-B2.5).
+            behaviour.refused = (
+                "component",
+                (
+                    "this run does not cover the whole checkout (the checkout, with parts not "
+                    'listed), so no behaviour of component "." is taken from it'
+                ),
+            )
             continue
         for within, whose in ((scopes, "the run's"), (asked, "what this call was asked")):
             if within and (component == "." or not inventory._selects(within, component)):
@@ -483,7 +494,9 @@ def _under(part: dict[str, Any]) -> list[str]:
     contradiction with both of its ends (I-4-B1.5)."""
 
     def cites(citations: list[str]) -> str:
-        return ", ".join(_one_line(each) for each in citations) or "nothing"
+        # As the citation formatter wrote them, which already escapes what could affect
+        # a terminal: two paths that differ by a space stay two (I-4-B2.3).
+        return ", ".join(citations) or "nothing"
 
     said = []
     for claim in part["claims"]:
@@ -519,7 +532,7 @@ def _under(part: dict[str, Any]) -> list[str]:
         else:
             said.append(
                 f"claim {contradiction['claim']['claim']} is reported as contradicted at "
-                f"{_one_line(contradiction['citation'])}"
+                f"{contradiction['citation']}"
             )
     return said
 
@@ -631,7 +644,12 @@ def catalogue(
     if "." in declared:
         entries.insert(0, (".", WHOLE))
 
+    at_the_top = {each for each in paths if "/" not in each}
+
     def parent_of(name: str) -> str | None:
+        # A file at the top, declared as a component, is of the files at the top.
+        if name in at_the_top:
+            return "."
         # By the path's own prefixes, longest first: nothing else is looked at.
         parts = name.split("/")
         for most in range(len(parts) - 1, 0, -1):
@@ -682,11 +700,16 @@ def catalogue(
                 }
             )
         mine = [each for each in everything if declares(each["component"])]
+        under = parent_of(name) if what == DIRECTORY else None
         components.append(
             {
                 "component": name,
                 "what": what,
-                "under": parent_of(name) if what == DIRECTORY else None,
+                "under": under,
+                # The entries that between them hold each file of a call once: the
+                # files at the top, and each entry under nothing. A call's files, added
+                # over these, are its total (I-4-B2.4).
+                "partitions_the_checkout": what == TOP or (what == DIRECTORY and under is None),
                 "behaviours": [each["behaviour"] for each in mine],
                 "handed_in_by_a_person": sum(each["call"] is None for each in mine),
                 "calls": listed,
@@ -772,7 +795,8 @@ def catalogue_text(view: dict[str, Any], only: list[dict[str, Any]]) -> str:
         if component["what"] != DIRECTORY:
             label = component["what"]
         elif component["under"]:
-            label += f" (under {component['under']})"
+            above = TOP if component["under"] == "." else component["under"]
+            label += f" (under {above})"
         said.append(f"  {_one_line(label)}: {len(component['behaviours'])} behaviour(s) recorded")
         if component["no_call_was_admitted_with_any_file_of_it"]:
             said.append("    no call was admitted with any file of it")

@@ -286,7 +286,7 @@ def _architecture_text(view: dict[str, Any]) -> str:
             )
         )
     if not view["calls"]:
-        said.append("  no call to a model has been made for this run")
+        said.append("  No architecture call has been made for this run.")
     said.append(
         "  A file supplied to a call was available to the model. Nothing records that it was read."
     )
@@ -812,6 +812,21 @@ async def run(
                         print(f"relay: warning: {note}", file=sys.stderr)
                 return ended(0, "completed", None, run=outcome.run, summary=outcome.summary,
                              warnings=outcome.notes)  # fmt: skip
+            if doing in ("discover", "architecture", "behaviours", "allowed") and words:
+                # A word these do not take is refused before anything is recovered,
+                # admitted or shown: `discover behaviour` must not buy an architecture
+                # call (I-4-B2.2).
+                hint = (
+                    f": the stage is said with `--stage {words[0]}`"
+                    if doing == "discover" and words[0] in ("architecture", "behaviour")
+                    else ": one behaviour is read from the list, or with --json"
+                    if doing == "behaviours"
+                    else ""
+                )
+                return ended(
+                    2, "refused",
+                    f"`relay ingest {doing}` takes no {' '.join(words)!r}{hint}. Nothing was done",
+                )  # fmt: skip
             if doing in ("resume", "forget"):
                 if len(words) != 1:
                     return ended(2, "refused", f"`relay ingest {doing} RUN` takes one run")

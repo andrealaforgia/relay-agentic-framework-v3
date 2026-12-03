@@ -579,7 +579,7 @@ async def record_in(
         behaviours.judge(
             said, recorded, set(decisions), known,
             tuple(found["configuration"]["scopes"]), asked, _can_store,
-            behaviours_already_refused,
+            behaviours_already_refused, bool(found["gaps"]),
         )
         if with_behaviours
         else []
@@ -1113,13 +1113,23 @@ async def published(
             text = render(now)
             ours = {each["digest"] for each in now["revisions"]}
             if projections.digest(text) != now["revisions"][-1]["digest"]:
-                # What would be written is not what this revision was recorded as: it
-                # is not written, since a later writer could not know it for Relay's.
-                note = (
-                    f".relay/ingest/runs/{run}/{CLAIMS} was not written: revision "
-                    f"{now['claims_revision']} does not render as it was recorded"
-                )
-                return {"claims_revision": now["claims_revision"], "in_place": False, "note": note}
+                # What would be written is not what this revision was recorded as, as
+                # after an upgrade that renders the same claims otherwise. That text is
+                # never written under the old revision, since a later writer could not
+                # know it for Relay's. A new revision is made of it, here under the
+                # lock and before any file is written; the earlier ones keep their
+                # digests, so a file of theirs is still known and replaced (I-4-B2.1).
+                at = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+                assert at is not None
+                was = now["claims_revision"]
+                await _revise(connection, found["run_id"], was + 1, "rendering", None, at["at"])
+                await append_event(
+                    connection, found["project_id"], "ingest.claims_rendered_anew",
+                    subject_id=run, payload={"run": run, "from_revision": was, "revision": was + 1},
+                )  # fmt: skip
+                now = await _read(connection, found["run_id"])
+                text = render(now)
+                ours = {each["digest"] for each in now["revisions"]}
             left = projections.advance(mine, CLAIMS, text, ours)
     return {
         "claims_revision": now["claims_revision"],

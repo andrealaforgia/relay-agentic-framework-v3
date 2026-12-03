@@ -517,6 +517,8 @@ Where the code is inferred to do one thing and a document says another, and the 
 
 You can hand behaviours in yourself with `relay ingest claims propose FILE`, in a file whose `schema` is `relay.ingest.proposal/2`, with `behaviours` beside `claims`. A part's `rests_on` names claims of the same file by `{"key": ...}` or recorded claims of the run by `{"claim": ...}`. A behaviour that says how it is known (`observed`, `inferred`, and so on) is refused: that is derived. A `relay.ingest.proposal/1` file is read as before, and its receipt says so if it carried behaviours.
 
+The stage is said with `--stage`: `relay ingest discover behaviour`, with the word alone, is refused and does nothing. If a new version of Relay renders a run's claims otherwise than the version that recorded them, the next command that publishes `claims.md` records a new claims revision for the new rendering and writes that; nothing of the claims changes, and a file you edited is still kept.
+
 If an earlier command left a reply paid for and not applied, the next `discover` applies it and makes no call, whichever stage either was. `--dry-run` never does this.
 
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
