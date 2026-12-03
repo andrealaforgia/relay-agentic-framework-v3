@@ -488,7 +488,7 @@ def _one_line(text: str) -> str:
     return " ".join("".join(each if each.isprintable() else " " for each in text).split())
 
 
-def _under(part: dict[str, Any]) -> list[str]:
+def _under(part: dict[str, Any], strong: bool = False) -> list[str]:
     """What stands under a part, a line each, for a person: every claim with what its
     author asserted, what earned the part's state, what a document says, and each
     contradiction with both of its ends (I-4-B1.5)."""
@@ -514,7 +514,10 @@ def _under(part: dict[str, Any]) -> list[str]:
         )
     for otherwise in part["a_document_says_otherwise"]:
         said.append(
-            "a document says otherwise. Inferred: "
+            # Emphasis is put on the label where the label is made, and nowhere else: a
+            # citation that holds these words passes unchanged (I-4-B3.3).
+            ("**a document says otherwise.**" if strong else "a document says otherwise.")
+            + " Inferred: "
             f"{_one_line(otherwise['inferred']['statement'])} (claim "
             f"{otherwise['inferred']['claim']}, {cites(otherwise['inferred']['citations'])}). "
             f"The document: {_one_line(otherwise['document']['statement'])} (claim "
@@ -572,13 +575,7 @@ def section(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[str]:
                     f"- {part['kind'].replace('_', ' ')} {part['position']}: "
                     f"{_one_line(part['text'])} **{part['state']}**"
                 )
-                said += [
-                    "  - "
-                    + each.replace(
-                        "a document says otherwise.", "**a document says otherwise.**", 1
-                    )
-                    for each in _under(part)
-                ]
+                said += [f"  - {each}" for each in _under(part, strong=True)]
             said.append("")
     if found["behaviour_refusals"]:
         said += ["### Behaviours that were handed in and not recorded", ""]
@@ -644,7 +641,11 @@ def catalogue(
     if "." in declared:
         entries.insert(0, (".", WHOLE))
 
-    at_the_top = {each for each in paths if "/" not in each}
+    # A file at the top: a bare path that nothing is below. A bare path the inventory
+    # also has paths below is a directory, whatever else is recorded of the name, as
+    # where a file was replaced by a directory and not committed (I-4-B3.2).
+    below = {each.split("/", 1)[0] for each in paths if "/" in each}
+    at_the_top = {each for each in paths if "/" not in each} - below
 
     def parent_of(name: str) -> str | None:
         # A file at the top, declared as a component, is of the files at the top.

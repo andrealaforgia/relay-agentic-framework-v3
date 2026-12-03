@@ -769,6 +769,30 @@ async def run(
             f"`relay ingest{'' if doing == 'ingest' else ' ' + doing}` does not take "
             f"{', '.join(stray)}: nothing was done",
         )  # fmt: skip
+    # A word a command does not take is refused here, before the database is opened and
+    # so before anything is recovered, admitted, published or shown: `discover behaviour`
+    # must not buy an architecture call, nor `claims publish RUN` publish another run
+    # (I-4-B2.2, I-4-B3.4).
+    unread = (
+        words
+        if doing in ("discover", "architecture", "behaviours", "allowed", "proposals", "status",
+                     "report")
+        else words[1:]
+        if doing == "claims" and words[:1] == ["publish"]
+        else []
+    )  # fmt: skip
+    if unread:
+        hint = (
+            f": the stage is said with `--stage {unread[0]}`"
+            if doing == "discover" and unread[0] in ("architecture", "behaviour")
+            else ": one behaviour is read from the list, or with --json"
+            if doing == "behaviours"
+            else ": the run is said with `--run`"
+        )
+        return ended(
+            2, "refused",
+            f"`relay ingest {doing}` takes no {' '.join(unread)!r}{hint}. Nothing was done",
+        )  # fmt: skip
     try:
         async with opened() as (pool, broker):
             await pool.wait(timeout=5.0)
@@ -812,21 +836,6 @@ async def run(
                         print(f"relay: warning: {note}", file=sys.stderr)
                 return ended(0, "completed", None, run=outcome.run, summary=outcome.summary,
                              warnings=outcome.notes)  # fmt: skip
-            if doing in ("discover", "architecture", "behaviours", "allowed") and words:
-                # A word these do not take is refused before anything is recovered,
-                # admitted or shown: `discover behaviour` must not buy an architecture
-                # call (I-4-B2.2).
-                hint = (
-                    f": the stage is said with `--stage {words[0]}`"
-                    if doing == "discover" and words[0] in ("architecture", "behaviour")
-                    else ": one behaviour is read from the list, or with --json"
-                    if doing == "behaviours"
-                    else ""
-                )
-                return ended(
-                    2, "refused",
-                    f"`relay ingest {doing}` takes no {' '.join(words)!r}{hint}. Nothing was done",
-                )  # fmt: skip
             if doing in ("resume", "forget"):
                 if len(words) != 1:
                     return ended(2, "refused", f"`relay ingest {doing} RUN` takes one run")

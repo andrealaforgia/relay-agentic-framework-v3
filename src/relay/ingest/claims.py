@@ -1081,6 +1081,38 @@ async def read(pool: Pool, run: str) -> dict[str, Any]:
             await connection.execute("ROLLBACK")
 
 
+async def rendered_anew(pool: Pool, run: uuid.UUID) -> int | None:
+    """Where a run's current revision does not render as it was recorded, as after an
+    upgrade that renders the same claims otherwise: make a revision of what is rendered
+    now, in one transaction of its own, under the lock every change of revision takes.
+    Its time, digest and event are committed together and before any file is written;
+    the earlier revisions keep their digests, so a file of theirs is still known for
+    Relay's and replaced (I-4-B2.1, I-4-B3.1). The new revision, or None."""
+    async with pool.connection() as connection, connection.transaction():
+        about = await (
+            await connection.execute(
+                "SELECT project_id FROM ingestion_runs WHERE run_id = %s", (run,)
+            )
+        ).fetchone()
+        assert about is not None
+        await _lock(connection, about["project_id"])
+        now = await _read(connection, run)
+        if (
+            not now["revisions"]
+            or projections.digest(render(now)) == now["revisions"][-1]["digest"]
+        ):
+            return None
+        at = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+        assert at is not None
+        was: int = now["claims_revision"]
+        await _revise(connection, run, was + 1, "rendering", None, at["at"])
+        await append_event(
+            connection, about["project_id"], "ingest.claims_rendered_anew",
+            subject_id=str(run), payload={"run": str(run), "from_revision": was, "revision": was + 1},
+        )  # fmt: skip
+        return was + 1
+
+
 async def published(
     pool: Pool, run: str, root: Path, identity: tuple[int, int] | None = None
 ) -> dict[str, Any]:
@@ -1105,6 +1137,10 @@ async def published(
             mine = place.of_run(run)
         except projections.Boundary as refused:
             raise BoundaryRefused(str(refused)) from None
+        # A revision Relay no longer renders as it recorded it is made anew first, and
+        # that is committed before any file is touched: so that a file is never in
+        # place whose digest the store does not hold (I-4-B3.1).
+        await rendered_anew(pool, found["run_id"])
         async with pool.connection() as connection, connection.transaction():
             await _lock(connection, found["project_id"])
             # Under the lock every change of revision takes, proposals and `forget`
@@ -1113,23 +1149,13 @@ async def published(
             text = render(now)
             ours = {each["digest"] for each in now["revisions"]}
             if projections.digest(text) != now["revisions"][-1]["digest"]:
-                # What would be written is not what this revision was recorded as, as
-                # after an upgrade that renders the same claims otherwise. That text is
-                # never written under the old revision, since a later writer could not
-                # know it for Relay's. A new revision is made of it, here under the
-                # lock and before any file is written; the earlier ones keep their
-                # digests, so a file of theirs is still known and replaced (I-4-B2.1).
-                at = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
-                assert at is not None
-                was = now["claims_revision"]
-                await _revise(connection, found["run_id"], was + 1, "rendering", None, at["at"])
-                await append_event(
-                    connection, found["project_id"], "ingest.claims_rendered_anew",
-                    subject_id=run, payload={"run": run, "from_revision": was, "revision": was + 1},
-                )  # fmt: skip
-                now = await _read(connection, found["run_id"])
-                text = render(now)
-                ours = {each["digest"] for each in now["revisions"]}
+                # Not what this revision was recorded as, even now: it is not written,
+                # since a later writer could not know it for Relay's.
+                note = (
+                    f".relay/ingest/runs/{run}/{CLAIMS} was not written: revision "
+                    f"{now['claims_revision']} does not render as it was recorded"
+                )
+                return {"claims_revision": now["claims_revision"], "in_place": False, "note": note}
             left = projections.advance(mine, CLAIMS, text, ours)
     return {
         "claims_revision": now["claims_revision"],

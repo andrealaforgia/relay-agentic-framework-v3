@@ -1038,3 +1038,45 @@ async def test_what_the_last_review_of_the_slice_found(
         "is inside the checkout at" in published["warnings"][0]
         and not (shop / ".relay/ingest").exists()
     )
+
+
+async def test_a_revision_made_anew_is_committed_before_its_file_is_written(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-4-B3.1: interrupted on either side of the commit, the next publication leaves
+    Relay's own file as the store knows it; and a person's edit is still kept."""
+    import uuid
+
+    done = ingest(shell, shop)
+    identity, commit = done["run"], done["summary"]["commit"]
+    await claims.propose(database, proposal(identity, commit, claim("a")), project="shop", by=BY)
+    file = shop / f".relay/ingest/runs/{identity}/claims.md"
+    assert await claims.publish(database, identity, shop) is None
+    as_first_written = file.read_bytes()
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingest_claim_revisions SET digest = %s",
+                                 (hashlib.sha256(b"an earlier rendering").hexdigest(),))  # fmt: skip
+    # Interrupted after the commit and before the file: the revision is there, and the
+    # file is as it was.
+    assert await claims.rendered_anew(database, uuid.UUID(identity)) == 2
+    assert file.read_bytes() == as_first_written
+    found = await claims.read(database, identity)
+    committed = found["revisions"][-1]["digest"]
+    # The retry makes no further revision, and writes the bytes that were committed.
+    assert await claims.rendered_anew(database, uuid.UUID(identity)) is None
+    file.unlink()
+    said = await claims.published(database, identity, shop)
+    assert (said["claims_revision"], said["in_place"], said["note"]) == (2, True, None)
+    assert hashlib.sha256(file.read_bytes()).hexdigest() == committed
+    assert (await claims.read(database, identity))["claims_revision"] == 2
+
+    # A person's edit, under a revision rendered otherwise: the revision is made, the
+    # edit is kept, and the person is told.
+    file.write_text("my own notes\n")
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_claim_revisions SET digest = 'older still' WHERE revision = 2"
+        )
+    said = await claims.published(database, identity, shop)
+    assert (said["claims_revision"], said["in_place"]) == (3, False) and said["note"]
+    assert file.read_text() == "my own notes\n"

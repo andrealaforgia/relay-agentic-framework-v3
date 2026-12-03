@@ -1172,3 +1172,61 @@ async def test_what_the_second_review_of_the_built_slice_found(
     [whole] = receipt["behaviours"]["refused"]
     assert (whole["key"], whole["check"]) == ("of-all", "component")
     assert "does not cover the whole checkout" in whole["reason"]
+
+
+def test_what_the_last_review_of_the_built_slice_found_in_the_views() -> None:
+    """I-4-B3.2, I-4-B3.3."""
+    # A file at the top replaced by a directory and not committed: the inventory has the
+    # bare path, absent, and paths below it. It is a directory, and its files count.
+    call = uuid.uuid7()
+    found = {"run_id": "r", "commit_hash": "c", "claims_revision": 1, "behaviour_refusals": []}
+    declared = {"behaviour": "b", "component": "run", "call": None, "capability": "Running"}
+    view = behaviours.catalogue(
+        found, [declared],
+        [{"call_id": call, "stage": "behaviour", "state": "applied", "launched_at": 1, "scopes": []}],
+        {str(call): ["run/main.py"]}, ["run", "run/main.py", "notes.txt"], [], [],
+    )  # fmt: skip
+    by_name = {(each["component"], each["what"]): each for each in view["components"]}
+    of_run = by_name[("run", behaviours.DIRECTORY)]
+    assert (of_run["under"], of_run["partitions_the_checkout"]) == (None, True)
+    assert view["calls"][0]["files_admitted"] == 1 == sum(
+        each["files_admitted_of_it"] for of in view["components"] if of["partitions_the_checkout"]
+        for each in of["calls"]
+    )  # fmt: skip
+    assert by_name[(".", behaviours.TOP)]["calls"] == []
+
+    # Emphasis is on the label, and a citation holding its words is not rewritten.
+    cited_at = '"run/a document says otherwise.py":1-1 @ commit c'
+    claim = {"claim": "1", "statement": "It runs.", "citations": [cited_at]}
+    part = {
+        "claims": [{**claim, "asserted_status": "supported", "basis": None}],
+        "earned_by": [{"claim": "1", "citations": [cited_at]}], "a_document_says": [],
+        "a_document_says_otherwise": [{"inferred": claim, "document": {**claim, "claim": "2"}}],
+        "contradictions": [],
+    }  # fmt: skip
+    strong = behaviours._under(part, strong=True)
+    assert all("run/a document says otherwise.py" in each for each in strong)
+    assert sum("**a document says otherwise.**" in each for each in strong) == 1
+    assert not any("**" in each for each in behaviours._under(part))
+
+
+async def test_a_word_a_command_does_not_take_is_refused_before_the_database_is_opened(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-4-B3.4: `claims publish RUN` publishes no other run; and the refusal is a usage
+    refusal, with PostgreSQL there or not."""
+    other = "00000000-0000-7000-8000-000000000000"
+    await handing.hand_in([handing.claim("a", CODE)], [])
+    refused = with_no_terminal(["ingest", "claims", "publish", other, "--json"], shell, shop)
+    assert refused.code == 2 and "--run" in json.loads(refused.out)["message"]
+    assert not (shop / f".relay/ingest/runs/{handing.identity}/claims.md").exists()
+    nowhere = {**shell, "RELAY_DATABASE_URL": "postgresql://nobody@127.0.0.1:1/none"}
+    for words in (
+        ["discover", "behaviour"],
+        ["claims", "publish", other],
+        ["status", other],
+        ["proposals", "x"],
+    ):
+        ran = with_no_terminal(["ingest", *words, "--json"], nowhere, shop)
+        assert ran.code == 2, (words, ran.printed)
+    assert with_no_terminal(["ingest", "status", "--json"], nowhere, shop).code == 4
