@@ -1308,7 +1308,11 @@ async def test_a_round_that_fails_three_times_ends_whoever_finds_it(
     [still] = reviews.shown(await world.found())
     assert still["state"] == "open" and len(still["attempts"]) == 3
     # Whatever command comes next puts it right: here, recovery of the run.
-    await calls.recover(world.database, "shop", world.means.packages, uuid.UUID(world.identity))
+    done = await calls.recover(
+        world.database, "shop", world.means.packages, uuid.UUID(world.identity)
+    )
+    # And it says which run's readers now see something else, to be published (I-6-B3.8).
+    assert done["reviews_ended_in"] == [world.identity]
     [ended] = reviews.shown(await world.found())
     assert (
         ended["state"] == "ended"
@@ -1401,3 +1405,207 @@ async def test_an_earlier_rounds_words_are_held_to_the_approval_as_it_is_now(
     assert (
         why["claim"] == mine and "of evidence this reviewer may not be given now" in why["reason"]
     )
+
+
+async def test_what_the_last_review_of_the_built_slice_found(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """I-6-B3.1 to I-6-B3.5, I-6-B3.7 and I-6-B3.9."""
+    secret = "zq-two  words-kept-apart-6620"
+    working = "zq-words-of-a-working-file-55"
+    (shop / "billing" / "notes.py").write_text(f"# {working}\nRATE = 1.2\n")
+    world = World(
+        database,
+        await a_run(database, shell, shop, "--include-dirty"),
+        replace(means, secrets=(secret,)),
+    )
+    await world.allow("claude", "codex", uncommitted=True)
+    by_key = await world.authored(claim("of-working", "billing/notes.py", [1, 1]))
+    found = await runs.read(database, world.identity)
+    assert found is not None
+    content = {each["path"]: each["content"] for each in found["rows"]}
+
+    async def person(key: str, path: str) -> str:
+        made = await claims.propose(
+            database,
+            json.dumps({"schema": claims.SCHEMA, "run": world.identity, "commit": found["commit_hash"],
+                        "claims": [{**claim(key, None), "status": "supported",
+                                    "evidence": [{"path": path, "lines": [1, 1], "content": content[path],
+                                                  "relationship": "supports", "rationale": "r"}]}]}).encode(),
+            project="shop", by="operator:test",
+        )  # fmt: skip
+        return str(made["recorded"][0]["claim"])
+
+    mine, other = await person("mine", CODE), await person("other", TEST)
+
+    # B3.7: the caller is lost before its first attempt is admitted: there is no review.
+    class Killed(BaseException):
+        pass
+
+    async def lost(*given: Any, **more: Any) -> Any:
+        raise Killed
+
+    original = calls.discover
+    monkeypatch.setattr(calls, "discover", lost)
+    with pytest.raises(Killed):
+        await world.start(mine, send_authored=True)
+    monkeypatch.undo()
+    assert await count(database, "ingest_reviews") == 0
+
+    # Round one, by Codex: it is shown the working file's claim too, and asks about the
+    # others, quoting what it saw and a known value.
+    world.codex.results.append(saying(
+        verdict(mine, "request_information", f"The notes say {working}. And {secret}?"),
+        verdict(other, "request_information", "What does the test assert?"),
+        verdict(by_key["of-working"]),
+    ))  # fmt: skip
+    review = await world.start(mine, other, by_key["of-working"], send_authored=True, rounds=3)
+    items = {each["claim"]: each["items"][0]["item"] for each in review["claims"] if each["items"]}
+
+    # B3.9: a response is judged whole, or not at all.
+    with pytest.raises(runs.Refused, match="at most"):
+        run_record = await runs.read(database, world.identity)
+        assert run_record is not None
+        async with database.connection() as connection, connection.transaction():
+            row = await (await connection.execute("SELECT * FROM ingest_reviews")).fetchone()
+            assert row is not None
+            await reviews.respond(
+                connection,
+                run_record,
+                dict(row),
+                b"{}" + b" " * reviews.LARGEST_RESPONSE,
+                "operator",
+                [],
+            )
+    assert await count(database, "ingest_review_responses") == 0
+
+    cites = {"evidence": [{"path": CODE, "lines": [1, 1]}]}
+    await world.respond(
+        review["review"],
+        {"item": items[mine], "kind": "inform", "statement": f"For Codex alone: {secret}.", **cites},
+        {"item": items[other], "kind": "inform", "statement": "It asserts nothing.", "evidence": [{"path": TEST, "lines": [1, 1]}]},
+    )  # fmt: skip
+
+    # B3.4: two commands prepare round two; one settles it; the other spends no call.
+    async def settled_meanwhile(*given: Any, **more: Any) -> Any:
+        monkeypatch.undo()
+        world.codex.results.append(saying(
+            verdict(mine, "challenge", "Then it is wrong.", (CODE, 1, 1), investigation="i", resolution="r"),
+            # B3.5: a challenge that cites nothing it was given, and a request maintained.
+            verdict(other, "challenge", "No.", (CODE, 999, 999), investigation="i", resolution="r"),
+        ))  # fmt: skip
+        await world.again(review["review"], send_authored=True)
+        return await original(*given, **more)
+
+    monkeypatch.setattr(calls, "discover", settled_meanwhile)
+    with pytest.raises(runs.Refused, match="was settled meanwhile"):
+        await world.again(review["review"], send_authored=True)
+    told = world.codex.requests[-1].briefing
+    # B3.3: the reviewer's own words and the response were kept as written, so the known
+    # value in each is matched: neither of its words is in round two.
+    assert "zq-two" not in told and "words-kept-apart" not in told and told.count("[redacted") >= 2
+    reviewing = [each for each in await call_rows(database) if each["stage"] == "review"]
+    assert len(reviewing) == 2 and len(world.codex.requests) == 2
+    second = reviews.shown(await world.found())[0]
+    assert second["rounds_settled"] == 2
+    standing = {each["claim"]: each for each in second["claims"]}
+    # The refused challenge closed nothing: the request is as it was.
+    assert standing[other]["standing"] == "information requested"
+    refused = [
+        each for each in (await world.found())["review_verdicts"] if str(each["claim_id"]) == other
+    ]
+    assert refused[-1]["outcome"].startswith("refused: a challenge cites")
+    assert [(each["kind"], each["state"]) for each in standing[other]["items"]] == [
+        ("request", "responded")
+    ]
+    raised = next(each for each in standing[mine]["items"] if each["kind"] == "challenge")
+    assert sorted((each["kind"], each["state"]) for each in standing[mine]["items"]) == [
+        ("challenge", "open"),
+        ("request", "informed"),
+    ]
+
+    # B3.1: the challenge was raised on a response designated for Codex alone. Whatever
+    # is designated since, Claude is not sent those words.
+    await world.respond(
+        review["review"],
+        {"item": raised["item"], "kind": "rebut", "statement": "s", **cites},
+        send_to=("codex", "claude"),
+    )
+    by_claude = await world.again(review["review"], with_="claude", send_authored=True)
+    assert world.claude.requests == []
+    assert any("of a response that was not designated for this reviewer" in each["reason"]
+               or "designated for that reviewer alone" in each["reason"]
+               for each in by_claude["attempts"][-1]["not_sent"])  # fmt: skip
+
+    # B3.2: and after the approval narrows, Codex itself is not sent the round-two
+    # challenge: it was raised on a request that quoted the working file, two rounds back.
+    await world.allow("codex")
+    narrowed = await world.again(review["review"], send_authored=True)
+    assert len(world.codex.requests) == 2
+    reasons = {each["claim"]: each["reason"] for each in narrowed["attempts"][-1]["not_sent"]}
+    assert "of evidence this reviewer may not be given now" in reasons[mine]
+    manifest = next(
+        each["manifest"]
+        for each in (await world.found())["review_attempts"]
+        if each["round"] == 2 and each["settled"]
+    )
+    assert len(manifest["inherits"]) == 1 and "billing/notes.py" not in manifest["files"]
+
+    # B3.5: a request is not something to maintain.
+    await world.allow("codex", uncommitted=True)
+    world.codex.results.append(saying(verdict(other, "maintain", "Still."), verdict(mine)))
+    third = await world.again(review["review"], send_authored=True)
+    standing = {each["claim"]: each for each in third["claims"]}
+    assert standing[other]["standing"].startswith(
+        "escalated"
+    ) or "refused: there is no earlier challenge" in json.dumps(third)
+    verdicts = (await world.found())["review_verdicts"]
+    assert any(
+        each["outcome"].startswith("refused: there is no earlier challenge") for each in verdicts
+    )
+
+
+async def test_words_raised_on_a_response_go_only_where_that_response_was_designated(
+    world: World,
+) -> None:
+    """I-6-B3.1, with nothing else in the way: the claim is a model's, and no text of the
+    round was designated for one reviewer but the response itself."""
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    world.codex.results.append(
+        saying(verdict(by_key["one"], "request_information", "What is the rate?"))
+    )
+    review = await world.start(by_key["one"], rounds=3)
+    asked = review["claims"][0]["items"][0]["item"]
+    cites = {"evidence": [{"path": CODE, "lines": [1, 1]}]}
+    await world.respond(
+        review["review"],
+        {"item": asked, "kind": "inform", "statement": "zq-for-codex-alone", **cites},
+        send_to=("codex",),
+    )
+    world.codex.results.append(
+        saying(
+            verdict(
+                by_key["one"],
+                "challenge",
+                "Then no.",
+                (CODE, 1, 1),
+                investigation="i",
+                resolution="r",
+            )
+        )
+    )
+    second = await world.again(review["review"])
+    raised = next(each for each in second["claims"][0]["items"] if each["kind"] == "challenge")
+    await world.respond(
+        review["review"], {"item": raised["item"], "kind": "rebut", "statement": "It is so.", **cites},
+        send_to=("codex", "claude"),
+    )  # fmt: skip
+    by_claude = await world.again(review["review"], with_="claude")
+    assert world.claude.requests == []
+    [why] = by_claude["attempts"][-1]["not_sent"]
+    assert "of a response that was not designated for this reviewer" in why["reason"]
+    # Codex, whom it was designated for, is sent it.
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    third = await world.again(review["review"])
+    assert third["rounds_settled"] == 3 and "It is so." in world.codex.requests[-1].briefing

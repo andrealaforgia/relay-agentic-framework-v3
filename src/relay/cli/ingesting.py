@@ -601,7 +601,9 @@ async def _discover(
                 return ended(2, "refused", f"{project} has no ingestion run {asked.run}")
             only = found["run_id"]
         recovered = await calls.recover(pool, project, packages, only)
-        applied = await calls.runs_of(pool, recovered["applied"])
+        # And the runs a review of which recovery ended: what their readers see changed
+        # too (I-6-B3.8).
+        applied = [*await calls.runs_of(pool, recovered["applied"]), *recovered["reviews_ended_in"]]
         recovered["claims_file"] = await _publish_claims(pool, applied)
         unusable = await calls.reasons_of(pool, recovered["unusable"])
         finished: dict[str, Any] = {**recovered, "unusable_because": unusable}

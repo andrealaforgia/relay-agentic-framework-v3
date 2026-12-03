@@ -721,7 +721,7 @@ async def recover(
     # as wherever it is found (I-6-B2.4).
     from relay.ingest import reviews  # it imports this module
 
-    await reviews.recovered(pool, project, run)
+    done["reviews_ended_in"] = await reviews.recovered(pool, project, run)
     return done
 
 
