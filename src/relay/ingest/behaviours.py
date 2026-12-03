@@ -361,11 +361,23 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
             ]
             made = _part(part, under, by_claim, contradicts)
             made["intent"] = _intent(found, str(identity), made, by_claim)
+            # From the conflicting pair and the owner's choice: the rule that is meant is
+            # one a claim inferred from the code contradicts; or it is no claim the part
+            # is inferred from at all. A claim that is both a document's and cites a test
+            # can be the rule that another inferring claim contradicts (I-6-B1.11).
+            chosen = made["intent"]["claim"] if made["intent"] else None
             made["differs_from_a_confirmed_rule"] = bool(
-                made["intent"]
-                and made["intent"]["claim"]
-                and made["earned_by"]
-                and made["intent"]["claim"] not in [each["claim"] for each in made["earned_by"]]
+                chosen
+                and (
+                    any(
+                        pair["document"]["claim"] == chosen
+                        for pair in made["a_document_says_otherwise"]
+                    )
+                    or (
+                        made["earned_by"]
+                        and chosen not in [each["claim"] for each in made["earned_by"]]
+                    )
+                )
             )
             parts.append(made)
         counts = {state: sum(each["state"] == state for each in parts) for state in

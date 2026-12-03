@@ -228,7 +228,9 @@ async def test_rounds_responses_the_limit_and_what_an_answer_settles(world: Worl
     a request informed; the limit, which escalates; and the Product Owner's answer."""
     by_key = await world.authored(
         claim("rebutted", CODE, [1, 2]), claim("conceded", CODE, [2, 2]),
-        claim("asked", TEST, [1, 1]), claim("stubborn", TEST, [1, 1]), claim("better", CODE, [1, 1]),
+        claim("asked", TEST, [1, 1]), claim("stubborn", TEST, [1, 1]),
+        # It proposes to supersede the one that will be conceded: a successor is that.
+        claim("better", CODE, [1, 1], relations=[{"type": "supersedes", "key": "conceded"}]),
     )  # fmt: skip
     challenge = {"investigation": "Look.", "resolution": "Say."}
     world.codex.results.append(saying(
@@ -247,7 +249,8 @@ async def test_rounds_responses_the_limit_and_what_an_answer_settles(world: Worl
          "evidence": [{"path": CODE, "lines": [1, 1]}]},
         {"item": items[by_key["conceded"]], "kind": "concede", "successor": by_key["better"]},
         {"item": items[by_key["asked"]], "kind": "inform", "statement": "It asserts nothing."},
-        {"item": items[by_key["stubborn"]], "kind": "rebut", "statement": "It is right."},
+        {"item": items[by_key["stubborn"]], "kind": "rebut", "statement": "It is right.",
+         "evidence": [{"path": TEST, "lines": [1, 1]}]},
         {"item": "00000000-0000-7000-8000-000000000000", "kind": "rebut", "statement": "x"},
         {"item": items[by_key["asked"]], "kind": "inform", "statement": "again"},
     )  # fmt: skip
@@ -433,8 +436,10 @@ async def test_a_claim_is_sent_only_if_what_went_into_it_may_be_given(
     # round does not carry it.
     item = next(each for each in sent["claims"] if each["claim"] == mine)["items"][0]["item"]
     receipt = await world.respond(
-        sent["review"], {"item": item, "kind": "rebut", "statement": "It is so."}, send_to=()
-    )
+        sent["review"],
+        {"item": item, "kind": "rebut", "statement": "It is so.", "evidence": [{"path": TEST, "lines": [1, 1]}]},
+        send_to=(),
+    )  # fmt: skip
     assert receipt["not_sent_to_anyone"] is True
     held = await world.again(sent["review"])
     assert held["attempts"][-1]["claims_sent"] == 0
@@ -851,3 +856,295 @@ async def test_a_launch_is_on_the_account_even_where_writing_it_down_failed(
     assert row["state"] == "uncertain" and row["launched_at"] is not None
     # The client was ended at once: it may not even have read what it was told.
     assert not (home / "launched.jsonl").exists() or len(standing_in.launched()) == 1
+
+
+async def test_what_the_first_review_of_the_built_slice_found(
+    world: World, shop: Path, shell: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-6-B1.1 to I-6-B1.10 and I-6-B1.12, each by the entry point it was found through."""
+    from relay.runtime import configure
+
+    secret = "zq-a-known-secret-value-5512"
+    world.means = replace(world.means, secrets=(secret,))
+    database = world.database
+    by_key = await world.authored(
+        claim("one", CODE, [1, 1]), claim("two", TEST, [1, 1]), claim("three", CODE, [2, 2]),
+        claim("unrelated", TEST, [1, 1]),
+    )  # fmt: skip
+    challenge = {"investigation": f"Look, {secret}.", "resolution": "Say."}
+
+    # B1.7: a line is what a newline ends, here as where a claim's citation is checked.
+    text, spans = reviews._numbered("first still first\nsecond\n".encode(), None)
+    assert spans == [[1, 2]] and text.startswith("1: first still first\n2: second")
+    assert claims.lines_of("first still first\nsecond\n".encode()) == 2
+
+    # B1.1: a request prepared under one approval is not admitted under another.
+    codex = world.reviewers()["codex"]
+    assert isinstance(codex, reviews.Reviewer)
+    run_record = await runs.read(database, world.identity)
+    assert run_record is not None
+    found = await world.found()
+    async with database.connection() as connection:
+        approval = await approvals.latest(connection, "shop", "codex")
+        assert approval is not None
+        made, briefing, _ = await reviews.material(
+            connection, run_record, found, claims.shown(found), chosen=[by_key["one"]], reviewer="codex",
+            approval=approval, secrets=(), definition_prompt="role", limit=10**6, send_authored=False,
+            by="operator", review=None, round_=1, decision=None,
+        )  # fmt: skip
+    await world.allow("codex")  # another revision of the approval
+    before = len(await call_rows(database))
+    with pytest.raises(calls.NeedsDecision, match="changed while the request was prepared"):
+        await calls.discover(
+            database, world.codex, codex.means, project="shop", run=world.identity,
+            prepared=calls.Prepared(made, briefing, approval["revision"]),
+        )  # fmt: skip
+    # And a requirement made since the reviewer was chosen is found at admission.
+    await configure(database, counterpart={"ingest": "required"})
+    with pytest.raises(runs.Refused, match="a counterpart of another provider is required now"):
+        await world.start(by_key["one"], with_="claude")
+    await configure(database, counterpart={"ingest": "optional"})
+    assert (
+        len(await call_rows(database)) == before
+        and world.claude.requests == []
+        and world.codex.requests == []
+    )
+    assert reviews.shown(await world.found()) == []  # refused before admission: no review of it
+
+    # B1.12: a blocked review is part of what readers see, and is versioned as it is made.
+    with pytest.raises(reviews.Blocked):
+        await world.start(
+            by_key["one"], with_="codex", reviewers=world.reviewers(codex="no client")
+        )
+    found = await world.found()
+    assert found["revisions"][-1]["cause"] == "review"
+    assert found["revisions"][-1]["digest"] == hashlib.sha256(claims.render(found)).hexdigest()
+
+    # B1.3, B1.4: everything put to a later round is redacted, with the evidence of both
+    # sides; and a response's citations are checked against the pinned bytes.
+    world.codex.results.append(saying(
+        verdict(by_key["one"], "challenge", f"It says {secret}.", (CODE, 1, 1), **challenge),
+        verdict(by_key["two"]), verdict(by_key["three"], "request_information", "What is the rate?"),
+    ))  # fmt: skip
+    review = await world.start(by_key["one"], by_key["two"], by_key["three"], rounds=3)
+    items = {each["claim"]: each["items"][0]["item"] for each in review["claims"] if each["items"]}
+    refused = await world.respond(
+        review["review"],
+        {"item": items[by_key["one"]], "kind": "rebut", "statement": "No evidence."},
+        {"item": items[by_key["three"]], "kind": "inform", "statement": "x", "evidence": [{"path": CODE, "lines": [1, 99]}]},
+    )  # fmt: skip
+    assert "a rebuttal cites the lines it rests on" in refused["responses"][0]["refused"]
+    assert "lines of billing/vat.py that are not there" in refused["responses"][1]["refused"]
+    not_a_successor = await world.respond(
+        review["review"],
+        {"item": items[by_key["one"]], "kind": "concede", "successor": by_key["unrelated"]},
+    )
+    assert "proposes to supersede the conceded one" in not_a_successor["responses"][0]["refused"]
+    await world.respond(
+        review["review"],
+        {"item": items[by_key["one"]], "kind": "rebut", "statement": f"The test shows it, {secret}.",
+         "evidence": [{"path": TEST, "lines": [1, 1]}]},
+    )  # fmt: skip
+
+    # B1.5: the review is ended while its next round is being prepared: no call is drawn.
+    original = calls.discover
+
+    async def ended_meanwhile(*given: Any, **more: Any) -> Any:
+        async with database.connection() as connection, connection.transaction():
+            await connection.execute(
+                "UPDATE ingest_reviews SET state = 'ended' WHERE review_id::text = %s",
+                (review["review"],),
+            )
+        return await original(*given, **more)
+
+    drawn = len(await call_rows(database))
+    monkeypatch.setattr(calls, "discover", ended_meanwhile)
+    with pytest.raises(runs.Refused, match="no longer open"):
+        await world.again(review["review"])
+    monkeypatch.undo()
+    assert len(await call_rows(database)) == drawn and len(world.codex.requests) == 1
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_reviews SET state = 'open' WHERE review_id::text = %s",
+            (review["review"],),
+        )
+        assert await (
+            await connection.execute("SELECT count(*) AS n FROM ingest_review_attempts WHERE owed")
+        ).fetchone() == {"n": 0}
+
+    # B1.6: the reply to round 2 is recorded and not yet applied when the response is
+    # replaced. The acceptance was of the response the reviewer saw: it closes nothing now.
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    monkeypatch.setattr(calls, "discover", dying)
+    with pytest.raises(Killed):
+        await world.again(review["review"])
+    monkeypatch.undo()
+    told = world.codex.requests[-1].briefing
+    assert secret not in told and "[redacted" in told
+    assert (
+        f'cited against it: "{CODE}" lines 1-1' in told
+        and "what it asked to be looked into: Look," in told
+    )
+    assert f'cited in the response: "{TEST}" lines 1-1' in told and f'FILE "{TEST}"' in told
+    await world.respond(
+        review["review"],
+        {"item": items[by_key["one"]], "kind": "rebut", "statement": "A better answer.",
+         "evidence": [{"path": TEST, "lines": [1, 1]}]},
+        send_to=("codex", "claude"),
+    )  # fmt: skip
+    [waiting] = [each for each in await call_rows(database) if each["state"] == "returned"]
+    applied = await calls.apply(database, waiting["call_id"])
+    assert applied["receipt"]["verdicts"][0]["verdict"] == "accept"
+    one = await world.standing(by_key["one"])
+    assert (
+        one["items"][0]["state"] == "responded"
+        and one["items"][0]["response"]["statement"] == "A better answer."
+    )
+    assert one["standing"] == "challenged"
+
+    # B1.12: by whom is the reviewer whose verdict of that claim it is.
+    world.claude.results.append(saying(verdict(by_key["one"], "maintain", "Still.")))
+    third = await world.again(review["review"], with_="claude")
+    by = {each["claim"]: each["by"] for each in third["claims"]}
+    assert by[by_key["two"]] == "another provider (codex)"
+    assert by[by_key["one"]] == "the same provider (claude), in an independent session"
+    # It was the third round of three: what is open is escalated.
+    assert (
+        third["state"] == "ended"
+        and {each["claim"]: each["standing"] for each in third["claims"]}[by_key["one"]]
+        == "escalated"
+    )
+
+    # B1.10: an answer corrected to unknown leaves the escalation escalated, in both views.
+    question = next(
+        each
+        for each in (await world.found())["questions"]
+        if each["subject"].get("claim") == by_key["one"]
+    )
+
+    async def decide(held_to: str, **more: Any) -> None:
+        async with database.connection() as connection, connection.transaction():
+            of_run = await claims._read(connection, uuid.UUID(world.identity))
+            assert await questions.answer(
+                connection, of_run, str(question["question_id"]), held_to=held_to, by="product-owner",
+                **{"kind": "answered", "text": None, "intended": None, **more},
+            ) is not None  # fmt: skip
+
+    await decide("no decision", text="It is as meant.")
+    assert (await world.standing(by_key["one"]))["standing"].startswith(
+        "escalated: answered by the Product Owner"
+    )
+    await decide("decision revision 1", kind="unknown")
+    assert (await world.standing(by_key["one"]))["standing"] == "escalated"
+    assert "(escalated)" in claims.render(await world.found()).decode()
+
+    # B1.9: the run that is named governs a round, as it does everything else.
+    other = await a_run(database, shell, shop)
+    with pytest.raises(runs.Refused, match="and not of run"):
+        await world.again(review["review"], retry=True, run=other)
+
+
+async def test_a_designation_is_of_text_for_one_provider(world: World) -> None:
+    """I-6-B1.2, I-6-B1.3: a person's claim designated for Codex does not reach Claude on
+    a retry, and a reviewer's words about designated text do not reach another."""
+    found = await runs.read(world.database, world.identity)
+    assert found is not None
+    content = next(each["content"] for each in found["rows"] if each["path"] == TEST)
+    person = await claims.propose(
+        world.database,
+        json.dumps({"schema": claims.SCHEMA, "run": world.identity, "commit": found["commit_hash"],
+                    "claims": [{**claim("mine", None), "status": "supported", "statement": "zq-a-person-wrote-this",
+                                "evidence": [{"path": TEST, "lines": [1, 1], "content": content,
+                                              "relationship": "supports", "rationale": "r"}]}]}).encode(),
+        project="shop", by="operator:test",
+    )  # fmt: skip
+    mine = person["recorded"][0]["claim"]
+    world.codex.results.append(ProviderResult(Outcome.ERRORED, reason="failed"))
+    first = await world.start(mine, send_authored=True, rounds=3)
+    assert "zq-a-person-wrote-this" in world.codex.requests[-1].briefing
+    # Tried again by Claude: the designation was for Codex.
+    held = await world.again(first["review"], retry=True, with_="claude")
+    assert world.claude.requests == [] and held["attempts"][-1]["claims_sent"] == 0
+    assert (
+        "was not designated to be sent to this reviewer"
+        in held["attempts"][-1]["not_sent"][0]["reason"]
+    )
+    # By Codex again, it stands; and Codex challenges it.
+    world.codex.results.append(
+        saying(
+            verdict(
+                mine,
+                "challenge",
+                "It quotes zq-a-person-wrote-this.",
+                (TEST, 1, 1),
+                investigation="i",
+                resolution="r",
+            )
+        )
+    )
+    again = await world.again(first["review"], retry=True)
+    item = again["claims"][0]["items"][0]["item"]
+    await world.respond(
+        first["review"], {"item": item, "kind": "rebut", "statement": "s", "evidence": [{"path": TEST, "lines": [1, 1]}]},
+        send_to=("codex", "claude"),
+    )  # fmt: skip
+    # Codex's words were of text designated for Codex alone: they do not go to Claude,
+    # whoever the response was designated for.
+    switched = await world.again(first["review"], with_="claude", send_authored=True)
+    assert world.claude.requests == []
+    assert (
+        "of text that was designated for that reviewer alone"
+        in switched["attempts"][-1]["not_sent"][0]["reason"]
+    )
+
+
+async def test_a_claim_that_does_not_fit_leaves_the_round_as_it_was(
+    world: World, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-6-B1.8: the windows of a claim that was left out are not in the request."""
+    from tests.ingest_repository import run as git
+
+    (shop / "billing" / "big.py").write_text(
+        "".join(f"line {number} of a large file\n" for number in range(1, 6001))
+    )
+    git(shop, "add", "-A")
+    git(shop, "commit", "-q", "-m", "a large file")
+    large = World(world.database, await a_run(world.database, shell, shop), world.means)
+    await large.allow("claude", "codex")
+    by_key = await large.authored(
+        claim("near", "billing/big.py", [100, 100]), claim("far", "billing/big.py", [800, 800])
+    )
+    run_record = await runs.read(world.database, large.identity)
+    assert run_record is not None
+    found = await large.found()
+    async with world.database.connection() as connection:
+        approval = await approvals.latest(connection, "shop", "codex")
+        assert approval is not None
+        common: dict[str, Any] = {
+            "chosen": [by_key["near"], by_key["far"]], "reviewer": "codex", "approval": approval, "secrets": (),
+            "definition_prompt": "role", "send_authored": False, "by": "operator", "review": None, "round_": 1,
+            "decision": None,
+        }  # fmt: skip
+        _, _, both = await reviews.material(
+            connection, run_record, found, claims.shown(found), limit=10**6, **common
+        )
+        _, one_only, alone = await reviews.material(
+            connection, run_record, found, claims.shown(found), limit=both["bytes"] - 1, **common
+        )
+    assert [each["claim"] for each in alone["claims"]] == [by_key["near"]]
+    assert (
+        alone["files"]["billing/big.py"]["lines"] == [[80, 120]] and "800: line 800" not in one_only
+    )
+    assert alone["bytes"] < both["bytes"] - 1 and alone["bytes"] == len(
+        f"role\n\n---\n\n{one_only}".encode()
+    )

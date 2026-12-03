@@ -285,6 +285,9 @@ class Prepared:
 
     made: package.Package
     briefing: str
+    # The revision of the approval it was assembled under: admitted under that one, or
+    # not at all (I-6-B1.1).
+    approval_revision: int | None = None
 
 
 def as_written(definition: AgentDefinition, briefing: str) -> bytes:
@@ -827,7 +830,7 @@ async def discover(
     dry_run: bool = False,
     hold: Callable[[str], Awaitable[None]] | None = None,
     prepared: Prepared | None = None,
-    admitted: Callable[[uuid.UUID], Awaitable[None]] | None = None,
+    admitted: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Make one call of the means' stage on a run, and apply what it returns. Or, with
     `dry_run`, say what would be given and to whom: nothing is written, recovered,
@@ -857,6 +860,17 @@ async def discover(
             raise NeedsDecision(
                 f"the source of {project} is not approved to be given to {means.provider}: "
                 f"`relay ingest allow {means.provider}` is the Product Owner's to give"
+            )
+        if (
+            prepared is not None
+            and prepared.approval_revision is not None
+            and prepared.approval_revision != approval["revision"]
+        ):
+            # What was prepared was decided by another revision of the approval than the
+            # one that stands: it is not sent under this one (I-6-B1.1).
+            raise NeedsDecision(
+                f"the approval of {means.provider} for the source of {project} changed while "
+                "the request was prepared: nothing was sent. Run it again"
             )
         if not policy_stated(means.runtime.get("remote_policy")):
             raise NotBounded(
@@ -921,13 +935,12 @@ async def discover(
         # loss is something another command can establish (I-3.1).
         await owning.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (_key(call),))
         try:
+            # With the call, in the one admitting transaction, whatever its caller binds
+            # it to: a review's attempt is there if and only if its call is (I-6-B1.5).
             await _admit(
-                pool, means, found, approval, made, briefing, asked, bounds, boundary, call, token
-            )
-            if admitted is not None:
-                # The call exists and nothing is launched yet: its caller binds it to
-                # whatever owes its reply.
-                await admitted(call)
+                pool, means, found, approval, made, briefing, asked, bounds, boundary, call,
+                token, admitted,
+            )  # fmt: skip
             outcome = await _carry_out(
                 pool, provider, means, found,
                 # A review's evidence is in its briefing: its working directory is empty.
@@ -954,6 +967,7 @@ async def _admit(
     pool: Pool, means: Means, run: dict[str, Any], approval: dict[str, Any], made: package.Package,
     briefing: str, asked: tuple[str, ...], bounds: Confinement, boundary: str, call: uuid.UUID,
     token: uuid.UUID,
+    within: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> None:  # fmt: skip
     """Admit the call: one transaction, in which everything that authorises sending this
     package is read again, by the database's clock, under the project's gate lock and the
@@ -1059,6 +1073,9 @@ async def _admit(
                      "provider": means.provider, "model": means.model, "package": made.digest,
                      "files": len(made.files), "approval_revision": approval["revision"]},
         )  # fmt: skip
+        if within is not None:
+            # Its caller's own part of the admission. What it refuses here admits nothing.
+            await within(connection, call)
 
 
 async def _mine(owning: Any, pool: Pool, call: uuid.UUID, token: uuid.UUID) -> bool:

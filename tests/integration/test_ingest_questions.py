@@ -187,13 +187,40 @@ async def test_intent_is_decided_of_a_part_once_whatever_claims_conflict_under_i
     assert shown["parts"][1]["intent"]["claim"] == by_key["other"]
     assert shown["parts"][1]["intent"]["earlier"][0]["claim"] == by_key["doc"]
     assert len(shown["parts"][1]["a_document_says_otherwise"]) == 2 and len(found["questions"]) == 1
+    # I-6-B1.11: the document's claim that is meant also cites a test, and the code's
+    # claim contradicts it: still for investigation.
+    assert shown["parts"][1]["differs_from_a_confirmed_rule"] is True
+    both = handing.claim("both", DOC, [3, 3], statement="VAT is 25 per cent, and tested.",
+                         relations=[{"type": "contradicts", "key": "code2"}])  # fmt: skip
+    both["evidence"].append({"path": TEST, "lines": [1, 1], "content": handing.content[TEST],
+                             "relationship": "supports", "rationale": "a test"})  # fmt: skip
+    second = await handing.hand_in(
+        [handing.claim("code2", CODE, [2, 2], statement="VAT is 20 per cent."), both],
+        [{**behaviour("tested", [part("VAT is added.", "code2", "both")]), "component": "billing"}],
+    )
+    of_both = next(each["claim"] for each in second["recorded"] if each["key"] == "both")
+    made = [row for row, new in await derived(handing) if new]
+    assert len(made) == 1
+    assert (
+        await answered(handing, str(made[0]["question_id"]), "no decision", intended=of_both)
+        is not None
+    )
+    found = await read(handing)
+    tested = next(
+        each for each in behaviours.shown(found, claims.shown(found)) if each["key"] == "tested"
+    )
+    assert (
+        tested["parts"][1]["state"] == behaviours.INFERRED and tested["for_investigation"] is True
+    )
     # The code's own claim may be the rule that is meant: then nothing is for investigation.
     assert (
         await answered(handing, identity, "decision revision 2", intended=by_key["code"])
         is not None
     )
     found = await read(handing)
-    [shown] = behaviours.shown(found, claims.shown(found))
+    shown = next(
+        each for each in behaviours.shown(found, claims.shown(found)) if each["key"] == "vat"
+    )
     assert shown["parts"][1]["differs_from_a_confirmed_rule"] is False and shown["intended"]
 
 

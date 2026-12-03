@@ -792,7 +792,11 @@ async def _reviewers(pool: Pool, broker: Any, project: str) -> dict[str, Any]:
     relay = await assemble(pool, broker)
     role = calls.STAGES[calls.REVIEW][0]
     packages = Path(relay.settings["workspaces"]) / "ingest-packages"
-    made: dict[str, Any] = {}
+    # Said first, whatever then cannot be had: a requirement is not lost with a client
+    # (I-6-B1.1).
+    made: dict[str, Any] = {
+        "requires": relay.settings.get("counterpart", {}).get("ingest") == "required"
+    }
     try:
         configured = [Path(each) for each in relay.settings.get("definitions", [])]
         definition = find_definition(
@@ -800,7 +804,7 @@ async def _reviewers(pool: Pool, broker: Any, project: str) -> dict[str, Any]:
         )
     except (LookupError, OSError, ValueError) as missing:
         why = f"the reviewer's agent definition was not found: {missing}"
-        return {"claude": why, "codex": why}
+        return {**made, "claude": why, "codex": why}
     profile = profile_of(relay.settings, role)
     secrets = known_secrets(os.environ)
     billed = [name for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
@@ -874,7 +878,6 @@ async def _reviewers(pool: Pool, broker: Any, project: str) -> dict[str, Any]:
                     stage=calls.REVIEW, provider="codex",
                 ),
             )  # fmt: skip
-    made["requires"] = relay.settings.get("counterpart", {}).get("ingest") == "required"
     return made
 
 
@@ -909,14 +912,10 @@ async def _review(
         return ended(2, "refused", f"`relay ingest review {what}` takes {takes} word(s) after it")
     if asked.send_to and what != "respond":
         return ended(2, "refused", "--send-to is for `relay ingest review respond`")
-    if what != "start" and (
-        asked.claim or asked.send_authored or asked.informed_by or asked.review_rounds
-    ):
-        return ended(
-            2,
-            "refused",
-            "--claim, --rounds, --send-authored and --informed-by are for a new review",
-        )
+    if what != "start" and (asked.claim or asked.informed_by or asked.review_rounds):
+        return ended(2, "refused", "--claim, --rounds and --informed-by are for a new review")
+    if asked.send_authored and what not in ("start", "round", "retry"):
+        return ended(2, "refused", "--send-authored is for a review, a round or a retry")
     if what in ("escalate", "respond"):
         whole = await runs.read(pool, run)
         assert whole is not None
@@ -983,7 +982,8 @@ async def _review(
     else:
         view = await reviews.again(
             pool, providers, project=project, review=words[1], retry=what == "retry",
-            with_=asked.with_, installation_requires=requires,
+            with_=asked.with_, installation_requires=requires, run=str(found["run_id"]),
+            send_authored=asked.send_authored,
         )  # fmt: skip
     await _publish_claims(pool, [run])
     if not asked.json:

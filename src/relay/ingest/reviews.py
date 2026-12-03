@@ -138,10 +138,13 @@ def routed(
     return "claude", f"Codex was not available ({codex_unavailable}): reviewed by Claude instead"
 
 
-def _numbered(data: bytes, ranges: list[tuple[int, int]] | None) -> tuple[str, list[list[int]]]:
+def _numbered(data: bytes, ranges: list[list[int]] | None) -> tuple[str, list[list[int]]]:
     """A file's lines, numbered as its version numbers them: all of them, or windows
-    around what was cited. And which lines those are."""
-    lines = data.decode("utf-8", errors="replace").splitlines()
+    around what was cited. And which lines those are. A line is what a newline ends, as
+    the claims' validator counts them, and nothing else is a line break (I-6-B1.7)."""
+    lines = data.decode("utf-8", errors="replace").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     if ranges is None:
         spans = [(1, len(lines))] if lines else []
     else:
@@ -149,6 +152,8 @@ def _numbered(data: bytes, ranges: list[tuple[int, int]] | None) -> tuple[str, l
         for first, last in sorted(
             (max(1, first - AROUND), min(len(lines), last + AROUND)) for first, last in ranges
         ):
+            if first > last:
+                continue
             if spans and first <= spans[-1][1] + 1:
                 spans[-1] = (spans[-1][0], max(spans[-1][1], last))
             else:
@@ -160,6 +165,12 @@ def _numbered(data: bytes, ranges: list[tuple[int, int]] | None) -> tuple[str, l
     return "\n".join(text), [[first, last] for first, last in spans]
 
 
+def _response_digest(response: dict[str, Any] | None) -> str | None:
+    if response is None:
+        return None
+    return hashlib.sha256(json.dumps(response, sort_keys=True).encode()).hexdigest()
+
+
 async def material(
     connection: Connection, run: dict[str, Any], found: dict[str, Any],
     claims_shown: list[dict[str, Any]], *, chosen: list[str], reviewer: str,
@@ -169,14 +180,10 @@ async def material(
 ) -> tuple[package.Package, str, dict[str, Any]]:  # fmt: skip
     """What a round would send, decided before admission: the briefing, what it is
     recorded as having given, and its manifest. A claim is sent only if everything that
-    may have gone into its words may be given to this reviewer now, and all its evidence
-    with them (I-6.2, I-6-R2.1, I-6-R2.2, I-6-R3.2)."""
+    may have gone into what is said of it may be given to this reviewer now, with all
+    the evidence on both sides; and every word that is sent has passed the redactor
+    (I-6.2, I-6-R2.1, I-6-R2.2, I-6-R3.2, I-6-B1.2 to I-6-B1.4, I-6-B1.8)."""
     by_claim = {each["claim"]: each for each in claims_shown}
-    may = await package.assemble(
-        connection, run, with_uncommitted=approval["with_uncommitted"], secrets=secrets,
-        most_files=10**9, most_bytes=10**12,
-    )  # fmt: skip
-    given = {each.path: each for each in may.files}
     origin = {
         str(each["claim_id"]): each["origin_call"]
         for each in await (
@@ -202,9 +209,26 @@ async def material(
         each for each in found.get("review_items", [])
         if review is not None and each["review_id"] == review["review_id"]
     ]  # fmt: skip
-    earlier = {
-        str(each["attempt_id"]): each["manifest"] for each in found.get("review_attempts", [])
-    }
+    earlier = {str(each["attempt_id"]): each for each in found.get("review_attempts", [])}
+    # Only what this round could need is assembled, under the package's own bounds: the
+    # files its claims cite, those their authors were given, and those cited for and
+    # against them since (I-6-B1.8).
+    needed: set[str] = set()
+    for identity in chosen:
+        needed |= {each["path"] for each in by_claim[identity]["citations"]}
+        if origin.get(identity) is not None:
+            needed |= {each["path"] for each in scopes[origin[identity]]}
+    for item in items:
+        needed |= {each["path"] for each in item["counterevidence"]}
+        needed |= {each["path"] for each in (item["response"] or {}).get("evidence", [])}
+        needed |= set(earlier.get(str(item["raised_by"]), {}).get("manifest", {}).get("files", {}))
+    given: dict[str, package.Given] = {}
+    if needed:
+        may = await package.assemble(
+            connection, run, scopes=tuple(sorted(needed)),
+            with_uncommitted=approval["with_uncommitted"], secrets=secrets,
+        )  # fmt: skip
+        given = {each.path: each for each in may.files}
 
     def may_be_given(scope: list[dict[str, Any]]) -> bool:
         return all(
@@ -212,84 +236,146 @@ async def material(
             for each in scope
         )
 
+    def authors_scope_allows(identity: str) -> bool:
+        return origin.get(identity) is None or may_be_given(scopes[origin[identity]])
+
+    def clean(text: str) -> str:
+        """Text as it may be sent: redacted, whoever wrote it. Raises where it cannot be."""
+        return redact_text(" ".join(str(text).split()), secrets)
+
+    def carried_on(item: dict[str, Any]) -> str | None:
+        """Why an earlier reviewer's words may not go to this one, or None. Its words are
+        of everything its attempt was sent: files, claims, and any decision or person's
+        text designated for it alone (I-6-R3.2, I-6-B1.3)."""
+        attempt_row = earlier.get(str(item["raised_by"]))
+        if attempt_row is None or attempt_row["reviewer"] == reviewer:
+            return None
+        manifest = attempt_row["manifest"]
+        if not all(
+            path in given and given[path].digest == about["digest_of_file"]
+            for path, about in manifest["files"].items()
+        ):
+            return "of evidence this reviewer may not be given"
+        if manifest.get("decision") is not None or manifest.get("designated_for") is not None:
+            return "of text that was designated for that reviewer alone"
+        if not all(authors_scope_allows(each["claim"]) for each in manifest["claims"]):
+            return "of claims whose authors were given more than this reviewer may be"
+        return None
+
     sent: list[dict[str, Any]] = []
     not_sent: list[dict[str, str]] = []
     files: dict[str, dict[str, Any]] = {}
     blocks: list[str] = []
-    header = _instructions(round_, decision)
+    try:
+        header = _instructions(
+            round_, None if decision is None else {**decision, "text": clean(decision["text"])}
+        )
+    except Unclassifiable:
+        raise Refused(
+            "the decision's text could not be classified by redaction: nothing was sent"
+        ) from None
     size = len(f"{definition_prompt.rstrip()}\n\n---\n\n{header}".encode())
     for identity in chosen:
         claim = by_claim[identity]
-        why = None
-        cited = [each for each in claim["citations"] if each["relationship"] != "context"] or claim[
-            "citations"
+        mine = [
+            each for each in items if str(each["claim_id"]) == identity and each["state"] in OPEN
         ]
-        if origin.get(identity) is None and not send_authored:
+        # A successor named by a concession that was designated for this reviewer.
+        designated = any(
+            (each["response"] or {}).get("successor") == identity
+            and reviewer in (each["response"] or {}).get("sent_to", [])
+            for each in items
+        )
+        why = None
+        if origin.get(identity) is None and not (send_authored or designated):
             why = f"{NOT_REVIEWABLE}: it {NOT_DESIGNATED}"
-        elif origin.get(identity) is not None and not may_be_given(scopes[origin[identity]]):
+        elif not authors_scope_allows(identity):
             why = f"{NOT_REVIEWABLE}: its author was given more than this reviewer may be"
         elif not claim["citations"]:
             why = "has no citation: there is no primary evidence to review it against"
         elif any(each["path"] not in given for each in claim["citations"]):
             why = f"{NOT_REVIEWABLE}: it cites a file that may not be given to this reviewer"
-        else:
-            for each in claim["citations"]:
-                whole = each["lines"] is None
-                if whole and len(given[each["path"]].data) > WHOLE_FILE:
-                    why = "cites the whole of a file larger than a round gives"
-        mine = [
-            each for each in items if str(each["claim_id"]) == identity and each["state"] in OPEN
+        elif any(
+            each["lines"] is None and len(given[each["path"]].data) > WHOLE_FILE
+            for each in claim["citations"]
+        ):
+            why = "cites the whole of a file larger than a round gives"
+        cited: list[tuple[str, list[int] | None]] = [
+            (each["path"], each["lines"]) for each in claim["citations"]
         ]
-        for item in mine:
-            # A reviewer's own words are of everything its attempt was given.
-            supplied = earlier.get(str(item["raised_by"]), {}).get("files", {})
-            if why is None and not all(
-                path in given and given[path].digest == about["digest_of_file"]
-                for path, about in supplied.items()
-            ):
-                why = (
-                    f"{NOT_REVIEWABLE}: an earlier reviewer's words about it were of "
-                    "evidence this reviewer may not be given"
-                )
-            response = item["response"]
-            if why is None and response and reviewer not in response.get("sent_to", []):
-                why = f"its response {NOT_DESIGNATED}"
+        text: list[str] = []
         if why is None:
             try:
-                statement = redact_text(claim["statement"], secrets)
+                text = [
+                    f"CLAIM {identity}",
+                    f"kind: {clean(claim['kind'])}; scope: {clean(claim['scope'])}"
+                    + (f"; about: {clean(claim['basis'])}" if claim["basis"] else ""),
+                    f"statement: {clean(claim['statement'])}",
+                    "it cites:",
+                ]
+                for path, lines in cited:
+                    text.append(
+                        f"  {json.dumps(path)}"
+                        + (f" lines {lines[0]}-{lines[1]}" if lines else " (the whole file)")
+                    )
+                for item in mine:
+                    blocked = carried_on(item)
+                    response = item["response"]
+                    if blocked is not None:
+                        why = (
+                            f"{NOT_REVIEWABLE}: an earlier reviewer's words about it were {blocked}"
+                        )
+                        break
+                    if response and reviewer not in response.get("sent_to", []):
+                        why = f"its response {NOT_DESIGNATED}"
+                        break
+                    against = [(each["path"], each["lines"]) for each in item["counterevidence"]]
+                    answering = [
+                        (each["path"], each["lines"])
+                        for each in (response or {}).get("evidence", [])
+                    ]
+                    if any(path not in given for path, _ in [*against, *answering]):
+                        why = (
+                            f"{NOT_REVIEWABLE}: what was cited for or against it since may "
+                            "not be given to this reviewer"
+                        )
+                        break
+                    text += [
+                        f"  an earlier {item['kind']} of it ({item['item_id']}): {clean(item['statement'])}",
+                        f"    what it asked to be looked into: {clean(item['investigation']) or 'not said'}",
+                        f"    what would resolve it: {clean(item['resolution']) or 'not said'}",
+                    ]
+                    text += [
+                        f"    cited against it: {json.dumps(path)} lines {lines[0]}-{lines[1]}"
+                        for path, lines in against
+                    ]
+                    if response:
+                        text.append(
+                            f"    the response ({response['kind']}): {clean(response['statement'])}"
+                        )
+                        text += [
+                            f"    cited in the response: {json.dumps(path)} lines {lines[0]}-{lines[1]}"
+                            for path, lines in answering
+                        ]
+                    cited += [*against, *answering]
             except Unclassifiable:
-                why = "its statement could not be classified by redaction"
+                why = "something said of it could not be classified by redaction"
         if why is not None:
             not_sent.append({"claim": identity, "reason": why})
             continue
-        evidence = []
-        text = [f"CLAIM {identity}", f"kind: {claim['kind']}; scope: {claim['scope']}"
-                + (f"; about: {claim['basis']}" if claim["basis"] else ""),
-                f"statement: {statement}", "it cites:"]  # fmt: skip
-        new_files: dict[str, dict[str, Any]] = {}
-        for each in claim["citations"]:
-            path, lines = each["path"], each["lines"]
-            text.append(
-                f"  {json.dumps(path)}"
-                + (f" lines {lines[0]}-{lines[1]}" if lines else " (the whole file)")
-            )
-            evidence.append({"path": path, "lines": lines, "version": given[path].identity})
-            about = files.get(path) or new_files.setdefault(
+        # The files as they would be with this claim: made apart, and kept only if the
+        # claim fits (I-6-B1.8).
+        candidate = {
+            path: {"ranges": [list(each) for each in about["ranges"]], "whole": about["whole"]}
+            for path, about in files.items()
+        }
+        for path, lines in cited:
+            about = candidate.setdefault(
                 path, {"ranges": [], "whole": len(given[path].data) <= WHOLE_FILE}
             )
             if lines:
-                about["ranges"].append(lines)
-        for item in mine:
-            text += [
-                f"  an earlier {item['kind']} of it ({item['item_id']}): {item['statement']}",
-                f"    what would resolve it: {item['resolution']}",
-            ]
-            if item["response"]:
-                text.append(
-                    f"    the response ({item['response']['kind']}): {item['response']['statement']}"
-                )
+                about["ranges"].append(list(lines))
         block = "\n".join(text) + "\n"
-        candidate = {**files, **new_files}
         body = _evidence(given, candidate)[0]
         # The request as it would be written with this claim in it, to the byte.
         total = size + len(("\n".join([*blocks, block]) + "\n" + body).encode())
@@ -297,19 +383,18 @@ async def material(
             not_sent.append({"claim": identity, "reason": "is beyond the round's bounds"})
             continue
         files, blocks = candidate, [*blocks, block]
-        del cited
         sent.append({
             "claim": identity,
             "sent_digest": hashlib.sha256(block.encode()).hexdigest(),
-            "evidence": evidence,
-            "items": [str(each["item_id"]) for each in mine],
+            "evidence": [{"path": path, "lines": lines, "version": given[path].identity}
+                         for path, lines in cited],
+            # Each item as it was put to the reviewer: which response of it was shown.
+            "items": [{"item": str(each["item_id"]), "response": _response_digest(each["response"])}
+                      for each in mine],
         })  # fmt: skip
     body, supplied_files = _evidence(given, files)
     briefing = header + "\n".join(blocks) + "\n" + body
-    made = package.Package(
-        files=[given[path] for path in sorted(files)],
-        left_out=[(each["claim"], each["reason"]) for each in not_sent],
-    )
+    made = package.Package(files=[given[path] for path in sorted(files)])
     manifest = {
         "round": round_,
         "reviewer": reviewer,
@@ -318,7 +403,10 @@ async def material(
         "not_sent": not_sent,
         "files": supplied_files,
         "decision": decision,
-        "designated_by": by if send_authored else None,
+        # A person's text is designated for one provider: this one, by whoever asked.
+        "designated_for": reviewer if (send_authored or decision is not None) else None,
+        "designated_by": by if (send_authored or decision is not None) else None,
+        "approval_revision": approval["revision"],
         "bytes": len(f"{definition_prompt.rstrip()}\n\n---\n\n{briefing}".encode()),
     }
     return made, briefing, manifest
@@ -392,7 +480,7 @@ async def attempt(
     pool: Pool, *, run: dict[str, Any], review: dict[str, Any], round_: int, number: int,
     reviewer: str, chosen: list[str], approval: dict[str, Any], secrets: tuple[str, ...],
     definition_prompt: str, send_authored: bool, by: str, decision: dict[str, Any] | None,
-    call: Calling, limit: int,
+    call: Calling, limit: int, follows: uuid.UUID | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Make one attempt of a round: decide what may be sent, record its manifest as the
     attempt that is owed, and make its call. `call` makes the ingestion call from the
@@ -412,21 +500,67 @@ async def attempt(
     identity = uuid.uuid7()
     digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
-    async def admitted(made_call: uuid.UUID) -> None:
-        async with pool.connection() as connection, connection.transaction():
-            # The earlier attempt of the review, if any, is no longer the one owed.
+    async def admitted(connection: Connection, made_call: uuid.UUID) -> None:
+        """In the admitting transaction, with the call: the review is still open, the
+        attempt this one follows is still the one owed, the round has an attempt left,
+        and a counterpart is not required where this is not one. Then the attempt is
+        recorded as the one owed. Anything else, and no call is admitted (I-6-B1.1,
+        I-6-B1.5)."""
+        from relay.ingest import runs
+
+        await runs._lock(connection, run["project_id"])
+        now = await (
             await connection.execute(
-                "UPDATE ingest_review_attempts SET owed = false WHERE review_id = %s AND owed",
+                "SELECT state FROM ingest_reviews WHERE review_id = %s FOR UPDATE",
                 (review["review_id"],),
             )
+        ).fetchone()
+        if now is None or now["state"] != "open":
+            raise Refused(f"review {review['review_id']} is no longer open: nothing was sent")
+        owed = await (
             await connection.execute(
-                "INSERT INTO ingest_review_attempts (attempt_id, review_id, round, attempt, "
-                "reviewer, call_id, manifest, manifest_digest) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                (identity, review["review_id"], round_, number, reviewer, made_call,
-                 Jsonb(manifest), digest),
-            )  # fmt: skip
+                "SELECT attempt_id FROM ingest_review_attempts WHERE review_id = %s AND owed",
+                (review["review_id"],),
+            )
+        ).fetchone()
+        if (None if owed is None else owed["attempt_id"]) != follows:
+            raise Refused("another attempt of this review was made meanwhile: nothing was sent")
+        tried = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM ingest_review_attempts WHERE review_id = %s "
+                "AND round = %s AND call_id IS NOT NULL",
+                (review["review_id"], round_),
+            )
+        ).fetchone()
+        assert tried is not None
+        if tried["n"] >= MOST_ATTEMPTS:
+            raise Refused(f"this round has had its {MOST_ATTEMPTS} attempts: nothing was sent")
+        setting = await (
+            await connection.execute(
+                "SELECT settings->'counterpart'->>'ingest' AS ingest FROM installation"
+            )
+        ).fetchone()
+        required_now = review["requirement"] == "required" or (
+            setting is not None and setting["ingest"] == "required"
+        )
+        if required_now and reviewer != "codex":
+            raise Refused(
+                "a counterpart of another provider is required now, and this attempt is "
+                "not by one: nothing was sent"
+            )
+        await connection.execute(
+            "UPDATE ingest_review_attempts SET owed = false WHERE review_id = %s AND owed",
+            (review["review_id"],),
+        )
+        await connection.execute(
+            "INSERT INTO ingest_review_attempts (attempt_id, review_id, round, attempt, "
+            "reviewer, call_id, manifest, manifest_digest) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (identity, review["review_id"], round_, number, reviewer, made_call,
+             Jsonb(manifest), digest),
+        )  # fmt: skip
+        await _revised(connection, claims, run["run_id"])
 
-    outcome = await call(calls.Prepared(made, briefing), admitted)
+    outcome = await call(calls.Prepared(made, briefing, approval["revision"]), admitted)
     return {**outcome, "manifest": manifest, "attempt": str(identity)}
 
 
@@ -469,14 +603,28 @@ async def settle(
     said: dict[str, list[dict[str, Any]]] = {}
     for verdict in call["reply"]["verdicts"]:
         said.setdefault(str(verdict.get("claim", "")).lower(), []).append(verdict)
-    open_items = {
-        str(each["claim_id"]): dict(each)
+    # The items each claim was put to the reviewer with, as its manifest has them: a
+    # verdict is of those, and of the response each was shown with, and of no other
+    # (I-6-B1.6).
+    current = {
+        str(each["item_id"]): dict(each)
         for each in await (
             await connection.execute(
                 "SELECT * FROM ingest_review_items WHERE review_id = %s AND state IN ('open', 'responded')",
                 (row["review_id"],),
             )
         ).fetchall()
+    }
+    shown_with: dict[str, list[tuple[dict[str, Any], bool]]] = {
+        claim: [
+            (
+                current[each["item"]],
+                _response_digest(current[each["item"]]["response"]) == each["response"],
+            )
+            for each in about["items"]
+            if each["item"] in current
+        ]
+        for claim, about in given.items()
     }
     outcomes = []
     for claim in given:
@@ -492,7 +640,8 @@ async def settle(
             one = verdicts[0]
             verdict, statement = one["verdict"], " ".join(one["statement"].split())
             outcome = "taken"
-            item = open_items.get(claim)
+            of_claim = shown_with.get(claim, [])
+            item = of_claim[0][0] if of_claim else None
             if verdict == "challenge" and item is not None:
                 verdict = "maintain"  # a challenge of what is already challenged
             if verdict == "challenge":
@@ -512,18 +661,25 @@ async def settle(
             elif verdict == "maintain":
                 if item is None:
                     outcome = "refused: there is no earlier challenge of this claim to maintain"
-                elif item["state"] == "responded":
+                for each, as_shown in of_claim:
+                    if each["state"] == "responded" and as_shown:
+                        # The response it saw did not resolve it. A later response
+                        # stays for its own judgement.
+                        await connection.execute(
+                            "UPDATE ingest_review_items SET state = 'open' WHERE item_id = %s",
+                            (each["item_id"],),
+                        )
+            elif verdict == "accept":
+                # An explicit acceptance of the claim, given with the responses it was
+                # shown. An item whose response has changed since is not closed by it.
+                for each, as_shown in of_claim:
+                    if not as_shown:
+                        continue
+                    closed = "informed" if each["kind"] == "request" else "rebuttal accepted"
                     await connection.execute(
-                        "UPDATE ingest_review_items SET state = 'open' WHERE item_id = %s",
-                        (item["item_id"],),
+                        "UPDATE ingest_review_items SET state = %s WHERE item_id = %s",
+                        (closed, each["item_id"]),
                     )
-            elif verdict == "accept" and item is not None:
-                # An explicit acceptance of the claim, given with the response before it.
-                closed = "informed" if item["kind"] == "request" else "rebuttal accepted"
-                await connection.execute(
-                    "UPDATE ingest_review_items SET state = %s WHERE item_id = %s",
-                    (closed, item["item_id"]),
-                )
         await connection.execute(
             "INSERT INTO ingest_review_verdicts (attempt_id, claim_id, verdict, statement, outcome) "
             "VALUES (%s, %s, %s, %s, %s)",
@@ -757,11 +913,25 @@ async def respond(
             why = "a rebuttal or information says something"
         cited = []
         if why is None and kind != "concede":
-            for given in each.get("evidence", []):
+            evidence = each.get("evidence", [])
+            if not isinstance(evidence, list) or (kind == "rebut" and not evidence):
+                why = "a rebuttal cites the lines it rests on"
+            for given in evidence if why is None else []:
                 row = paths.get(given.get("path")) if isinstance(given, dict) else None
                 lines = given.get("lines") if isinstance(given, dict) else None
                 if row is None or row["state"] != "classified":
                     why = f"it cites {given.get('path') if isinstance(given, dict) else given!r}, which this run cannot show"
+                    break
+                # Against the bytes the run pinned, as a claim's citation is (I-6-B1.4).
+                content = await claims._content(connection, run, row)
+                if (
+                    isinstance(content, str)
+                    or not isinstance(lines, list)
+                    or len(lines) != 2
+                    or not all(isinstance(number, int) for number in lines)
+                    or not 1 <= lines[0] <= lines[1] <= claims.lines_of(content)
+                ):
+                    why = f"it cites lines of {row['path']} that are not there"
                     break
                 cited.append({"path": row["path"], "lines": lines})
         successor = each.get("successor") if isinstance(each, dict) else None
@@ -772,8 +942,21 @@ async def respond(
                     (str(successor).lower(), run["run_id"]),
                 )
             ).fetchone()
-            if kind != "concede" or known is None:
-                why = "a successor is a recorded claim of this run, named with a concession"
+            supersedes = (
+                known is not None
+                and await (
+                    await connection.execute(
+                        "SELECT 1 FROM ingest_claim_relations WHERE source_claim::text = %s "
+                        "AND target_claim = %s AND type = 'supersedes'",
+                        (str(successor).lower(), item["claim_id"] if item else None),
+                    )
+                ).fetchone()
+            )
+            if kind != "concede" or not supersedes:
+                why = (
+                    "a successor is named with a concession, and is a recorded claim of "
+                    "this run that proposes to supersede the conceded one"
+                )
         seen.add(identity)
         if why is not None:
             decided.append({"item": identity, "refused": why})
@@ -821,7 +1004,6 @@ def standing(found: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         attempts = [
             each for each in found["review_attempts"] if each["review_id"] == review["review_id"]
         ]
-        settled = [each for each in attempts if each["settled"]]
         for claim in review["claims"]:
             verdicts = [
                 each for each in found["review_verdicts"]
@@ -864,9 +1046,11 @@ def standing(found: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
                     None,
                 )  # fmt: skip
                 what = f"not reviewed: it {reason}" if reason else "not reviewed"
+            # By whom: the reviewer whose verdict of this claim it is; where there is
+            # none, whoever was last asked (I-6-B1.12).
             reviewer = (
-                settled[-1]["reviewer"]
-                if settled
+                latest["reviewer"]
+                if latest is not None
                 else (attempts[-1]["reviewer"] if attempts else None)
             )
             said.setdefault(claim, []).append(
@@ -981,8 +1165,9 @@ class Reviewer:
 async def _one_attempt(
     pool: Pool, reviewer: Reviewer, *, run: dict[str, Any], review: dict[str, Any], round_: int,
     number: int, chosen: list[str], send_authored: bool, by: str, decision: dict[str, Any] | None,
+    follows: uuid.UUID | None = None,
 ) -> dict[str, Any]:  # fmt: skip
-    from relay.ingest import approvals, calls
+    from relay.ingest import approvals, calls, claims
 
     means = reviewer.means
     async with pool.connection() as connection:
@@ -1004,7 +1189,7 @@ async def _one_attempt(
         pool, run=run, review=review, round_=round_, number=number, reviewer=means.provider,
         chosen=chosen, approval=approval, secrets=means.secrets,
         definition_prompt=means.definition.prompt, send_authored=send_authored, by=by,
-        decision=decision, call=call, limit=calls.REVIEW_LIMIT,
+        decision=decision, call=call, limit=calls.REVIEW_LIMIT, follows=follows,
     )  # fmt: skip
     if made["attempt"] is None:
         # Nothing of it may be sent to this reviewer: recorded, with why, and no call.
@@ -1015,18 +1200,32 @@ async def _one_attempt(
                 (uuid.uuid7(), review["review_id"], round_, number, means.provider,
                  Jsonb(made["manifest"]), "none"),
             )  # fmt: skip
-            if round_ == 1:
+            if round_ == 1 and number == 1:
+                # Its first attempt, and nothing could be sent: there is nothing of it.
+                # A later attempt that could send nothing leaves the review as it was,
+                # with whatever attempt was owed still owed.
                 await connection.execute(
                     "UPDATE ingest_reviews SET state = 'ended', ended_as = %s WHERE review_id = %s",
                     ("nothing of it could be sent to this reviewer", review["review_id"]),
                 )
+            await _revised(connection, claims, run["run_id"])
         return made
-    if made["state"] in NO_REPLY and number >= MOST_ATTEMPTS:
+    if made["state"] in NO_REPLY:
         async with pool.connection() as connection, connection.transaction():
             from relay.ingest import runs
 
             await runs._lock(connection, run["project_id"])
-            await exhausted(connection, run, review)
+            # Attempts that made a call: one that could send nothing is not one of the three.
+            called = await (
+                await connection.execute(
+                    "SELECT count(*) AS n FROM ingest_review_attempts WHERE review_id = %s "
+                    "AND round = %s AND call_id IS NOT NULL",
+                    (review["review_id"], round_),
+                )
+            ).fetchone()
+            assert called is not None
+            if called["n"] >= MOST_ATTEMPTS:
+                await exhausted(connection, run, review)
     return made
 
 
@@ -1113,6 +1312,10 @@ async def start(
                 payload={"review": str(review_id), "run": run, "claims": chosen, "state": state,
                          "counterpart": "required" if required else "optional", "by": by},
             )  # fmt: skip
+            # The history of reviews is part of what readers see: versioned as it
+            # changes, a blocked review among it (I-6-B1.12).
+            await runs._lock(connection, project)
+            await _revised(connection, claims, found_run["run_id"])
             return dict(row)
 
     try:
@@ -1141,9 +1344,12 @@ async def start(
                 )
             ).fetchone()
             if attempts is None:
-                await connection.execute(
-                    "DELETE FROM ingest_reviews WHERE review_id = %s", (review_id,)
-                )
+                async with connection.transaction():
+                    await runs._lock(connection, project)
+                    await connection.execute(
+                        "DELETE FROM ingest_reviews WHERE review_id = %s", (review_id,)
+                    )
+                    await _revised(connection, claims, found_run["run_id"])
         raise
     return {**await view_of(pool, run, str(review_id)), "call": made.get("call"),
             "call_state": made["state"], "note": note, "passed_over_for_the_limit": passed_over}  # fmt: skip
@@ -1152,7 +1358,7 @@ async def start(
 async def again(
     pool: Pool, reviewers: dict[str, Reviewer | str], *, project: str, review: str,
     retry: bool = False, with_: str | None = None, installation_requires: bool = False,
-    by: str = "operator",
+    by: str = "operator", run: str | None = None, send_authored: bool = False,
 ) -> dict[str, Any]:  # fmt: skip
     """The next round of a review, when something has been responded to; or, with
     `retry`, another attempt of the round that is owed, where its call gave no usable
@@ -1168,6 +1374,12 @@ async def again(
         ).fetchone()
         if row is None:
             raise Refused(f"{project} has no review {review}")
+        if run is not None and str(row["run_id"]) != run.lower():
+            # The run that was named governs: nothing of another run's review is asked
+            # for, spent or published through it (I-6-B1.9).
+            raise Refused(
+                f"review {review} is of run {row['run_id']}, and not of run {run}: nothing was done"
+            )
         attempts = [
             dict(each)
             for each in await (
@@ -1207,12 +1419,25 @@ async def again(
                 "tried again only once that call has ended with no usable reply"
             )
         provider = with_ or owed["reviewer"]
-        round_, number = owed["round"], owed["attempt"] + 1
+        # Numbered after every attempt of the round, those that could send nothing too.
+        round_ = owed["round"]
+        number = max(each["attempt"] for each in attempts if each["round"] == round_) + 1
         chosen = [each["claim"] for each in owed["manifest"]["claims"]] + [
             each["claim"] for each in owed["manifest"]["not_sent"]
         ]
-        decision = owed["manifest"]["decision"]
-        send_authored = owed["manifest"]["designated_by"] is not None
+        # A designation is of text for one provider. Tried again by that provider it
+        # stands; by another, a person's claim or a decision goes only if this command
+        # says so for it (I-6-B1.2).
+        same = provider == owed["manifest"].get("designated_for")
+        decision = owed["manifest"]["decision"] if (same or send_authored) else None
+        if owed["manifest"]["decision"] is not None and decision is None:
+            raise Refused(
+                "this review carries a decision of the Product Owner's that was designated "
+                f"for {owed['manifest']['designated_for']}: to send it to {provider}, say "
+                "--send-authored"
+            )
+        send_authored = send_authored or same
+        follows: uuid.UUID | None = owed["attempt_id"]
     else:
         if owed is not None:
             raise Refused(
@@ -1238,8 +1463,9 @@ async def again(
         settled = [each for each in attempts if each["settled"]]
         provider = with_ or settled[-1]["reviewer"]
         round_, number, decision = row["rounds_settled"] + 1, 1, None
-        # A successor is a claim someone handed in: it is sent where its response was.
-        send_authored = True
+        # A successor is a claim someone handed in: it goes where the response that
+        # named it was designated to go, and nowhere else unless this command says so.
+        follows = None
         if set(chosen) - reviewed_already:
             async with pool.connection() as connection:
                 await connection.execute(
@@ -1254,7 +1480,7 @@ async def again(
         raise Refused(f"{provider} cannot review: {reviewer}. Nothing was sent")
     made = await _one_attempt(
         pool, reviewer, run=found_run, review=dict(row), round_=round_, number=number,
-        chosen=chosen, send_authored=send_authored, by=by, decision=decision,
+        chosen=chosen, send_authored=send_authored, by=by, decision=decision, follows=follows,
     )  # fmt: skip
     return {**await view_of(pool, str(row["run_id"]), str(row["review_id"])),
             "call": made.get("call"), "call_state": made["state"]}  # fmt: skip

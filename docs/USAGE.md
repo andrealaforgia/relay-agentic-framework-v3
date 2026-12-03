@@ -577,7 +577,7 @@ relay ingest review escalate REVIEW
 - **What the reviewer is given:** each claim's statement, and the lines it cites, numbered, inside the request. No files, not what its author asserted of it, not who that was, and no other claim. A file over 64 KiB is given as windows around the cited lines. A request is at most 512 KiB.
 - **What it replies:** `accept`, `challenge` or `request_information` for each claim. A challenge must cite counterevidence, which Relay checks against the lines that round supplied; one that cites nothing found there is not taken.
 - **What a claim is sent on:** only if everything that went into it may be given to that reviewer under your approval. A claim from a call that was given uncommitted files is not sent to a reviewer whose approval leaves them out, even if it cites only committed ones. A claim with no citation is never reviewed.
-- **A person's words go nowhere unless you say so.** A claim you handed in is sent only with `--send-authored`; a response only with `--send-to PROVIDER`.
+- **A person's words go nowhere unless you say so.** A claim you handed in is sent only with `--send-authored`; a response only with `--send-to PROVIDER`. A designation is for one provider: if a round is retried by the other, say `--send-authored` again or the claim is not sent. A reviewer's own words about designated text do not go to the other provider either.
 - **Who reviews** follows how the run was made:
 
   | `--collaboration` | Reviewer |
@@ -588,7 +588,7 @@ relay ingest review escalate REVIEW
 
   `counterpart.ingest: required` in the installation's settings requires Codex for every run. `--with codex` gets Codex or says why not; `--with claude` is refused where Codex is required.
 - **If a Codex review was launched and failed,** nothing falls back by itself. The round stays owed; `review retry REVIEW` tries it again, and `--with claude` hands it to Claude where Codex is not required. After three attempts with no usable reply the round is not reviewed, and the review ends as that.
-- **A response** is a JSON file with `"schema": "relay.ingest.response/1"`, the `review`, and `responses`: for each open item, `{"item": ..., "kind": "rebut" | "inform" | "concede", "statement": ..., "evidence": [...]}`. `review round` then puts the response to the reviewer.
+- **A response** is a JSON file with `"schema": "relay.ingest.response/1"`, the `review`, and `responses`: for each open item, `{"item": ..., "kind": "rebut" | "inform" | "concede", "statement": ..., "evidence": [...]}`. A rebuttal must cite lines (`{"path": ..., "lines": [first, last]}`), and Relay checks they exist. A concession may name a `successor`: a recorded claim that proposes to supersede the conceded one. `review round` then puts the response to the reviewer.
 - **Conceding accepts nothing.** The challenged claim keeps the evidence cited against it. A better claim is another claim, with a verdict of its own.
 - **The limit is two rounds** (`--rounds`, at most three). **Reaching it is never acceptance:** what is still open is escalated, each item to one question for you. `review escalate` does the same earlier.
 
