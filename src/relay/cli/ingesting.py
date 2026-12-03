@@ -816,7 +816,7 @@ async def _theory(
             for name, state in files["files"].items():
                 print(_line("  ", f".relay/knowledge/{name}: {state}"))
         return ended(
-            0 if made["state"] == "accepted" else 4, made["state"], None, **made, files=files
+            0 if made["state"] == "accepted" else 8, made["state"], None, **made, files=files
         )
     async with pool.connection() as connection:
         accepted = await theory.accepted_of(connection, project)

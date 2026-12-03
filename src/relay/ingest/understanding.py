@@ -1,0 +1,430 @@
+"""What the Problem Interpreter is given of a project's accepted theory (slice I-7).
+
+One rule for every field, in the briefing and from the tool: a text is given only if
+everything it may have drawn on may be given to Claude now, and it has passed the
+redactor. A path or a component is named only where a file it names may be given. A
+reviewer's words and the Product Owner's are never given: a question is its identity,
+its kind and its state. What is left out is counted, by reason.
+
+A turn reads one version of the theory: the one accepted at its first read. Every supply
+is recorded against its conversation, and what the Interpreter writes afterwards is
+recorded as drawing on it: so that when Relay gives such a text again, it is held to the
+approval as it is then."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+from relay.application.redaction import Unclassifiable, known_secrets, redact_text
+from relay.ingest import approvals, inventory, package, theory
+from relay.persistence.database import Connection, Pool
+
+BRIEFING, PAGE = 16 * 1024, 64 * 1024
+SECTIONS = ("readiness", "blockers", "claims", "behaviours", "baseline")
+LEVELS = ("discovered", "verified", "maintenance_ready")
+PROVIDER = "claude"
+WITHHELD = (
+    "withheld: it drew on knowledge of the project that may not be given now, under the "
+    "approval as it stands"
+)
+A_PERSONS = "a person handed it in, and a person's text is not given"
+NOT_NOW = "something it drew on may not be given now"
+UNREDACTABLE = "it could not be passed through redaction"
+
+
+class Refused(Exception):
+    """The Interpreter asked for something that is not there to give."""
+
+
+class Rule:
+    """What may be given to Claude now of one run, under the approval as it stands."""
+
+    def __init__(
+        self, approval: dict[str, Any] | None, rows: list[dict[str, Any]],
+        origins: dict[str, Any], scopes: dict[Any, list[str]], secrets: tuple[str, ...],
+    ) -> None:  # fmt: skip
+        self.approval = approval if approval and approval["in_force"] else None
+        self._rows = {each["path"]: each for each in rows}
+        self._origins, self._scopes, self._secrets = origins, scopes, secrets
+
+    def file(self, path: str, version: str | None = None) -> bool:
+        row = self._rows.get(path)
+        if self.approval is None or row is None or package._why_not(row) is not None:
+            return False
+        if (version or row["version"]) == inventory.WORKING and not self.approval[
+            "with_uncommitted"
+        ]:
+            return False
+        return self.text(path) == path
+
+    def text(self, said: str) -> str | None:
+        try:
+            return redact_text(said, self._secrets)
+        except Unclassifiable:
+            return None
+
+    def component(self, name: str) -> bool:
+        return any(
+            (path == name or path.startswith(name + "/")) and self.file(path) for path in self._rows
+        )
+
+    def drawn_on(self, origin: Any, cited: list[dict[str, Any]]) -> list[list[str]] | str:
+        """The files a model's text may have drawn on, or why it is not given."""
+        if origin is None:
+            return A_PERSONS
+        files = [[each["path"], each["version"]] for each in cited]
+        files += [
+            [path, self._rows[path]["version"] if path in self._rows else ""]
+            for path in self._scopes.get(origin, [])
+        ]
+        if not all(self.file(path, version or None) for path, version in files):
+            return NOT_NOW
+        return files
+
+    def claim(self, claim: dict[str, Any]) -> tuple[dict[str, Any], list[list[str]]]:
+        """A claim as it may be given, with what that rests on; or its identity and why not."""
+        files = self.drawn_on(self._origins.get(claim["claim"]), claim["citations"])
+        statement = None if isinstance(files, str) else self.text(claim["statement"])
+        if isinstance(files, str) or statement is None:
+            why = files if isinstance(files, str) else UNREDACTABLE
+            return {"claim": claim["claim"], "kind": claim["kind"], "withheld": why}, []
+        return {
+            "claim": claim["claim"], "kind": claim["kind"], "scope": claim["scope"],
+            "statement": statement, "asserted_status": claim["asserted_status"],
+            "disputed": claim["disputed"],
+            "citations": [
+                {"path": each["path"], "lines": each["lines"], "version": each["version"],
+                 "relationship": each["relationship"], "file_kind": each["file_kind"]}
+                for each in claim["citations"]
+            ],
+        }, files  # fmt: skip
+
+
+async def rule_of(
+    connection: Connection, accepted: dict[str, Any], secrets: tuple[str, ...]
+) -> Rule:
+    run = accepted["run_id"]
+    rows = await (
+        await connection.execute("SELECT * FROM ingest_inventory WHERE run_id = %s", (run,))
+    ).fetchall()
+    origins = {
+        str(each["claim_id"]): each["origin_call"]
+        for each in await (
+            await connection.execute(
+                "SELECT c.claim_id, p.origin_call FROM ingest_claims c JOIN ingest_proposals p "
+                "USING (proposal_id) WHERE c.run_id = %s",
+                (run,),
+            )
+        ).fetchall()
+    }
+    scopes: dict[Any, list[str]] = {}
+    for each in await (
+        await connection.execute(
+            "SELECT f.call_id, f.path FROM ingest_call_files f JOIN ingest_calls c USING (call_id) "
+            "WHERE c.run_id = %s AND f.given",
+            (run,),
+        )
+    ).fetchall():
+        scopes.setdefault(each["call_id"], []).append(each["path"])
+    approval = await approvals.latest(connection, accepted["project_id"], PROVIDER)
+    return Rule(approval, [dict(each) for each in rows], origins, scopes, secrets)
+
+
+def _in(scope: str, component: str) -> bool:
+    return scope == component or scope.startswith(component + "/")
+
+
+def _size(said: Any) -> int:
+    return len(json.dumps(said, default=str).encode())
+
+
+def _summary(each: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "component": each["component"],
+        **{level: each[level]["holds"] for level in LEVELS},
+        "requires_human_decision": each["capabilities"]["requires_human_decision"],
+    }
+
+
+def _behaviour(rule: Rule, behaviour: dict[str, Any], given: dict[str, list[list[str]]]) -> tuple[dict[str, Any], list[list[str]]]:  # fmt: skip
+    """A behaviour as it may be given: its parts' words only where every claim under it
+    is given and what its author was given may be."""
+    under = {claim["claim"] for part in behaviour["parts"] for claim in part["claims"]}
+    origin = uuid.UUID(behaviour["call"]) if behaviour["call"] else None
+    files = rule.drawn_on(origin, [])
+    words = {
+        part["position"]: rule.text(part["text"]) for part in behaviour["parts"] if part.get("text")
+    }
+    why = (
+        files if isinstance(files, str)
+        else NOT_NOW if not under <= set(given)
+        else UNREDACTABLE if None in words.values() else None
+    )  # fmt: skip
+    said: dict[str, Any] = {
+        "behaviour": behaviour["behaviour"], "component": behaviour["component"],
+        "parts": [
+            {"kind": part["kind"], "position": part["position"], "state": part["state"],
+             "claims": [claim["claim"] for claim in part["claims"]],
+             "for_investigation": bool(part["differs_from_a_confirmed_rule"]),
+             # A decision is its identity and the claim it names: never its words.
+             "intended": None if not part.get("intent") else
+             {"decision": part["intent"]["decision"], "claim": part["intent"]["claim"]},
+             **({} if why else {"text": words.get(part["position"])})}
+            for part in behaviour["parts"]
+        ],
+        "observed": "nothing: no execution is related to a behaviour",
+    }  # fmt: skip
+    if why:
+        return {**said, "words_withheld": why}, []
+    return said, [*files, *(pair for claim in under for pair in given[claim])]
+
+
+def _of_component(rule: Rule, content: dict[str, Any], component: dict[str, Any], section: str) -> tuple[list[tuple[Any, list[list[str]]]], dict[str, Any]]:  # fmt: skip
+    """The records of one section of a component, each with what it rests on; and what
+    the component's first page says of the whole."""
+    name = component["component"]
+    claims = [rule.claim(each) for each in content["claims"] if _in(each["scope"], name)]
+    # A behaviour may rest on claims scoped elsewhere: each is held to the same rule.
+    everywhere = [rule.claim(each) for each in content["claims"]]
+    given = {said["claim"]: files for said, files in everywhere if "withheld" not in said}
+    behaviours = [
+        _behaviour(rule, each, given)
+        for each in content["behaviours"]
+        if _in(each["component"], name)
+    ]
+    gates = [
+        {"level": level, "gate": gate["gate"],
+         # Why a listing gate does not hold names directories: the operator's to read.
+         "why_not": "see `relay ingest readiness`" if gate["gate"].startswith("the run listed")
+         else rule.text(gate["why_not"] or "")}
+        for level in LEVELS for gate in component[level]["gates"] if not gate["holds"]
+    ]  # fmt: skip
+    blockers: list[dict[str, Any]] = [
+        # A question is its identity, what it is about and its state: nobody's words.
+        {"blocker": "question", "question": each["question"], "about": each["about"], "state": each["state"]}
+        for each in component["held_up_by"]
+    ]  # fmt: skip
+    blockers += [
+        {"blocker": "for investigation", "behaviour": said["behaviour"], "part": f"{part['kind']} {part['position']}"}
+        for said, _ in behaviours for part in said["parts"] if part["for_investigation"]
+    ]  # fmt: skip
+    blockers += [{"blocker": "gate", **each} for each in gates]
+    baseline = component["baseline"]
+    withheld: dict[str, int] = {}
+    for said, _ in claims:
+        if "withheld" in said:
+            withheld[said["withheld"]] = withheld.get(said["withheld"], 0) + 1
+    for said, _ in behaviours:
+        if "words_withheld" in said:
+            withheld[said["words_withheld"]] = withheld.get(said["words_withheld"], 0) + 1
+    by_kind: dict[str, int] = {}
+    for each in blockers:
+        by_kind[each["blocker"]] = by_kind.get(each["blocker"], 0) + 1
+    whole = {
+        **_summary(component),
+        "capabilities": component["capabilities"],
+        "blockers": by_kind,
+        "claims": len(claims), "behaviours": len(behaviours),
+        "withheld": withheld,
+        "contrary_results": len(component["contrary_results"]),
+        "sections": list(SECTIONS[1:]),
+    }  # fmt: skip
+    by_section: dict[str, list[tuple[Any, list[list[str]]]]] = {
+        "readiness": [(whole, [])],
+        "blockers": [(each, []) for each in blockers],
+        "claims": claims,
+        "behaviours": behaviours,
+        "baseline": [] if baseline is None else [(
+            # A command is its identity and what its runner counted: its words are not given.
+            {"command": baseline["command"], "failing": baseline["failing"],
+             "report": baseline["report"], "executions": baseline["executions"],
+             "did_not_qualify": baseline["did_not_qualify"]}, [],
+        )],
+    }  # fmt: skip
+    return by_section[section], whole
+
+
+async def _bound(connection: Connection, project: str, conversation: uuid.UUID) -> tuple[uuid.UUID | None, dict[str, Any] | None]:  # fmt: skip
+    """The conversation's turn under way, and the theory version it reads: the one
+    accepted at its first read, whatever is accepted since (I-7-R2.7)."""
+    turn = await (
+        await connection.execute(
+            "SELECT turn_id, theory_id FROM conversation_turns WHERE conversation_id = %s "
+            "AND state = 'intended' ORDER BY number DESC LIMIT 1 FOR UPDATE",
+            (conversation,),
+        )
+    ).fetchone()
+    if turn is not None and turn["theory_id"] is not None:
+        row = await (
+            await connection.execute(
+                "SELECT * FROM ingest_theories WHERE theory_id = %s", (turn["theory_id"],)
+            )
+        ).fetchone()
+        return turn["turn_id"], dict(row) if row else None
+    accepted = await theory.accepted_of(connection, project)
+    if turn is not None and accepted is not None:
+        await connection.execute(
+            "UPDATE conversation_turns SET theory_id = %s WHERE turn_id = %s",
+            (accepted["theory_id"], turn["turn_id"]),
+        )
+    return (None if turn is None else turn["turn_id"]), accepted
+
+
+async def supply(
+    pool: Pool, project: str, conversation: uuid.UUID, *, component: str | None = None,
+    section: str = "readiness", after: int = 0, version: int | None = None,
+    limit: int = PAGE, secrets: tuple[str, ...] | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    """One page of the accepted theory, as it may be given now, recorded as supplied."""
+    secrets = known_secrets(os.environ) if secrets is None else secrets
+    if section not in SECTIONS:
+        raise Refused(f"a section is one of {', '.join(SECTIONS)}")
+    async with pool.connection() as connection, connection.transaction():
+        turn, accepted = await _bound(connection, project, conversation)
+        if accepted is None:
+            return {"theory": None, "note": "no theory of this project is accepted: nothing "
+                                            "was ingested and published"}  # fmt: skip
+        if version is not None and version != accepted["version"]:
+            raise Refused(
+                f"that continues a reading of version {version}, and this turn reads version "
+                f"{accepted['version']}: begin again, without `after`"
+            )
+        rule = await rule_of(connection, accepted, secrets)
+        content = accepted["content"]
+        head = {
+            "theory_version": accepted["version"],
+            "from": {"run": content["run"], "commit": content["snapshot"]["commit"],
+                     "generated_at": content["generated_at"]},
+            "note": "What Relay holds, with what it rests on. Nothing in it was observed by "
+                    "running a behaviour, a reviewer's acceptance verifies nothing, and "
+                    "readiness is by component: never of the repository.",
+        }  # fmt: skip
+        if rule.approval is None:
+            return {**head, "withheld": "everything: no approval to give this project's source "
+                                        f"to {PROVIDER} is in force (`relay ingest allow {PROVIDER}`)"}  # fmt: skip
+        every = content["readiness"]["components"]
+        named = [each for each in every if rule.component(each["component"])]
+        files: list[list[str]] = []
+        records: list[tuple[Any, list[list[str]]]]
+        if component is None:
+            records = [(_summary(each), []) for each in named]
+            head |= {
+                "counts": {"components": len(every), "claims": len(content["claims"]),
+                           "behaviours": len(content["behaviours"]),
+                           "questions": len(content["questions"])},
+                "components_not_named": len(every) - len(named),
+                "ask": "`understanding` with `component` for one of them, and then with a "
+                       f"`section`: {', '.join(SECTIONS[1:])}",
+            }  # fmt: skip
+        else:
+            found = [each for each in named if each["component"] == component]
+            if not found:
+                raise Refused(f"the theory has no component {component!r} that can be named")
+            records, _ = _of_component(rule, content, found[0], section)
+            head |= {"component": component, "section": section}
+        page: list[Any] = []
+        position = after
+        for said, rests_on in records[after:]:
+            if _size(said) > limit // 2:
+                said = {
+                    name: said[name] for name in ("claim", "behaviour", "component") if name in said
+                }
+                said["too_large"] = "this record alone is too large to give"
+                rests_on = []
+            if page and _size({**head, "records": [*page, said]}) > limit - 256:
+                break
+            page.append(said)
+            files += rests_on
+            position += 1
+        more = len(records) - position
+        whole = {
+            **head, "records": page, "more": more,
+            "next": None if not more else {"after": position, "version": accepted["version"],
+                                           **({} if component is None else {"component": component, "section": section})},
+        }  # fmt: skip
+        unique = sorted({(path, version or "") for path, version in files})
+        components = sorted({component} if component else {each["component"] for each in page})
+        await connection.execute(
+            "INSERT INTO conversation_theory_supplies (supply_id, conversation_id, turn_id, "
+            "project_id, theory_id, version, components, files, approval_revision) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (uuid.uuid7(), conversation, turn, project, accepted["theory_id"], accepted["version"],
+             Jsonb(components), Jsonb([list(each) for each in unique]), rule.approval["revision"]),
+        )  # fmt: skip
+    return whole
+
+
+async def drawn_on(connection: Connection, conversation: uuid.UUID, components: list[str] | None = None) -> dict[str, Any] | None:  # fmt: skip
+    """What a text written now in a conversation drew on: the version its turn reads,
+    and everything the conversation has been supplied, in whichever turn (I-7-R3.7).
+    None where it has been supplied nothing."""
+    supplies = await (
+        await connection.execute(
+            "SELECT supply_id, version, components FROM conversation_theory_supplies "
+            "WHERE conversation_id = %s ORDER BY supplied_at",
+            (conversation,),
+        )
+    ).fetchall()
+    if not supplies:
+        return None
+    turn = await (
+        await connection.execute(
+            "SELECT t.theory_id, i.version FROM conversation_turns t JOIN ingest_theories i "
+            "USING (theory_id) WHERE t.conversation_id = %s AND t.state = 'intended' "
+            "ORDER BY t.number DESC LIMIT 1",
+            (conversation,),
+        )
+    ).fetchone()
+    return {
+        "this_turn_read": None if turn is None else {"theory": str(turn["theory_id"]), "version": turn["version"]},
+        "versions": sorted({each["version"] for each in supplies}),
+        "components": components or sorted({name for each in supplies for name in each["components"]}),
+        "supplies": [str(each["supply_id"]) for each in supplies],
+    }  # fmt: skip
+
+
+async def may_be_given(
+    connection: Connection, supplies: list[str], secrets: tuple[str, ...] | None = None,
+    rules: dict[Any, Rule] | None = None,
+) -> bool:  # fmt: skip
+    """Whether everything these supplies gave may be given now: an approval is in force,
+    each component they named can still be named, and each file their words rested on
+    may still be given."""
+    secrets = known_secrets(os.environ) if secrets is None else secrets
+    rows = await (
+        await connection.execute(
+            "SELECT t.*, s.components AS named, s.files AS rested_on FROM conversation_theory_supplies s "
+            "JOIN ingest_theories t USING (theory_id) WHERE s.supply_id::text = ANY(%s)",
+            (list(supplies),),
+        )
+    ).fetchall()
+    if len(rows) != len(set(supplies)):
+        return False  # a supply that is not on record establishes nothing
+    rules = {} if rules is None else rules
+    for row in rows:
+        if row["theory_id"] not in rules:
+            rules[row["theory_id"]] = await rule_of(connection, dict(row), secrets)
+        rule = rules[row["theory_id"]]
+        if rule.approval is None:
+            return False
+        if not all(rule.component(each) for each in row["named"]):
+            return False
+        if not all(rule.file(path, version or None) for path, version in row["rested_on"]):
+            return False
+    return True
+
+
+async def of_conversation(connection: Connection, conversation: uuid.UUID) -> list[dict[str, Any]]:
+    rows = await (
+        await connection.execute(
+            "SELECT s.supply_id, t.number FROM conversation_theory_supplies s "
+            "LEFT JOIN conversation_turns t USING (turn_id) WHERE s.conversation_id = %s",
+            (conversation,),
+        )
+    ).fetchall()
+    return [{"supply": str(each["supply_id"]), "turn": each["number"] or 0} for each in rows]

@@ -243,9 +243,17 @@ async def _feature_of(connection: Any, project_id: str, feature_id: str | None) 
 
 
 async def record_analysis(
-    pool: Pool, conversation: uuid.UUID, text: str, feature_id: str | None = None
+    pool: Pool,
+    conversation: uuid.UUID,
+    text: str,
+    feature_id: str | None = None,
+    components: list[str] | None = None,
 ) -> int:
-    """A new version of the Interpreter's analysis. It decides nothing."""
+    """A new version of the Interpreter's analysis. It decides nothing. Recorded with
+    what its conversation had been supplied of the project's theory by then, and the
+    components it says it is about (I-7-R2.7, I-7-R3.7)."""
+    from relay.ingest import understanding
+
     if not text.strip():
         raise ValueError("an analysis says something")
     async with pool.connection() as connection, connection.transaction():
@@ -256,10 +264,17 @@ async def record_analysis(
         await _feature_of(connection, of, feature_id)
         row = await (
             await connection.execute(
-                "INSERT INTO analyses (project_id, version, feature_id, text, conversation_id) "
-                "SELECT %s, coalesce(max(version), 0) + 1, %s, %s, %s FROM analyses "
+                "INSERT INTO analyses (project_id, version, feature_id, text, conversation_id, "
+                "drew_on) SELECT %s, coalesce(max(version), 0) + 1, %s, %s, %s, %s FROM analyses "
                 "WHERE project_id = %s RETURNING version",
-                (of, feature_id, text.strip(), conversation, of),
+                (
+                    of,
+                    feature_id,
+                    text.strip(),
+                    conversation,
+                    _json(await understanding.drawn_on(connection, conversation, components)),
+                    of,
+                ),
             )
         ).fetchone()
     assert row is not None
@@ -270,7 +285,7 @@ async def analysis_of(pool: Pool, project_id: str, version: int) -> dict[str, An
     async with pool.connection() as connection:
         row = await (
             await connection.execute(
-                "SELECT version, feature_id, text, recorded_at FROM analyses "
+                "SELECT version, feature_id, text, recorded_at, drew_on FROM analyses "
                 "WHERE project_id = %s AND version = %s",
                 (project_id, version),
             )
@@ -282,6 +297,8 @@ async def note_question(
     pool: Pool, conversation: uuid.UUID, text: str, feature_id: str | None = None
 ) -> uuid.UUID:
     """A question the Interpreter means to put to the person. Not a workflow question."""
+    from relay.ingest import understanding
+
     if not text.strip():
         raise ValueError("a note of a question has the question in it")
     note = uuid.uuid7()
@@ -289,9 +306,16 @@ async def note_question(
         of = await _project_of(connection, conversation)
         await _feature_of(connection, of, feature_id)
         await connection.execute(
-            "INSERT INTO notes (note_id, project_id, feature_id, text, conversation_id) "
-            "VALUES (%s, %s, %s, %s, %s)",
-            (note, of, feature_id, text.strip(), conversation),
+            "INSERT INTO notes (note_id, project_id, feature_id, text, conversation_id, drew_on) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (
+                note,
+                of,
+                feature_id,
+                text.strip(),
+                conversation,
+                _json(await understanding.drawn_on(connection, conversation)),
+            ),
         )
     return note
 
@@ -377,11 +401,38 @@ async def note_answered(
     return str(turn["said"])
 
 
+def _json(value: Any) -> Any:
+    from psycopg.types.json import Jsonb
+
+    return None if value is None else Jsonb(value)
+
+
+async def withheld_from(pool: Pool, conversation: uuid.UUID) -> int | None:
+    """The first turn of a conversation in which it was supplied something of the
+    project's theory that may not be given now; None where there is none. From that
+    turn on, what the Interpreter said may have drawn on it (I-7-R2.6, I-7-R3.7)."""
+    from relay.ingest import understanding
+
+    async with pool.connection() as connection:
+        supplied = await understanding.of_conversation(connection, conversation)
+        rules: dict[Any, Any] = {}
+        refused = [
+            each["turn"]
+            for each in supplied
+            if not await understanding.may_be_given(connection, [each["supply"]], rules=rules)
+        ]
+    return min(refused) if refused else None
+
+
 async def turns_before(
     pool: Pool, conversation: uuid.UUID, number: int, at_most: int = 30
 ) -> list[dict[str, Any]]:
     """What was said in a conversation before one of its turns, both sides, as Relay has
-    it: the last `at_most` of them, oldest first."""
+    it: the last `at_most` of them, oldest first. A reply made once the conversation
+    had been supplied what may not be given now is not replayed: its place says so."""
+    from relay.ingest import understanding
+
+    since = await withheld_from(pool, conversation)
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
@@ -395,7 +446,9 @@ async def turns_before(
             "turn": each["number"],
             "the_product_owner_said": each["said"],
             **(
-                {"the_interpreter_replied": each["reply"]}
+                {"the_interpreters_reply_is": understanding.WITHHELD}
+                if each["reply"] is not None and since is not None and each["number"] >= since
+                else {"the_interpreter_replied": each["reply"]}
                 if each["reply"] is not None
                 else {"no_reply_is_on_record": f"the turn is {each['state']}"}
             ),
@@ -415,16 +468,21 @@ async def _project_of(connection: Any, conversation: uuid.UUID) -> str:
     return str(row["project_id"])
 
 
-async def context(pool: Pool, project_id: str) -> dict[str, Any]:
+async def context(
+    pool: Pool, project_id: str, conversation: uuid.UUID | None = None
+) -> dict[str, Any]:
     """What a session needs to carry on, from Relay's record and from nothing that was only
-    in an earlier session's transcript (3C-1.11, 3C-2.9, 3C-3.7)."""
+    in an earlier session's transcript (3C-1.11, 3C-2.9, 3C-3.7). For a conversation, it
+    has what Relay understands of the project too, as it may be given now; and a text
+    that drew on what may no longer be given is its identity, and that it is withheld."""
     from relay.cli.reading import item_facts
+    from relay.ingest import understanding
 
     async with pool.connection() as connection, connection.transaction():
         await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         features = await (
             await connection.execute(
-                "SELECT feature_id, problem, state, closed_by FROM features "
+                "SELECT feature_id, problem, state, closed_by, drew_on FROM features "
                 "WHERE project_id = %s ORDER BY feature_id",
                 (project_id,),
             )
@@ -464,7 +522,7 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
         ).fetchall()
         analysis = await (
             await connection.execute(
-                "SELECT version, feature_id, text, recorded_at FROM analyses "
+                "SELECT version, feature_id, text, recorded_at, drew_on FROM analyses "
                 "WHERE project_id = %s ORDER BY version DESC LIMIT 1",
                 (project_id,),
             )
@@ -472,6 +530,7 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
         notes = await (
             await connection.execute(
                 "SELECT n.note_id, n.feature_id, n.text, n.noted_at, n.answer, n.answered_at, "
+                "n.drew_on, "
                 # What the person has typed since an open note was made: theirs, on
                 # record before any call, whether or not a model got to read it.
                 "(SELECT coalesce(jsonb_agg(jsonb_build_object('turn', t.turn_id, "
@@ -482,8 +541,40 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
                 (project_id,),
             )
         ).fetchall()
+    # Held to the approval as it is now, whatever it was when each was written.
+    kept: dict[str, bool] = {}
+    async with pool.connection() as connection:
+        accepted_now = await (
+            await connection.execute(
+                "SELECT t.version FROM ingest_accepted_theory a JOIN ingest_theories t "
+                "USING (theory_id) WHERE a.project_id = %s",
+                (project_id,),
+            )
+        ).fetchone()
+
+        async def given(text: str, drew_on: Any) -> str:
+            if not drew_on:
+                return text
+            key = ",".join(drew_on["supplies"])
+            if key not in kept:
+                kept[key] = await understanding.may_be_given(connection, drew_on["supplies"])
+            return text if kept[key] else understanding.WITHHELD
+
+        problems = {
+            each["feature_id"]: await given(each["problem"], each["drew_on"]) for each in features
+        }
+        analysis_text = (
+            None if analysis is None else await given(analysis["text"], analysis["drew_on"])
+        )
+        note_texts = {each["note_id"]: await given(each["text"], each["drew_on"]) for each in notes}
+    understood = (
+        {} if conversation is None
+        else {"understanding": await understanding.supply(
+            pool, project_id, conversation, limit=understanding.BRIEFING)}
+    )  # fmt: skip
     return {
         "project": project_id,
+        **understood,
         # Each roadmap review under way, with whose turn it is (slice 4).
         "reviews": reviews,
         "features": [
@@ -492,7 +583,20 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
                 # As `relay status` gives it: a paused feature is paused, whatever it
                 # was doing when it was paused.
                 "state": each["closed_by"] or each["state"],
-                "problem": each["problem"],
+                "problem": problems[each["feature_id"]],
+                # The theory its problem was written from, where it was (I-7.8).
+                **(
+                    {}
+                    if not each["drew_on"]
+                    else {
+                        "started_from_theory_versions": each["drew_on"]["versions"],
+                        "components": each["drew_on"]["components"],
+                        "a_newer_theory_is_accepted": bool(
+                            accepted_now
+                            and accepted_now["version"] > max(each["drew_on"]["versions"])
+                        ),
+                    }
+                ),
             }
             for each in features
         ],
@@ -544,7 +648,8 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
             else {
                 "version": analysis["version"],
                 "feature": analysis["feature_id"],
-                "text": analysis["text"],
+                "text": analysis_text,
+                **({} if not analysis["drew_on"] else {"drew_on_theory": analysis["drew_on"]}),
                 "written": WRITTEN_BY,
                 "recorded_at": analysis["recorded_at"].isoformat(),
             }
@@ -553,7 +658,7 @@ async def context(pool: Pool, project_id: str) -> dict[str, Any]:
             {
                 "note": str(each["note_id"]),
                 "feature": each["feature_id"],
-                "question": each["text"],
+                "question": note_texts[each["note_id"]],
                 "written": WRITTEN_BY,
                 **(
                     {"outstanding": False, "answer_in_the_persons_words": each["answer"]}

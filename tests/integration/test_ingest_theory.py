@@ -226,7 +226,9 @@ async def test_a_theory_is_published_whole_or_the_accepted_one_stands(
     ) == (3, 1)
 
 
-async def test_what_may_become_the_projects_accepted_theory(handing: Handing) -> None:
+async def test_what_may_become_the_projects_accepted_theory(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
     """I-7.2, I-7-R2.3, I-7-R3.2, I-7-R3.3."""
     await understood(handing)
 
@@ -268,15 +270,27 @@ async def test_what_may_become_the_projects_accepted_theory(handing: Handing) ->
     async with handing.database.connection() as connection:
         await connection.execute("UPDATE ingestion_runs SET on_trunk = true")
 
+    from tests.integration.person import with_no_terminal
+
+    later = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+
     async def overtaken(point: str) -> None:
         if point == "observed":
-            await publish(handing)
+            other = await theory.publish(handing.database, "shop", later)
+            assert (other["state"], other["version"]) == ("accepted", 2)
 
     slow = await publish(handing, hold=overtaken)
-    assert slow["state"] in ("superseded", "accepted")
-    assert len([each for each in [slow] if each["state"] == "superseded"]) + 1 >= 1
+    assert slow["state"] == "superseded" and slow["reasons"] == [
+        "another theory was accepted while this was built"
+    ]
     latest = await accepted(handing)
-    assert latest is not None and latest["version"] == 2
+    assert latest is not None and (latest["version"], str(latest["run_id"])) == (2, later)
+    # Two runs of one commit, published in the other order: the later run's stands.
+    behind = await publish(handing)
+    assert behind["state"] == "superseded" and behind["reasons"] == [
+        "a later run of this commit is already accepted"
+    ]
+    assert (await accepted(handing))["version"] == 2  # type: ignore[index]
 
 
 async def test_readiness_is_by_component_and_each_gate_says_what_it_rests_on(

@@ -113,6 +113,7 @@ SHIPPED = {
     "0065_ingest_questions.sql": "7ec457f26765202929dfaca5117d9a329f74021509d260a94ef5c2912fc20920",
     "0066_ingest_reviews.sql": "57d429aae9df33f052adaef927bd09e333bd038cf6e371eb8fc6936550ab8861",
     "0067_ingest_theory.sql": "7b266c628d7f11fe46381934e0816fafc1ceaac39b82175ca40e7c1a31b66235",
+    "0068_ingest_understanding.sql": "59b23f21e4ee4c1708714bd8c5df322ece4ee252eb5d79283d4749f85ff2f994",
 }
 
 

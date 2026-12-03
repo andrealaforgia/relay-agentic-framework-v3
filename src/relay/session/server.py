@@ -117,7 +117,37 @@ TOOLS = (
         "record_analysis",
         "Keep a version of your analysis of the problem, for a feature or before one "
         "exists. It is recorded as written by a model and decides nothing.",
-        _schema(("text",), text=_TEXT, feature=_FEATURE),
+        _schema(
+            ("text",),
+            text=_TEXT,
+            feature=_FEATURE,
+            components={
+                "type": "string",
+                "description": "The components of the project it is about, as "
+                "`understanding` names them, separated by commas.",
+            },
+        ),
+    ),
+    Tool(
+        "understanding",
+        "What Relay understands of this project from ingesting it: the accepted theory, in "
+        "pages. With nothing, the components and where each stands. With `component`, its "
+        "readiness and what holds it up; then a `section` of it: blockers, claims with "
+        "their citations, behaviours, baseline. Every reading in a turn is of one version.",
+        _schema(
+            (),
+            component={"type": "string", "description": "A component, by its path."},
+            section={
+                "type": "string",
+                "enum": ["readiness", "blockers", "claims", "behaviours", "baseline"],
+                "description": "Which part of a component. Readiness, if not said.",
+            },
+            after={"type": "integer", "description": "Continue from here, as `next` gave it."},
+            version={
+                "type": "integer",
+                "description": "The theory version a continuation is of, as `next` gave it.",
+            },
+        ),
     ),
     Tool(
         "note_question",
@@ -223,7 +253,29 @@ class Server:
             raise Refused(str(none)) from none
 
     async def _context(self) -> Any:
-        return await conversations.context(self._pool, self._project)
+        return await conversations.context(self._pool, self._project, self._conversation)
+
+    async def _understanding(
+        self,
+        component: str | None = None,
+        section: str = "readiness",
+        after: int = 0,
+        version: int | None = None,
+    ) -> Any:
+        from relay.ingest import understanding
+
+        try:
+            return await understanding.supply(
+                self._pool,
+                self._project,
+                self._conversation,
+                component=component,
+                section=section,
+                after=after,
+                version=version,
+            )
+        except understanding.Refused as no:
+            raise Refused(str(no)) from no
 
     async def _prepare(
         self, action: str, of: str, why: str, text: str | None = None, reason: str | None = None
@@ -248,10 +300,18 @@ class Server:
             ),
         }
 
-    async def _record_analysis(self, text: str, feature: str | None = None) -> Any:
+    async def _record_analysis(
+        self, text: str, feature: str | None = None, components: str | None = None
+    ) -> Any:
         try:
             version = await conversations.record_analysis(
-                self._pool, self._conversation, text, feature
+                self._pool,
+                self._conversation,
+                text,
+                feature,
+                [each.strip() for each in components.split(",") if each.strip()]
+                if components
+                else None,
             )
         except (conversations.NotThisConversation, ValueError) as no:
             raise Refused(str(no)) from no

@@ -614,6 +614,37 @@ relay ingest answer QUESTION --defer
 
 Ingest's questions are listed by `relay ingest questions`. They are not in `relay inbox`.
 
+### The theory, and whether a component is ready
+
+```console
+relay ingest publish               # build a theory of the project from the run, and accept it if it may be
+relay ingest handoff-check         # look at what maintenance work needs; changes nothing
+relay ingest readiness [--component billing]
+relay ingest answer QUESTION --text "Known, and tolerable." --accept-limitation
+```
+
+- **A theory is a version of what Relay holds of the project,** from one run: its claims with their citations, its behaviours, its questions and your decisions, what reviewers said, what the project's commands did, and readiness as it was assessed. A version never changes. `relay ingest publish` with nothing changed gives you the same version again.
+- **It is published even when partial.** What is missing is in it, under "not known". It says that nothing in it was observed by running a behaviour, and that a reviewer's acceptance verifies nothing.
+- **It becomes the project's accepted theory only where** the run is of the project's trunk, the remote's trunk is at the run's commit when Relay looks, and nothing it was built from changed meanwhile. Otherwise it is kept as what it was (not of the trunk, trunk not established, superseded, failed), the reasons are printed, the accepted theory stays as it was, and the command exits `8`.
+- **Two files are written** in `.relay/knowledge/`: `theory.json` and `overview.md`, always of the version that is accepted now. If you have edited one, yours is kept and Relay says so.
+- **Readiness is by component,** a top-level directory or one a behaviour was declared for. There is no grade for the repository. Each level is a list of gates, and each gate says whether it holds, what it rests on, and why not.
+  - **discovered:** the run listed it whole, and an interface, a dependency and a behaviour's outcome are recorded with citations that support them, into source or a test.
+  - **verified:** discovered, and a command run in it has two executions that qualify and agree (a baseline), its latest execution still qualifies, the lines its outcomes cite were in what that command was run against, and nothing of it is in dispute or for investigation. An execution qualifies if it exited, its output is complete, its runner's report was read, and at least one test ran that was not skipped.
+  - **maintenance ready:** verified, a handoff check established the workspace, the worker route and the gates, an integration by this installation was acknowledged by the trunk's remote, and no question holds it up.
+- **A baseline that fails the same way each time** makes a question for you. Answering it with `--accept-limitation` accepts that failure, as shown, as a known limitation. Any other answer leaves the component not verified. A different failure is another question.
+- **No ingested project is maintenance ready before its first feature has been integrated through Relay.** The handoff check commits nothing and pushes nothing, so it cannot show that this installation may push to the trunk. Only an acknowledged push does.
+- **An assessment says when it was made.** `relay ingest readiness` prints it as assessed, and then whether it still applies now: the trunk is still at its commit, its handoff check is in time (a day) and is the latest, the configuration is unchanged, the worker route is there. Each is yes, no or not known.
+
+### What the Interpreter is given of it
+
+In `relay session`, the Interpreter is given the accepted theory: a summary when a session starts afresh, and the rest in pages when it asks (`understanding`), a component at a time: readiness, what holds it up, claims with their citations, behaviours, the baseline.
+
+- **Everything it is given is held to the approval for `claude`, as it is at that moment** (`relay ingest allow claude`). A claim is given only if every file it cites, and every file its author was given, may be given now. With no approval in force, it is given the version and nothing else. What is left out is counted, with the reason.
+- **Your words and a reviewer's are not given:** a question is its identity, what it is about and its state. A claim a person handed in is given as its identity. You can tell the Interpreter the rest yourself.
+- **A turn reads one version.** A theory accepted while a turn is under way is read by the next turn.
+- **An analysis or a note records what its conversation had been given.** A feature started with `--analysis N` keeps that record, and says which version its problem was written from and whether a newer one is accepted.
+- **If the approval is narrowed afterwards,** the provider's session is not continued. A new one is briefed from Relay's record, and an analysis, a note, a feature's problem or an earlier reply that drew on what may no longer be given appears as its identity, marked withheld. The feature's own work is untouched: its workers are given the problem you approved. What a provider was already given stays with that provider.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -632,8 +663,11 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest verify [propose \| export \| allow \| disallow \| run \| show \| recover]` | Propose, grant, run and read a command of the project's, in the sandbox |
 | `relay ingest review [round \| retry \| respond \| escalate]`, `relay ingest reviews` | A counterpart's review of claims, in rounds |
 | `relay ingest questions [derive]`, `relay ingest ask`, `relay ingest answer` | Questions for the Product Owner, and their decisions |
+| `relay ingest publish [--run RUN]` | Build a theory from a run, and accept it if it may be |
+| `relay ingest readiness [--component C]` | Readiness by component, as assessed, and whether that still applies |
+| `relay ingest handoff-check [--run RUN]` | What maintenance work needs, looked at and recorded. Changes nothing |
 
-Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit.
+Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit; `8` a theory was built and not accepted.
 
 ## When something stops
 
@@ -680,5 +714,5 @@ Every command that decides or sets something prints `request <id>` before it ask
 - **Python projects only have been tried.** The container image and the test commands are whatever the agents and you agree, but nothing else has been exercised.
 - **Models and spending caps cannot be changed from the command line.** Each role uses `claude-sonnet-5-5` with a cap of two US dollars a call unless the installation's settings say otherwise, and there is no command yet to change those settings. `relay session --model` does choose the session's model.
 - **No API.** The dashboard shows and decides nothing; everything is done from the command line.
-- **Ingest takes an inventory, records claims, and can ask a model about the architecture, a call at a time.** It has not been run against a real provider. It does not yet run a test, or say whether a codebase is ready to be worked on. There is no way to import a backlog.
+- **Ingest takes an inventory, records claims, and can ask a model about the architecture, a call at a time.** It has not been run against a real provider. It runs the project's own tests in a sandbox and assesses readiness by component, by rule. It does not refresh a theory when the code changes. There is no way to import a backlog.
 - **Not reviewed to completion.** The design and each step were reviewed by a second model in up to three rounds. No step was accepted outright, and the fixes made after each last round have not been reviewed. `docs/consensus/` has the whole exchange and every reservation.

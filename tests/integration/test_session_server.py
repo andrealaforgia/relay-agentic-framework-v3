@@ -85,7 +85,7 @@ async def test_the_server_offers_exactly_its_tools_and_nothing_that_decides(
 
     assert [each["name"] for each in listed] == [
         "status", "inbox", "show", "roadmap", "ledger", "costs", "context", "prepare",
-        "record_analysis", "note_question", "note_answered",
+        "record_analysis", "understanding", "note_question", "note_answered",
     ]  # fmt: skip
     for each in listed:
         assert each["description"]
@@ -98,7 +98,7 @@ async def test_the_server_offers_exactly_its_tools_and_nothing_that_decides(
     for absent in ("approve", "confirm", "answer", "passphrase", "doctor", "policy", "Bash"):
         reply = await session.ask("tools/call", name=absent, arguments={})
         assert reply["error"]["code"] == -32602 and "there is no tool" in reply["error"]["message"]
-    assert len(TOOLS) == 11
+    assert len(TOOLS) == 12
 
 
 async def test_the_server_speaks_the_protocol_and_no_more(session: Session) -> None:

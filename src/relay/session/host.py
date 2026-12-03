@@ -402,6 +402,10 @@ async def _turn(
         # Nothing was recorded and nothing called: said as a turn that did not start.
         return Ran("not_started", str(refused))
     theirs = await conversations.provider_session_of(pool, conversation)
+    if theirs is not None and await conversations.withheld_from(pool, conversation) is not None:
+        # The provider's session holds what may not be given now. It is not continued:
+        # a new one is briefed from the record, under the approval as it is (I-7-R2.6).
+        theirs = None
     continued, new = theirs is not None, uuid.uuid4()
     ran: Ran | None = None
     lost: Exception | None = None
@@ -428,7 +432,7 @@ async def _turn(
             continued, ran = False, None
     if ran is None:
         briefing = from_the_record(
-            await conversations.context(pool, project_id),
+            await conversations.context(pool, project_id, conversation),
             await conversations.turns_before(pool, conversation, made.number),
             said,
         )

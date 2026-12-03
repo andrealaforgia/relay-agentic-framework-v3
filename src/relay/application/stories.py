@@ -220,6 +220,15 @@ class Stories:
             await _open_feature_in(
                 connection, action.principal, project_id, feature_id, action.payload["problem"]
             )
+            if "analysis" in action.payload:
+                # The feature keeps what its problem was written from: the theory its
+                # analysis's conversation had been supplied, as recorded then (I-7.8).
+                await connection.execute(
+                    "UPDATE features SET drew_on = (SELECT drew_on FROM analyses WHERE "
+                    "project_id = %s AND version::text = %s) WHERE project_id = %s "
+                    "AND feature_id = %s",
+                    (project_id, action.payload["analysis"], project_id, feature_id),
+                )
             receipt = Receipt("effective", f"started {feature_id}")
             await _record(connection, action, receipt)
         return receipt
