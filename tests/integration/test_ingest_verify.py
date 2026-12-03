@@ -1,0 +1,593 @@
+"""Ingest, slice I-5: a safe test baseline. Commands are proposed, granted, and run on the
+local engine against an export of the run's commit. Nothing here calls a model, and every
+execution is in a container with no network (D-20)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from psycopg_pool import AsyncConnectionPool
+
+from relay.ingest import runs, sandbox, verify
+from relay.persistence.ledger import read_events
+from tests.ingest_repository import run
+from tests.integration.person import with_no_terminal
+from tests.integration.test_ingest import count, register
+
+BY = "operator:test"
+SECRET = "zq-known-value-7d1c9e55b0aa"
+PASSING = (
+    "import unittest\nfrom calc import add\n\n\nclass Adds(unittest.TestCase):\n"
+    "    def test_small(self):\n        self.assertEqual(add(1, 2), 3)\n\n"
+    "    def test_nought(self):\n        self.assertEqual(add(0, 0), 0)\n"
+)
+FAILING = (
+    "import unittest\n\n\nclass Broken(unittest.TestCase):\n"
+    "    def test_it(self):\n        self.assertEqual(1, 2)\n\n"
+    "    def test_other(self):\n        self.assertTrue(True)\n"
+)
+NEEDING = "import unittest\nimport a_package_nobody_installed\n"
+
+
+def make(tmp_path: Path) -> Path:
+    root = tmp_path / "shop"
+    for directory in ("calc/tests", "broken/tests", "needs/tests", "deploy", "web"):
+        (root / directory).mkdir(parents=True)
+    (root / "calc" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (root / "calc" / "tests" / "test_calc.py").write_text(PASSING)
+    (root / "broken" / "tests" / "test_it.py").write_text(FAILING)
+    (root / "needs" / "tests" / "test_needs.py").write_text(NEEDING)
+    (root / "deploy" / "server.pem").write_text("-----BEGIN KEY-----\nnot a key\n")
+    (root / "web" / "package.json").write_text(
+        '{\n  "scripts": {\n    "test": "jest"\n  },\n  "devDependencies": {"jest": "1"}\n}\n'
+    )
+    (root / "notes.txt").write_text("top-level notes\n")
+    (root / "tool.sh").write_text("#!/bin/sh\necho tool\n")
+    (root / "tool.sh").chmod(0o755)
+    os.symlink("calc/calc.py", root / "inside")
+    os.symlink("/etc/passwd", root / "outside")
+    run(tmp_path, "init", "-q", "-b", "main", str(root))
+    run(root, "add", "-A")
+    run(root, "commit", "-q", "-m", "first")
+    return root.resolve()
+
+
+@pytest.fixture
+async def shop(database: AsyncConnectionPool, tmp_path: Path) -> Path:
+    root = make(tmp_path)
+    await register(database, "shop", root)
+    return root
+
+
+class World:
+    def __init__(
+        self, database: AsyncConnectionPool, root: Path, identity: str, image: str, tmp_path: Path
+    ) -> None:
+        self.database, self.root, self.identity, self.image = database, root, identity, image
+        self.workspaces = tmp_path / "workspaces"
+        self.engine = sandbox.Engine()
+
+    async def found(self) -> dict[str, Any]:
+        found = await runs.read(self.database, self.identity)
+        assert found is not None
+        return found
+
+    async def export(self) -> verify.Export:
+        return await asyncio.to_thread(verify.export_of, await self.found())
+
+    async def proposed(self, argv: list[str], directory: str = ".") -> dict[str, Any]:
+        async with self.database.connection() as connection, connection.transaction():
+            row, _ = await verify.propose_in(
+                connection, await self.found(), await self.export(), argv, directory, BY
+            )
+        return row
+
+    async def granted(
+        self, proposal: dict[str, Any], *, timeout: int = 30, uses: int = 3
+    ) -> dict[str, Any]:
+        export = await self.export()
+        async with self.database.connection() as connection, connection.transaction():
+            return await verify.allow(
+                connection, proposal, timeout=timeout, uses=uses, days=1,
+                export_identity=export.identity, image=self.image, by="product-owner",
+            )  # fmt: skip
+
+    async def run(self, proposal: dict[str, Any], **more: Any) -> dict[str, Any]:
+        return await sandbox.execute(
+            self.database, self.engine, project="shop", proposal=str(proposal["proposal_id"]),
+            workspaces=self.workspaces, image=self.image, **more,
+        )  # fmt: skip
+
+    async def containers(self) -> list[str]:
+        """The containers of this world's executions that the engine still has."""
+        async with self.database.connection() as connection:
+            rows = await (
+                await connection.execute(
+                    "SELECT timer_container, subject_container FROM ingest_verifications"
+                )
+            ).fetchall()
+        mine = {name for each in rows for name in each.values()}
+        said = subprocess.run(  # noqa: ASYNC221
+            ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter", "name=relay-verify"],
+            capture_output=True, text=True, check=True,
+        )  # fmt: skip
+        return sorted(mine & set(said.stdout.split()))
+
+    def exports(self) -> list[str]:
+        at = self.workspaces / "ingest-verify"
+        return sorted(each.name for each in at.iterdir()) if at.exists() else []
+
+
+@pytest.fixture
+async def world(
+    database: AsyncConnectionPool,
+    shop: Path,
+    shell: dict[str, str],
+    runner_image: str,
+    tmp_path: Path,
+) -> World:
+    made = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)
+    return World(database, shop, made["run"], runner_image, tmp_path)
+
+
+def tree_of(root: Path) -> dict[str, str]:
+    return {
+        each.relative_to(root).as_posix(): hashlib.sha256(each.read_bytes()).hexdigest()
+        for each in sorted(root.rglob("*"))
+        if each.is_file() and not each.is_symlink() and ".relay" not in each.parts
+    }
+
+
+async def test_what_is_proposed_and_what_a_command_would_be_given(world: World) -> None:
+    """I-5.1, I-5.2: proposals come from committed manifests that are in the export; the
+    export leaves out what is sensitive and what leads outside, and says so."""
+    export = await world.export()
+    assert "deploy/server.pem" not in export.paths() and "outside" not in export.paths()
+    left = dict(export.left_out)
+    assert left["deploy/server.pem"] == verify.SENSITIVE and left["outside"] == verify.LINK
+    inside = next(each for each in export.files if each.path == "inside")
+    assert inside.link_target == "calc/calc.py"
+    assert next(each for each in export.files if each.path == "tool.sh").mode == "100755"
+    found, notes = verify.detect(await world.found(), export)
+    by_directory = {each["directory"]: each for each in found}
+    assert by_directory["calc"]["argv"] == ["python", "-m", "unittest", "discover", "-s", "tests"]
+    assert by_directory["calc"]["cited"]["path"] == "calc/tests/test_calc.py"
+    assert by_directory["web"]["argv"] == ["npm", "test"] and by_directory["web"]["cited"][
+        "lines"
+    ] == [3, 3]
+    assert "devDependencies" in by_directory["web"]["needs"]["recognised"][0]
+    assert by_directory["web"]["needs"]["otherwise"] == "not known" and notes == []
+    assert export.identity == (await world.export()).identity
+
+    # A person's proposal: an argv, in a directory of the export; once.
+    first = await world.proposed(["python", "-m", "unittest", "discover", "-s", "tests"], "calc")
+    again = await world.proposed(["python", "-m", "unittest", "discover", "-s", "tests"], "calc/")
+    assert (
+        first["proposal_id"] == again["proposal_id"]
+        and await count(world.database, "ingest_verify_proposals") == 1
+    )
+    for argv, directory in (
+        ("python -m unittest", "."),
+        ([], "."),
+        (["x"], "../out"),
+        (["x"], "nowhere"),
+        (["x\x00"], "."),
+    ):
+        with pytest.raises(runs.Refused):
+            await world.proposed(argv, directory)  # type: ignore[arg-type]
+    text = verify.preview(await world.found(), first, export)
+    assert "1 that matches the sensitive-file rules" in text and "deploy/server.pem" in text
+    assert "it can print any of them" in text
+
+
+async def test_a_dirty_manifest_and_a_sensitive_one_give_no_proposal(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-5.1, I-5-R2.2: detection reads the commit, by the export's own eligibility."""
+    (shop / "calc" / "package.json").write_text(
+        '{"scripts": {"test": "added and never committed"}}'
+    )
+    (shop / ".relay").mkdir(exist_ok=True)
+    (shop / ".relay" / "sensitive-files").write_text("web/package.json\n")
+    made = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--include-dirty"], shell, shop).out
+    )
+    found = await runs.read(database, made["run"])
+    assert found is not None
+    export = verify.export_of(found)
+    proposals, notes = verify.detect(found, export)
+    assert not any(each["argv"] == ["npm", "test"] for each in proposals)
+    assert dict(export.left_out)["calc/package.json"] == verify.NOT_COMMITTED
+    assert any("web/package.json is a manifest, and gave no proposal" in each for each in notes)
+    capped = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--max-files", "2"], shell, shop).out
+    )
+    of_capped = await runs.read(database, capped["run"])
+    assert of_capped is not None
+    partial = verify.export_of(of_capped)
+    assert partial.not_listed and "how many is not known" in verify.preview(
+        of_capped, {"argv": ["x"], "directory": "."}, partial
+    )
+
+
+async def test_a_granted_command_runs_against_the_commit_and_the_record_says_how(
+    world: World,
+) -> None:
+    """I-5.3 to I-5.8: a passing suite, a failing one, one that needs what is not there,
+    and the first again. The checkout is untouched, and nothing is left behind."""
+    before = tree_of(world.root)
+    passing = await world.proposed(["python", "-m", "unittest", "discover", "-s", "tests"], "calc")
+    failing = await world.proposed(
+        ["python", "-m", "unittest", "discover", "-s", "tests"], "broken"
+    )
+    needing = await world.proposed(["python", "-m", "unittest", "discover", "-s", "tests"], "needs")
+    with pytest.raises(sandbox.NotGranted):
+        await world.run(passing)
+    for each in (passing, failing, needing):
+        await world.granted(each)
+
+    first = await world.run(passing)
+    assert (first["outcome"], first["exit_code"], first["launched"]) == ("passed", 0, True), first[
+        "reason"
+    ]
+    assert first["runner_report"] == {
+        "by": "unittest's own summary", "counts": {"ran": 2, "failures": 0, "errors": 0, "skipped": 0},
+    }  # fmt: skip
+    policy = first["enforced_policy"]
+    assert (policy["network"], policy["read_only_root"], policy["user"]) == (
+        "none",
+        True,
+        "65534:65534",
+    )
+    assert policy["mounts"] == [
+        {"source": policy["mounts"][0]["source"], "at": "/subject", "writable": False}
+    ]
+    assert policy["working_directory"] == "/subject/calc" and policy["engine_log"] == "none"
+    assert first["stderr"]["capture"] == "complete" and "Ran 2 tests" in first["stderr"]["text"]
+    assert (
+        first["stderr"]["sha256_of_bytes_received"] and first["tool_versions"] == "not established"
+    )
+    assert first["observed_behaviour"].startswith("none") and first["argv"] == passing["argv"]
+    assert 0 < first["seconds_it_had"] < 30
+
+    second = await world.run(failing)
+    assert second["outcome"] == "tests failed, by the runner's report" and second["exit_code"] == 1
+    assert second["runner_report"]["counts"] == {"ran": 2, "failures": 1, "errors": 0, "skipped": 0}
+    third = await world.run(needing)
+    assert third["outcome"] == "tests failed, by the runner's report"
+    assert third["runner_report"]["counts"]["errors"] == 1
+    [sign] = third["signs_of_the_sandbox"]
+    assert (
+        sign["rule"].startswith("a module, package or program is not installed")
+        and "a_package_nobody_installed" in sign["line"]
+    )
+    again = await world.run(passing)
+    assert again["outcome"] == "passed" and again["execution"] != first["execution"]
+
+    async with world.database.connection() as connection:
+        listed = await verify.listing(connection, uuid.UUID(world.identity))
+    of_passing = next(
+        each for each in listed["commands"] if each["command"] == str(passing["proposal_id"])
+    )
+    assert of_passing["across_executions"] == "consistent" and of_passing["grant"]["used"] == 2
+    assert of_passing["comparisons"] == [{
+        "executions": [first["execution"], again["execution"]], "exits": "the same",
+        "counts": "the same", "label": "consistent",
+    }]  # fmt: skip
+    assert tree_of(world.root) == before
+    assert await world.containers() == [] and world.exports() == []
+    events = [each.event_type for each in await read_events(world.database, "shop")]
+    assert (
+        events.count("ingest.verification.requested")
+        == events.count("ingest.verification.completed")
+        == 4
+    )
+
+
+async def test_a_command_that_needs_the_network_runs_without_it(world: World) -> None:
+    """AC-04: the limitation is recorded from the engine's account of the container,
+    whatever the command printed. Failure condition 7 is not claimed: nothing trusted
+    saw the attempt."""
+    loud = await world.proposed(
+        [
+            "python",
+            "-c",
+            "import urllib.request; urllib.request.urlopen('http://example.com', timeout=5)",
+        ]
+    )
+    quiet = await world.proposed(
+        [
+            "python",
+            "-c",
+            "import socket\ntry:\n    socket.create_connection(('1.1.1.1', 80), 3)\nexcept OSError:\n    pass\n",
+        ]
+    )
+    writing = await world.proposed(["python", "-c", "open('made-by-the-subject', 'w').write('x')"])
+    for each in (loud, quiet, writing):
+        await world.granted(each)
+    said = await world.run(loud)
+    assert (
+        said["outcome"] == "failed, with signs of the sandbox"
+        and said["enforced_policy"]["network"] == "none"
+    )
+    assert said["signs_of_the_sandbox"][0]["rule"].startswith("the network could not be reached")
+    silent = await world.run(quiet)
+    # It printed nothing and exited zero. That it had no network is still on record.
+    assert (silent["outcome"], silent["signs_of_the_sandbox"]) == ("passed", [])
+    assert silent["enforced_policy"]["network"] == "none"
+    wrote = await world.run(writing)
+    assert wrote["outcome"] == "failed, with signs of the sandbox"
+    assert wrote["signs_of_the_sandbox"][0]["rule"].startswith("a write was refused")
+    assert not (world.root / "made-by-the-subject").exists()
+
+
+class Killed(BaseException):
+    pass
+
+
+def dying_at(point: str) -> Any:
+    async def hold(reached: str) -> None:
+        if reached == point:
+            raise Killed
+
+    return hold
+
+
+def a_process_that_is_gone() -> sandbox.Owner:
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    return sandbox.Owner(sandbox.HOST, gone.pid, "Thu Jan  1 00:00:00 1970")
+
+
+async def test_the_time_limit_holds_whatever_the_command_does_and_whoever_is_alive(
+    world: World,
+) -> None:
+    """I-5-R3.1, I-5-R3.2, I-5-R3.5: a command that attacks its timer and waits is ended
+    with it; with the caller gone, the same; a caller held past the timer starts
+    nothing; and an ordinary exit 124 is an exit."""
+    stubborn = await world.proposed([
+        "python", "-c",
+        ("import os, signal, time\n"
+        "for each in (signal.SIGKILL, signal.SIGTERM, signal.SIGSTOP):\n"
+        "    try:\n        os.kill(1, each)\n    except OSError as refused:\n        print('refused', each, flush=True)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(600)\n"),
+    ])  # fmt: skip
+    ordinary = await world.proposed(["python", "-c", "raise SystemExit(124)"])
+    await world.granted(stubborn, timeout=6, uses=5)
+    await world.granted(ordinary)
+
+    ended = await world.run(stubborn)
+    assert (ended["outcome"], ended["ended"]) == ("stopped at its deadline", "its time ran out"), (
+        ended
+    )
+    assert ended["exit_code"] is None and 4 < ended["seconds_it_had"] <= 6.5
+    # Nothing is kept of a stream that did not end, though what was read is counted.
+    assert ended["stdout"]["capture"] == "cut_off" and ended["stdout"]["text"] is None
+    assert ended["stdout"]["bytes_received"] > 0 and ended["runner_report"] == "not established"
+
+    plain = await world.run(ordinary)
+    assert (plain["outcome"], plain["ended"], plain["exit_code"]) == ("failed", "exited", 124)
+
+    # The caller dies once it has started the subject. Nothing of Relay's is left.
+    gone = a_process_that_is_gone()
+    started = asyncio.get_running_loop().time()
+
+    class DiesAttached(sandbox.Engine):
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            assert (await self.start(name)) is None
+            raise Killed
+
+    world.engine = DiesAttached()
+    with pytest.raises(Killed):
+        await world.run(stubborn, owner=gone)
+    world.engine = sandbox.Engine()
+    [subject] = [each for each in await world.containers() if "timer" not in each]
+    while (await world.engine.inspect(subject) or {}).get("State", {}).get("Status") == "running":
+        assert asyncio.get_running_loop().time() - started < 20, "the subject outlived its timer"
+        await asyncio.sleep(0.5)
+    # Recovery records what the engine holds, then removes it. Once.
+    # While the engine cannot be asked, nothing is concluded of it and nothing is run.
+    with pytest.raises(runs.Refused, match="could not be asked"):
+        await sandbox.execute(
+            world.database, NoRecovery(), project="shop", proposal=str(stubborn["proposal_id"]),
+            workspaces=world.workspaces, image=world.image,
+        )  # fmt: skip
+    done = await sandbox.recover(world.database, world.engine, "shop")
+    assert len(done["settled"]) == 1
+    settled = await sandbox.shown(world.database, done["settled"][0])
+    assert (settled["outcome"], settled["ended"]) == ("stopped at its deadline", "its time ran out")
+    assert settled["stdout"]["capture"] == "none" and "its caller was gone" in settled["reason"]
+    assert (await sandbox.recover(world.database, world.engine, "shop"))["settled"] == []
+    assert await world.containers() == [] and world.exports() == []
+
+    # A caller held after everything is created, until the timer has ended.
+    async def held(point: str) -> None:
+        if point == "timer_started":
+            await asyncio.sleep(8)
+
+    late = await world.run(stubborn, hold=held)
+    assert (late["outcome"], late["launched"]) == ("did not start", False), late
+    assert "its timer had ended" in late["reason"]
+    events = [each.event_type for each in await read_events(world.database, "shop")]
+    assert events.count("ingest.verification.completed") == 4
+    assert await world.containers() == [] and world.exports() == []
+
+
+class NoRecovery(sandbox.Engine):
+    """An engine that cannot be asked: recovery concludes nothing from it."""
+
+    async def identity(self) -> str | None:
+        return None
+
+    async def inspect(self, name: str) -> dict[str, Any] | None:
+        raise sandbox.EngineUnreachable("not there")
+
+
+async def test_nothing_starts_unless_the_engine_created_what_was_granted(world: World) -> None:
+    """I-5-R2.1: network and root as required, and the mount writable. Zero starts."""
+    command = await world.proposed(["python", "-c", "print('ran')"])
+    await world.granted(command)
+    starts: list[str] = []
+
+    class Tampered(sandbox.Engine):
+        async def inspect(self, name: str) -> dict[str, Any] | None:
+            found = await super().inspect(name)
+            if found is not None and "timer" not in name:
+                for mount in found["Mounts"]:
+                    mount["RW"] = True
+                found["Config"]["User"] = "0:0"
+            return found
+
+        async def start(self, name: str) -> str | None:
+            starts.append(name)
+            return await super().start(name)
+
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            starts.append(name)
+            return await super().attach(name, wait)
+
+    world.engine = Tampered()
+    refused = await world.run(command)
+    assert refused["outcome"] == "did not start" and starts == []
+    assert "what is mounted" in refused["reason"] and "the user" in refused["reason"]
+    assert await world.containers() == [] and world.exports() == []
+    world.engine = sandbox.Engine()
+    assert (await world.run(command))["outcome"] == "passed"
+
+
+async def test_a_grant_is_checked_again_at_admission_and_staging_has_an_owner(world: World) -> None:
+    """I-5-R2.3, I-5-R3.3: withdrawal after staging; death during staging; an owner that
+    can still act; another host."""
+    command = await world.proposed(["python", "-c", "print('ran')"])
+    await world.granted(command, uses=2)
+
+    async def withdrawn(point: str) -> None:
+        if point == "staged":
+            async with world.database.connection() as connection, connection.transaction():
+                assert await verify.disallow(connection, command, "product-owner") is not None
+
+    refused = await world.run(command, hold=withdrawn)
+    assert refused["outcome"] == "did not start" and "withdrawn" in refused["reason"]
+    assert await world.containers() == [] and world.exports() == []
+    async with world.database.connection() as connection:
+        grant = await verify.grant_of(connection, command["proposal_id"])
+    assert grant is not None and grant["used"] == 0 and not grant["in_force"]
+    events = [each.event_type for each in await read_events(world.database, "shop")]
+    assert "ingest.verification.requested" not in events
+
+    await world.granted(command, uses=2)
+    # Its caller is alive, with no session: recovery leaves it alone, and nothing new
+    # is reserved for the run.
+    with pytest.raises(Killed):
+        await world.run(command, hold=dying_at("staging"))
+    assert len(world.exports()) == 1
+    left = await sandbox.recover(world.database, world.engine, "shop")
+    assert (left["settled"], len(left["live"])) == ([], 1)
+    with pytest.raises(sandbox.Unfinished):
+        await world.run(command)
+    async with world.database.connection() as connection:
+        # As if it had been reserved on another host: nothing is concluded from here.
+        await connection.execute(
+            "UPDATE ingest_verifications SET owner_host = 'another-host' WHERE state <> 'ended'"
+        )
+    elsewhere = await sandbox.recover(world.database, world.engine, "shop")
+    assert (elsewhere["settled"], len(elsewhere["owed"])) == ([], 1) and len(world.exports()) == 1
+    gone = a_process_that_is_gone()
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_verifications SET owner_host = %s, owner_pid = %s, owner_started = %s WHERE state <> 'ended'",
+            (gone.host, gone.pid, gone.started),
+        )
+    # The engine cannot be asked: still nothing concluded.
+    assert len((await sandbox.recover(world.database, NoRecovery(), "shop"))["owed"]) == 1
+    settled = await sandbox.recover(world.database, world.engine, "shop")
+    assert len(settled["settled"]) == 1
+    said = await sandbox.shown(world.database, settled["settled"][0])
+    assert said["outcome"] == "did not start" and world.exports() == []
+    async with world.database.connection() as connection:
+        grant = await verify.grant_of(connection, command["proposal_id"])
+    assert grant is not None and grant["used"] == 0
+    assert (await world.run(command))["outcome"] == "passed"
+
+
+def test_what_is_kept_of_a_stream_and_what_two_executions_are_called() -> None:
+    """I-5-R2.6, I-5-R2.7, I-5-R3.4, I-5-R3.6."""
+    secrets = (SECRET,)
+
+    def stream(data: bytes, total: int | None = None) -> sandbox.Stream:
+        return sandbox.Stream(data[: sandbox.HELD], total or len(data), "d", True)
+
+    # A hundred bytes in, halfway through a known value, and the stream did not end.
+    cut = sandbox.kept_of(stream(b"x" * 90 + SECRET[:10].encode()), "interrupted", secrets)
+    assert (
+        cut["text"] is None and cut["bytes_received"] == 100 and "did not end" in cut["text_note"]
+    )
+    assert sandbox.kept_of(stream(b"ok\n"), "cut_off", secrets)["text"] is None
+    # The whole of what is held is redacted before anything is cut: at the head's end,
+    # at the tail's start, and nowhere is part of the value kept.
+    line = b"a line of ordinary output\n"
+    for before in (sandbox.KEPT_HEAD - 5, sandbox.KEPT_HEAD + sandbox.KEPT_TAIL + 1000):
+        filler = line * (before // len(line))
+        whole = filler + SECRET.encode() + b"\n" + line * 12000
+        kept = sandbox.kept_of(stream(whole), "complete", secrets)
+        assert (
+            SECRET not in kept["text"]
+            and SECRET[:8] not in kept["text"]
+            and SECRET[-8:] not in kept["text"]
+        )
+    long = line * 9000 + SECRET.encode() + b"\n" + line * 200000
+    truncated = sandbox.kept_of(stream(long), "truncated", secrets)
+    assert truncated["bytes_received"] == len(long) and SECRET[:8] not in truncated["text"]
+    assert len(truncated["text"]) <= sandbox.KEPT_HEAD and truncated["text"].endswith("\n")
+    whole = sandbox.kept_of(stream(b"Ran 0 tests in 0.000s\n\nOK\n"), "complete", secrets)
+    report, _ = verify.interpret(None, whole)
+    assert report == {
+        "by": "unittest's own summary",
+        "counts": {"ran": 0, "failures": 0, "errors": 0, "skipped": 0},
+    }
+    # A report is not taken from a stream that did not end: not established, not zero.
+    assert verify.interpret(None, {**whole, "capture": "interrupted"})[0] is None
+    pytest_said = sandbox.kept_of(
+        stream(b"...\n===== 1 failed, 12 passed, 2 skipped in 0.31s =====\n"), "complete", ()
+    )
+    assert verify.interpret(pytest_said, None)[0] == {
+        "by": "pytest's own summary", "counts": {"passed": 12, "failed": 1, "error": 0, "skipped": 2, "ran": 13},
+    }  # fmt: skip
+
+    def shown(code: int, ran: int | None, **more: Any) -> dict[str, Any]:
+        return {"execution": str(code) + str(ran), "proposal": "p", "export": "e", "image": "i",
+                "timeout_seconds": 30, "ended": "exited", "exit_code": code,
+                "enforced_policy": {"image": "sha"},
+                "runner_report": "not established" if ran is None else {"counts": {"ran": ran}}, **more}  # fmt: skip
+
+    assert verify.compared(shown(0, 0), shown(0, 12)) == {
+        "executions": ["00", "012"], "exits": "the same", "counts": "differ", "label": "inconsistent",
+    }  # fmt: skip
+    mixed = verify.compared(shown(0, 3), shown(1, None))
+    assert mixed is not None and (mixed["exits"], mixed["counts"], mixed["label"]) == (
+        "differ",
+        "could not be compared",
+        "inconsistent",
+    )
+    unknown = verify.compared(shown(0, 3), shown(0, None))
+    assert unknown is not None and unknown["label"] == "not comparable"
+    assert verify.compared(shown(0, 3), shown(0, 3))["label"] == "consistent"  # type: ignore[index]
+    # Another limit of time, or one stopped at its deadline, is not compared at all.
+    assert verify.compared(shown(0, 3), shown(0, 3, timeout_seconds=5)) is None
+    assert verify.compared(shown(0, 3), shown(0, 3, ended="its time ran out")) is None
+    row = {"state": "ended", "ended_as": "exited", "cleanup_owed": False, "diagnostics": [],
+           "facts": {"subject": {"exit_code": 0}}, "report": {"counts": {"ran": 0}},
+           "stdout": {"capture": "complete"}, "stderr": {"capture": "complete"}}  # fmt: skip
+    assert verify.label_of(row) == "passed, and ran no tests"
+    assert (
+        verify.label_of({**row, "stderr": {"capture": "interrupted"}, "report": None})
+        == "passed, output incomplete"
+    )

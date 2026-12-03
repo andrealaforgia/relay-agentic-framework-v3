@@ -109,6 +109,7 @@ SHIPPED = {
     "0061_ingest_call_provider_end.sql": "d8454d6c9e1463dc4ac08e00f6e800dcb9bb34a1fd75d6e123ba2fd3e5b86c6f",
     "0062_ingest_behaviours.sql": "b723a7ed8a7d53109e805f4de3ce9ecbea067b3fc7f17884c5e8df09111c9202",
     "0063_ingest_claims_rendered_anew.sql": "498066b7be78a0536da36eaee7c7d76999e9b114e46676d359ec4d1c97cb20cc",
+    "0064_ingest_verification.sql": "1cbf34c40e46ee0545a1f2f6931dc4dc3a55cde3f335914bcc000f3ae038ebdb",
 }
 
 
