@@ -557,7 +557,7 @@ The outcome shown is derived from those: `passed`; `passed, and ran no tests`; `
 
 **No behaviour becomes observed by this.** An execution is a record that a command exited as it did, in that image, at that commit, with no network.
 
-`relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. If a command's caller died, `relay ingest verify recover` records what the engine holds of it and removes what was left; `relay doctor` reports such executions and repairs nothing.
+`relay ingest verify run` exits `0` where the command ran to an exit, whatever it showed, `3` where there is no grant in force, and `4` where it did not start, was stopped, or its end is not known. The end of an execution is recorded before its containers and its export are removed. If a command's caller died, or something could not be removed, `relay ingest verify recover` records what the engine holds, removes what was left, and says cleanup is owed until it is gone; `relay doctor` reports such executions and repairs nothing.
 
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 

@@ -25,7 +25,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.ingest import claims, git, package
+from relay.ingest import claims, git, inventory, package
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection
 from relay.persistence.ledger import append_event
@@ -45,6 +45,10 @@ LONGEST_DAYS = 30
 SENSITIVE = "matches the sensitive-file rules"
 SUBMODULE = "is a submodule, whose content is not in this repository"
 NOT_READ = "was not read by the inventory"
+EXCLUDED = "was excluded by the inventory"
+# The states of an inventory row whose path may be exported, if nothing else forbids
+# it. A file deleted in the working tree is still of the commit (I-5-B1.1).
+MAY_EXPORT = ("classified", "metadata only", "absent")
 NOT_COMMITTED = "is not in the commit: only committed content is run"
 LINK = "is a link that does not lead to an exported file of this checkout"
 UNAVAILABLE = "has content that is not in the repository's store"
@@ -128,10 +132,13 @@ def export_of(run: dict[str, Any]) -> Export:
     )
     candidates: dict[str, Exported] = {}
     links: dict[str, Exported] = {}
+    # The rules the run was made with, asked of every path directly: whatever else its
+    # row came to say, as where the file was deleted in the working tree (I-5-B1.1).
+    rules = tuple(run["configuration"].get("sensitive") or inventory.SENSITIVE)
     for row in sorted(run["rows"], key=lambda each: os.fsencode(each["path"])):
         path, reason = row["path"], row["reason"] or ""
         why = None
-        if "sensitive-file rules" in reason:
+        if "sensitive-file rules" in reason or inventory.is_sensitive(path, rules):
             why = SENSITIVE
         elif row["kind"] == "submodule":
             why = SUBMODULE
@@ -141,8 +148,8 @@ def export_of(run: dict[str, Any]) -> Export:
             why = SUBMODULE
         elif tree[path][3] is None:
             why = UNAVAILABLE
-        elif row["state"] in ("unexamined", "omitted") and row["kind"] != "symlink":
-            why = NOT_READ
+        elif row["state"] not in MAY_EXPORT and row["kind"] != "symlink":
+            why = NOT_READ if row["state"] in ("unexamined", "omitted") else EXCLUDED
         if why is not None:
             export.left_out.append((path, why))
             continue
@@ -472,29 +479,34 @@ async def disallow(
 def preview(run: dict[str, Any], proposal: dict[str, Any], export: Export) -> str:
     """What a grant would let a command read, said before it is given (I-5.2,
     I-5-R2.2): what is exported, what is left out and why, and what the run did not
-    list, whose number is not known."""
+    list, whose number is not known. Everything a repository supplied is between quotes,
+    on one line, as it is: a name cannot become a line of the decision (I-5-B1.7)."""
+    quoted = claims.quoted
     said = [
         f"Command: {json.dumps(proposal['argv'])}",
-        f"Run in: {proposal['directory']} of the export, at commit {run['commit_hash']}",
+        f"Run in: {quoted(proposal['directory'])} of the export, at commit {run['commit_hash']}",
         "",
         (
-            f"It can read {len(export.files)} file(s), {export.size} bytes: every exported file of "
-            "the run, and it can print any of them."
+            f"It can read {len(export.files)} file(s), {export.size} bytes: every exported "
+            "file of the run, and it can print any of them."
         ),
     ]
     counts = export.counts()
     if counts:
         said.append("Left out of the export:")
         said += [f"  {count} that {reason}" for reason, count in counts.items()]
-        said += [f"    {path}" for path, _ in export.left_out[:20]]
+        said += [f"    {quoted(path)}" for path, _ in export.left_out[:20]]
         if len(export.left_out) > 20:
             said.append(f"    and {len(export.left_out) - 20} more: `relay ingest verify export`")
     else:
         said.append("Nothing the run listed is left out of the export.")
     if export.scopes:
-        said.append(f"The run covers only: {', '.join(export.scopes)}. Nothing else is exported.")
+        covered = ", ".join(quoted(each) for each in export.scopes)
+        said.append(f"The run covers only: {covered}. Nothing else is exported.")
     for gap in export.not_listed:
-        said.append(f"Not listed by the run, and so not exported; how many is not known: {gap}")
+        said.append(
+            f"Not listed by the run, and so not exported; how many is not known: {quoted(gap)}"
+        )
     return "\n".join(said)
 
 
@@ -504,6 +516,9 @@ _UNITTEST_RAN = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
 _UNITTEST_END = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \((.*)\))?\s*$", re.MULTILINE)
 _PYTEST_END = re.compile(r"^=+ (.*?) in [\d.]+s(?: \([^)]*\))? =+\s*$", re.MULTILINE)
 _PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected)")
+_PYTEST_CATEGORIES = ("passed", "failed", "error", "skipped", "xfailed", "xpassed", "deselected")
+# What pytest ran, of those: a test that was expected to fail was run.
+_PYTEST_RAN = ("passed", "failed", "error", "xfailed", "xpassed")
 # Signs that a command failed for the sandbox, each by name. A sign is a line that
 # matched, and nothing is concluded from it beyond that it was printed.
 DIAGNOSTICS = (
@@ -544,22 +559,27 @@ def interpret(
         if stream["capture"] != "complete" or not stream["text"]:
             continue
         text = stream["text"]
-        ran, end = _UNITTEST_RAN.search(text), _UNITTEST_END.search(text)
-        if ran and end:
-            counts = {"ran": int(ran.group(1)), "failures": 0, "errors": 0, "skipped": 0}
-            for part in (end.group(2) or "").split(","):
+        ran, ends = _UNITTEST_RAN.findall(text), list(_UNITTEST_END.finditer(text))
+        last = _PYTEST_END.findall(text)
+        # One summary, or none is taken: two suites in one output are two results, and
+        # the first of them is not the command's (I-5-B1.8).
+        if len(ran) == 1 and len(ends) == 1 and not last:
+            counts = {"ran": int(ran[0]), "failures": 0, "errors": 0, "skipped": 0}
+            for part in (ends[0].group(2) or "").split(","):
                 name, _, number = part.strip().partition("=")
                 if name in counts and number.isdigit():
                     counts[name] = int(number)
             report = {"by": "unittest's own summary", "counts": counts}
             break
-        if last := _PYTEST_END.findall(text):
-            found = {name.rstrip("s") if name.startswith("error") else name: int(number)
-                     for number, name in _PYTEST_COUNT.findall(last[-1])}  # fmt: skip
-            if found or "no tests ran" in last[-1]:
-                counts = {name: found.get(name, 0)
-                          for name in ("passed", "failed", "error", "skipped")}  # fmt: skip
-                counts["ran"] = counts["passed"] + counts["failed"] + counts["error"]
+        if len(last) == 1 and not ran:
+            found = {
+                "error" if name.startswith("error") else name: int(number)
+                for number, name in _PYTEST_COUNT.findall(last[0])
+            }
+            if found or "no tests ran" in last[0]:
+                # Every category pytest named is kept as it named it.
+                counts = {name: found.get(name, 0) for name in _PYTEST_CATEGORIES}
+                counts["ran"] = sum(counts[name] for name in _PYTEST_RAN)
                 report = {"by": "pytest's own summary", "counts": counts}
                 break
     return report, signs

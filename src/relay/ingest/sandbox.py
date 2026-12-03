@@ -33,7 +33,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from relay.application.redaction import Unclassifiable, redact_text
-from relay.ingest import git, runs, verify
+from relay.ingest import claims, git, runs, verify
 from relay.ingest.runs import Refused
 from relay.persistence.database import Pool
 from relay.persistence.ledger import append_event
@@ -73,18 +73,33 @@ class Owner:
         return cls(HOST, os.getpid(), _began(os.getpid()) or "not known")
 
     def is_gone(self) -> bool | None:
-        """Whether that process is gone. None where it cannot be told from here."""
+        """Whether that process is gone. None where it cannot be told: from another
+        host, or where this host could not be asked. Not being able to see a process
+        is not seeing that it is gone (I-5-B1.5)."""
         if self.host != HOST:
             return None
-        return _began(self.pid) != self.started
+        began = _began(self.pid)
+        if began is None:
+            return None
+        return began != self.started
 
 
 def _began(pid: int) -> str | None:
-    said = subprocess.run(
-        ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False,
-        env={"LC_ALL": "C", "PATH": os.defpath},
-    )  # fmt: skip
-    return said.stdout.strip() or None
+    """When a process of this host began, as `ps` writes it; the empty text where there
+    is no such process; None where `ps` could not be asked or did not answer plainly."""
+    try:
+        said = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+            check=False, timeout=20, env={"LC_ALL": "C", "PATH": os.defpath},
+        )  # fmt: skip
+    except OSError, subprocess.TimeoutExpired:
+        return None
+    if said.returncode == 0 and said.stdout.strip():
+        return said.stdout.strip()
+    # `ps` exits 1, saying nothing, for a process that is not there.
+    if said.returncode == 1 and not said.stdout.strip() and not said.stderr.strip():
+        return ""
+    return None
 
 
 @dataclass
@@ -382,20 +397,33 @@ def _remove_export(into: Path) -> bool:
 # What is kept of the output.
 
 
-def _at_a_line(text: str, most: int, *, from_the_end: bool = False) -> str:
-    if len(text) <= most:
-        return text
+def _at_a_line(data: bytes, most: int, *, from_the_end: bool = False) -> bytes:
+    """At most `most` bytes of encoded text, cut at a line end: so at a whole character."""
+    if len(data) <= most:
+        return data
     if from_the_end:
-        cut = text[-most:]
-        return cut[cut.find("\n") + 1 :] if "\n" in cut else ""
-    cut = text[:most]
-    return cut[: cut.rfind("\n") + 1] if "\n" in cut else ""
+        cut = data[-most:]
+        return cut[cut.find(b"\n") + 1 :] if b"\n" in cut else b""
+    cut = data[:most]
+    return cut[: cut.rfind(b"\n") + 1] if b"\n" in cut else b""
+
+
+def safe(text: str, secrets: tuple[str, ...]) -> str:
+    """Text of the engine's, or of anything else that is not Relay's own, as it may be
+    stored and shown: redacted as output is, and with nothing PostgreSQL cannot keep
+    (I-5-B1.6)."""
+    try:
+        return claims._storable(redact_text(text, secrets))
+    except Unclassifiable:
+        return "[not kept: redaction could not classify it]"
 
 
 def kept_of(stream: Stream, capture: str, secrets: tuple[str, ...]) -> dict[str, Any]:
     """The record of a stream: how its capture ended, the count and digest of every byte
     received, and such text as may be kept. Text is kept only of a stream that ended,
-    and only after the whole of what was held was redacted (I-5-R2.6, I-5-R3.4)."""
+    and only after the whole of what was held was redacted (I-5-R2.6, I-5-R3.4). The
+    limits are of encoded bytes (I-5-B1.9), and what is kept can be stored whatever
+    bytes the command wrote (I-5-B1.6)."""
     record: dict[str, Any] = {
         "capture": capture,
         "bytes_received": stream.total,
@@ -410,22 +438,25 @@ def kept_of(stream: Stream, capture: str, secrets: tuple[str, ...]) -> dict[str,
         )
         return record
     try:
-        whole = redact_text(stream.held.decode("utf-8", errors="replace"), secrets)
+        redacted = redact_text(stream.held.decode("utf-8", errors="replace"), secrets)
     except Unclassifiable:
         record["text_note"] = "no text is kept: redaction could not classify it"
         return record
+    whole = claims._storable(redacted).encode("utf-8")
     head = _at_a_line(whole, KEPT_HEAD)
     if capture == "truncated":
         # More was written than was held. The head lies megabytes inside what the
         # redactor saw; nothing of the tail is kept.
-        record["text"] = head
+        record["text"] = head.decode("utf-8")
         record["text_note"] = "the first of it: more was written than Relay holds"
     elif len(whole) <= KEPT_HEAD + KEPT_TAIL:
-        record["text"] = whole
+        record["text"] = whole.decode("utf-8")
     else:
-        tail = _at_a_line(whole, KEPT_TAIL, from_the_end=True)
+        tail = _at_a_line(whole[len(head) :], KEPT_TAIL, from_the_end=True)
         between = len(whole) - len(head) - len(tail)
-        record["text"] = head + f"[{between} characters are not kept here]\n" + tail
+        record["text"] = (
+            head.decode("utf-8") + f"[{between} bytes are not kept here]\n" + tail.decode("utf-8")
+        )
         record["text_note"] = "the first and the last of it"
     return record
 
@@ -520,11 +551,18 @@ async def _held(pool: Pool, execution: uuid.UUID) -> bool:
 async def _end(
     pool: Pool, execution: uuid.UUID, token: uuid.UUID | None, *, ended_as: str, reason: str | None,
     facts: dict[str, Any] | None = None, stdout: dict[str, Any] | None = None,
-    stderr: dict[str, Any] | None = None, cleanup_owed: bool = False,
+    stderr: dict[str, Any] | None = None, cleanup_owed: bool = True,
+    secrets: tuple[str, ...] = (),
 ) -> bool:  # fmt: skip
     """Record how an execution ended, once, with its completion. By its owner, or by
     recovery that has taken it (`token` None). False where it was not this writer's."""
     made = verify.interpret(stdout, stderr) if stdout is not None else (None, [])
+    # Nothing of the engine's reaches the store or the ledger as it came (I-5-B1.6).
+    if reason is not None:
+        reason = safe(reason, secrets)
+    if facts is not None and (facts.get("subject") or {}).get("error"):
+        facts = {**facts, "subject": {**facts["subject"],
+                                      "error": safe(facts["subject"]["error"], secrets)}}  # fmt: skip
     async with pool.connection() as connection, connection.transaction():
         row = await (
             await connection.execute(
@@ -557,9 +595,28 @@ async def _clean(engine: Engine, row: dict[str, Any]) -> bool:
     return await asyncio.to_thread(_remove_export, Path(row["workspace"])) and gone
 
 
+async def _tidy(pool: Pool, engine: Engine, row: dict[str, Any], execution: uuid.UUID) -> bool:
+    """Remove what an ended execution left, and say it is gone only once it is. Its end
+    was recorded first, with cleanup owed: so nothing is removed that the record still
+    needs, and what cannot be removed stays owed (I-5-B1.2, I-5-B1.3)."""
+    try:
+        gone = await _clean(engine, row)
+    except EngineUnreachable, RuntimeError, OSError:
+        gone = False
+    if gone:
+        async with pool.connection() as connection:
+            await connection.execute(
+                "UPDATE ingest_verifications SET cleanup_owed = false WHERE execution_id = %s "
+                "AND state = 'ended'",
+                (execution,),
+            )
+    return gone
+
+
 async def execute(
     pool: Pool, engine: Engine, *, project: str, proposal: str, workspaces: Path, image: str,
     secrets: tuple[str, ...] = (), hold: Hold | None = None, owner: Owner | None = None,
+    run: uuid.UUID | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Run a granted command once, and record how it went. `hold` is for tests: awaited
     at named points. An ordinary failure on the way ends the execution and cleans up; a
@@ -574,10 +631,17 @@ async def execute(
         found = await verify.proposal_of(connection, project, proposal)
     if found is None:
         raise Refused(f"{project} has no verification command {proposal}")
-    run = await runs.read(pool, str(found["run_id"]))
-    assert run is not None
+    if run is not None and found["run_id"] != run:
+        # The run that was named governs: nothing of another run is recovered, run or
+        # spent through it (I-5-B1.4).
+        raise Refused(
+            f"command {proposal} is of run {found['run_id']}, and not of run {run}: nothing "
+            "was done"
+        )
+    of_run = await runs.read(pool, str(found["run_id"]))
+    assert of_run is not None
     await recover(pool, engine, project, found["run_id"])
-    export = await asyncio.to_thread(verify.export_of, run)
+    export = await asyncio.to_thread(verify.export_of, of_run)
     engine_id = await engine.identity()
     image_id = await engine.image_id(image)
     if engine_id is None or image_id is None:
@@ -638,11 +702,25 @@ async def execute(
         row = {"subject_container": subject_name, "timer_container": timer_name,
                "workspace": str(into)}  # fmt: skip
 
-        async def not_launched(why: str, facts: dict[str, Any] | None = None) -> dict[str, Any]:
-            owed = not await _clean(engine, row)
-            await _end(pool, execution, token, ended_as="not launched", reason=why, facts=facts,
-                       cleanup_owed=owed)  # fmt: skip
+        may_have_run = False
+
+        async def ended(
+            how: str, why: str | None, facts: dict[str, Any] | None = None,
+            records: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:  # fmt: skip
+            # The end is recorded first, with cleanup owed; only then is anything
+            # removed, and only when it is gone is that said (I-5-B1.2).
+            if await _end(
+                pool, execution, token, ended_as=how, reason=why, facts=facts,
+                stdout=records[0] if records else None, stderr=records[1] if records else None,
+                secrets=secrets,
+            ):  # fmt: skip
+                await at("ended")
+                await _tidy(pool, engine, row, execution)
             return await shown(pool, str(execution))
+
+        async def not_launched(why: str, facts: dict[str, Any] | None = None) -> dict[str, Any]:
+            return await ended("not launched", why, facts)
 
         async def mark(state: str, more: str = "", *values: Any) -> bool:
             async with pool.connection() as connection:
@@ -656,7 +734,7 @@ async def execute(
         try:
             # 2 and 3. Stage, into a directory that is this execution's, and check it.
             await at("reserved")
-            await asyncio.to_thread(stage, Path(run["root"]), export, into)
+            await asyncio.to_thread(stage, Path(of_run["root"]), export, into)
             await at("staging")
             if (differs := await asyncio.to_thread(unfaithful, export, into)) is not None:
                 return await not_launched(f"the staged export is not the one granted: {differs}")
@@ -735,6 +813,7 @@ async def execute(
             await at("timer_started")
             if not await mark("started", ", started_at = clock_timestamp()"):
                 return await shown(pool, str(execution))
+            may_have_run = True
             attached = await engine.attach(subject_name, seconds + 30.0)
             await at("returned")
             # 7. What the engine says, recorded before anything is removed.
@@ -760,12 +839,19 @@ async def execute(
                     else "complete"
                 )  # fmt: skip
                 records.append(kept_of(stream, capture, secrets))
-            owed = not await _clean(engine, row)
-            await _end(pool, execution, token, ended_as=facts["ended"], reason=None, facts=facts,
-                       stdout=records[0], stderr=records[1], cleanup_owed=owed)  # fmt: skip
-            return await shown(pool, str(execution))
+            return await ended(facts["ended"], None, facts, records)
         except (Refused, EngineUnreachable, OSError, git.GitFailed) as failed:
             # An ordinary failure on the way: ended, and cleaned up, by its owner.
+            if may_have_run:
+                # It was started, or may have been, and the engine could not then be
+                # asked: nothing is known of how it ended, and that is what is said.
+                return await ended(
+                    "not known",
+                    "the engine could not be asked how it ended: "
+                    f"{type(failed).__name__}: {failed}",
+                    {"launched": None, "ended": "not known", "subject": None, "timer": None,
+                     "seconds_it_had": None},
+                )  # fmt: skip
             return await not_launched(f"{type(failed).__name__}: {failed}")
         finally:
             with contextlib.suppress(Exception):
@@ -782,7 +868,7 @@ async def recover(
     the engine says is recorded before anything is removed. Nothing is launched. Where
     the owner may still act, or the engine or the host is another, nothing is concluded
     and cleanup is owed (I-5-R2.5, I-5-R3.3)."""
-    done: dict[str, list[str]] = {"settled": [], "live": [], "owed": []}
+    done: dict[str, list[str]] = {"settled": [], "live": [], "owed": [], "cleaned": []}
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
@@ -793,7 +879,8 @@ async def recover(
         ).fetchall()
 
     async def owed(row: dict[str, Any]) -> None:
-        done["owed"].append(str(row["execution_id"]))
+        if str(row["execution_id"]) not in done["owed"]:
+            done["owed"].append(str(row["execution_id"]))
         async with pool.connection() as connection:
             await connection.execute(
                 "UPDATE ingest_verifications SET cleanup_owed = true WHERE execution_id = %s",
@@ -843,12 +930,30 @@ async def recover(
             stderr=nothing if subject is not None else None,
         ):  # fmt: skip
             done["settled"].append(str(identity))
-            if not await _clean(engine, dict(row)):
-                async with pool.connection() as connection:
-                    await connection.execute(
-                        "UPDATE ingest_verifications SET cleanup_owed = true WHERE execution_id = %s",
-                        (identity,),
-                    )
+            if not await _tidy(pool, engine, dict(row), identity):
+                done["owed"].append(str(identity))
+    # What an ended execution left behind: looked for again, and said to be gone only
+    # when it is. On this host and this engine only (I-5-B1.3).
+    async with pool.connection() as connection:
+        left = await (
+            await connection.execute(
+                "SELECT * FROM ingest_verifications WHERE project_id = %s AND state = 'ended' "
+                "AND cleanup_owed AND (%s::uuid IS NULL OR run_id = %s) ORDER BY reserved_at",
+                (project, run, run),
+            )
+        ).fetchall()
+    for row in left:
+        identity = str(row["execution_id"])
+        if identity in done["settled"] or identity in done["owed"]:
+            continue
+        try:
+            same = row["owner_host"] == HOST and await engine.identity() == row["engine_id"]
+        except EngineUnreachable, RuntimeError:
+            same = False
+        if same and await _tidy(pool, engine, dict(row), row["execution_id"]):
+            done["cleaned"].append(identity)
+        else:
+            done["owed"].append(identity)
     return done
 
 

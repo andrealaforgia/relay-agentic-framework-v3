@@ -767,6 +767,29 @@ async def _verify(
             if not listed["commands"]:
                 print("No command is proposed: `relay ingest verify propose` proposes by rule.")
         return ended(0, "listed", None, **listed)
+    # Reading a receipt and settling what was left need nothing of the checkout: they
+    # are answered before Git is asked anything (I-5-B1.4).
+    if what == "show":
+        if len(rest) != 1:
+            return ended(2, "refused", "`relay ingest verify show` takes one execution")
+        try:
+            said = await sandbox.shown(pool, rest[0])
+        except ValueError, AssertionError:
+            return ended(2, "refused", f"{project} has no execution {rest[0]}")
+        if said["run"] != str(found["run_id"]):
+            return ended(2, "refused", f"execution {rest[0]} is not of run {run}")
+        if not asked.json:
+            print(_execution_text(said))
+        return ended(0, "shown", None, **said)
+    if what == "recover":
+        done = await sandbox.recover(pool, sandbox.Engine(), project, found["run_id"])
+        if not asked.json:
+            print(
+                f"{len(done['settled'])} execution(s) settled, {len(done['cleaned'])} "
+                f"cleaned up after, {len(done['live'])} with an owner or still running, "
+                f"{len(done['owed'])} with cleanup owed"
+            )
+        return ended(0, "recovered", None, **done)
     export = await asyncio.to_thread(verify.export_of, found)
     if what == "export":
         view = {
@@ -818,34 +841,29 @@ async def _verify(
             else:
                 print("Nothing was run. `relay ingest verify allow COMMAND` grants one.")
         return ended(0, "proposed", None, run=run, proposed=proposed, notes=notes)
-    relay = await assemble(pool, broker)
-    engine = sandbox.Engine()
-    if what == "recover":
-        done = await sandbox.recover(pool, engine, project, found["run_id"])
-        if not asked.json:
-            print(
-                f"{len(done['settled'])} execution(s) settled, {len(done['live'])} with an "
-                f"owner or still running, {len(done['owed'])} with cleanup owed"
-            )
-        return ended(0, "recovered", None, **done)
-    if what not in ("show", "run"):
+    if what != "run":
         return ended(2, "refused", f"`relay ingest verify` does not know {what!r}")
     if len(rest) != 1:
+        return ended(2, "refused", "`relay ingest verify run` takes one command, by its identity")
+    # The run that was named governs, and is asked before anything of the installation
+    # or the engine is (I-5-B1.4).
+    async with pool.connection() as connection:
+        named = await verify.proposal_of(connection, project, rest[0])
+    if named is None:
+        return ended(2, "refused", f"{project} has no verification command {rest[0]}")
+    if named["run_id"] != found["run_id"]:
+        return ended(
+            2, "refused",
+            f"command {rest[0]} is of run {named['run_id']}, and not of run {run}: nothing "
+            "was done",
+        )  # fmt: skip
+    relay = await assemble(pool, broker)
+    if len(rest) != 1:
         return ended(2, "refused", f"`relay ingest verify {what}` takes one identity")
-    if what == "show":
-        try:
-            said = await sandbox.shown(pool, rest[0])
-        except ValueError, AssertionError:
-            return ended(2, "refused", f"{project} has no execution {rest[0]}")
-        if said["run"] != str(found["run_id"]):
-            return ended(2, "refused", f"execution {rest[0]} is not of run {run}")
-        if not asked.json:
-            print(_execution_text(said))
-        return ended(0, "shown", None, **said)
     said = await sandbox.execute(
-        pool, engine, project=project, proposal=rest[0],
+        pool, sandbox.Engine(), project=project, proposal=rest[0],
         workspaces=Path(relay.settings["workspaces"]), image=str(relay.settings["image"]),
-        secrets=known_secrets(os.environ),
+        secrets=known_secrets(os.environ), run=found["run_id"],
     )  # fmt: skip
     if not asked.json:
         print(_execution_text(said))

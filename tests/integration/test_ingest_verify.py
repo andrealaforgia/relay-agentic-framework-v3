@@ -584,7 +584,8 @@ def test_what_is_kept_of_a_stream_and_what_two_executions_are_called() -> None:
         stream(b"...\n===== 1 failed, 12 passed, 2 skipped in 0.31s =====\n"), "complete", ()
     )
     assert verify.interpret(pytest_said, None)[0] == {
-        "by": "pytest's own summary", "counts": {"passed": 12, "failed": 1, "error": 0, "skipped": 2, "ran": 13},
+        "by": "pytest's own summary", "counts": {"passed": 12, "failed": 1, "error": 0, "skipped": 2, "xfailed": 0,
+                                               "xpassed": 0, "deselected": 0, "ran": 13},
     }  # fmt: skip
 
     def shown(code: int, ran: int | None, **more: Any) -> dict[str, Any]:
@@ -713,3 +714,179 @@ async def test_the_baseline_through_the_commands_on_the_real_engine(
     assert identity in status["run"]
     doctor = with_no_terminal(["doctor"], shell, root).printed
     assert "verification runs: none is unfinished" in doctor
+
+
+async def test_what_the_first_review_of_the_built_slice_found(
+    world: World, shell: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """I-5-B1.1 to I-5-B1.6, on the engine."""
+    database = world.database
+    command = await world.proposed(
+        ["python", "-c", "import sys; sys.stdout.buffer.write(b'a\\x00b\\xff\\n')"]
+    )
+    await world.granted(command, uses=9)
+
+    # B1.6: bytes that are no text, and that PostgreSQL would not keep, still settle.
+    binary = await world.run(command)
+    assert binary["outcome"] == "passed" and "\x00" not in binary["stdout"]["text"]
+    assert binary["stdout"]["bytes_received"] == 5
+
+    # B1.2, B1.3: the end is recorded before anything is removed. A caller lost between
+    # the two leaves the record whole and the cleanup owed, and recovery does it.
+    with pytest.raises(Killed):
+        await world.run(command, hold=dying_at("ended"))
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT * FROM ingest_verifications ORDER BY reserved_at DESC LIMIT 1"
+            )
+        ).fetchone()
+    assert row is not None and (row["state"], row["ended_as"], row["cleanup_owed"]) == (
+        "ended",
+        "exited",
+        True,
+    )
+    assert row["facts"]["subject"]["exit_code"] == 0 and len(await world.containers()) == 2
+    doctor = with_no_terminal(["doctor"], shell, world.root).printed
+    assert "relay ingest verify recover" in doctor or "verification runs" in doctor
+    done = await sandbox.recover(database, world.engine, "shop")
+    assert done["cleaned"] == [str(row["execution_id"])] and done["settled"] == []
+    assert await world.containers() == [] and world.exports() == []
+    assert (await sandbox.recover(database, world.engine, "shop"))["cleaned"] == []
+    events = [
+        each
+        for each in await read_events(database, "shop")
+        if each.event_type == "ingest.verification.completed"
+    ]
+    assert [each.subject_id for each in events].count(str(row["execution_id"])) == 1
+
+    # The engine cannot be asked once the subject has been started: how it ended is not
+    # known, and it is not said never to have been launched.
+    class LostAfterStart(sandbox.Engine):
+        lost = False
+
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            found = await super().attach(name, wait)
+            self.lost = True
+            return found
+
+        async def inspect(self, name: str) -> dict[str, Any] | None:
+            if self.lost:
+                raise sandbox.EngineUnreachable("gone")
+            return await super().inspect(name)
+
+        async def remove(self, name: str) -> bool:
+            return False if self.lost else await super().remove(name)
+
+    world.engine = LostAfterStart()
+    unknown = await world.run(command)
+    assert (unknown["outcome"], unknown["ended"], unknown["launched"]) == (
+        "not known",
+        "not known",
+        None,
+    )
+    assert unknown["cleanup_owed"] is True and "could not be asked" in unknown["reason"]
+    world.engine = sandbox.Engine()
+    assert len((await sandbox.recover(database, world.engine, "shop"))["cleaned"]) == 1
+    assert await world.containers() == [] and world.exports() == []
+
+    # B1.6: what the engine says is not stored as it came.
+    class Saying(sandbox.Engine):
+        async def create_subject(self, *given: Any) -> str | None:
+            return f"the daemon said {SECRET} and a NUL \x00"
+
+    world.engine = Saying()
+    said = await world.run(command, secrets=(SECRET,))
+    assert (
+        said["outcome"] == "did not start"
+        and SECRET not in json.dumps(said)
+        and "\x00" not in said["reason"]
+    )
+    assert not any(
+        SECRET in json.dumps(each.payload) for each in await read_events(database, "shop")
+    )
+    world.engine = sandbox.Engine()
+
+    # B1.5: an owner that could not be observed is not an owner that is gone.
+    with pytest.raises(Killed):
+        await world.run(command, hold=dying_at("staging"), owner=a_process_that_is_gone())
+    monkeypatch.setattr(sandbox, "_began", lambda pid: None)
+    unseen = await sandbox.recover(database, world.engine, "shop")
+    assert (unseen["settled"], len(unseen["owed"])) == ([], 1) and len(world.exports()) == 1
+    monkeypatch.undo()
+    assert len((await sandbox.recover(database, world.engine, "shop"))["settled"]) == 1
+    assert sandbox.Owner(sandbox.HOST, 1, "another time").is_gone() is True
+    assert sandbox.Owner.this_process().is_gone() is False
+
+    # B1.4: the run that is named governs.
+    other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, world.root).out)["run"]
+    before = await count(database, "ingest_verifications")
+    with pytest.raises(runs.Refused, match="and not of run"):
+        await world.run(command, run=uuid.UUID(other))
+    refused = with_no_terminal(
+        ["ingest", "verify", "run", str(command["proposal_id"]), "--run", other, "--json"],
+        shell,
+        world.root,
+    )
+    assert refused.code == 2 and await count(database, "ingest_verifications") == before
+
+    # B1.1: a file the rules exclude is not exported because it was deleted in the
+    # working tree, whether the rule is Relay's own or the project's.
+    (world.root / ".relay").mkdir(exist_ok=True)
+    (world.root / ".relay" / "sensitive-files").write_text("notes.txt\n")
+    (world.root / "notes.txt").unlink()
+    (world.root / "deploy" / "server.pem").unlink()
+    dirty = json.loads(
+        with_no_terminal(["ingest", ".", "--json", "--include-dirty"], shell, world.root).out
+    )["run"]
+    found = await runs.read(database, dirty)
+    assert found is not None
+    export = verify.export_of(found)
+    left = dict(export.left_out)
+    assert left["notes.txt"] == verify.SENSITIVE and left["deploy/server.pem"] == verify.SENSITIVE
+    assert not {"notes.txt", "deploy/server.pem"} & export.paths()
+    sandbox.stage(world.root, export, tmp_path / "staged")
+    assert not (tmp_path / "staged" / "tree" / "notes.txt").exists()
+    assert not (tmp_path / "staged" / "tree" / "deploy" / "server.pem").exists()
+    assert sandbox.unfaithful(export, tmp_path / "staged") is None
+    assert "notes.txt" in verify.preview(found, command, export)
+
+
+def test_what_the_first_review_found_in_what_is_kept_and_shown() -> None:
+    """I-5-B1.7 to I-5-B1.9."""
+
+    def kept(text: str) -> dict[str, Any]:
+        data = text.encode()
+        return sandbox.kept_of(sandbox.Stream(data, len(data), "d", True), "complete", ())
+
+    # A test expected to fail was run: it is not "ran no tests".
+    report, _ = verify.interpret(kept("...\n===== 1 xfailed in 0.02s =====\n"), None)
+    assert report is not None and (report["counts"]["ran"], report["counts"]["xfailed"]) == (1, 1)
+    row = {"state": "ended", "ended_as": "exited", "cleanup_owed": False, "diagnostics": [],
+           "facts": {"subject": {"exit_code": 0}}, "report": report,
+           "stdout": {"capture": "complete"}, "stderr": {"capture": "complete"}}  # fmt: skip
+    assert verify.label_of(row) == "passed"
+    # Two summaries are two results: the first of them is not the command's.
+    twice = "Ran 3 tests in 0.1s\n\nOK\nRan 2 tests in 0.1s\n\nFAILED (failures=1)\n"
+    assert verify.interpret(None, kept(twice))[0] is None
+    assert verify.interpret(None, kept("Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"))[0] == {
+        "by": "unittest's own summary", "counts": {"ran": 2, "failures": 1, "errors": 0, "skipped": 0},
+    }  # fmt: skip
+    # The limits are of bytes: 220,000 characters of two bytes each.
+    wide = kept(("é" * 99 + "\n") * 2200)
+    assert len(wide["text"].encode()) <= sandbox.KEPT_HEAD + sandbox.KEPT_TAIL + 64
+    assert wide["text_note"] == "the first and the last of it" and wide["text"].endswith("é\n")
+    assert "\x00" not in kept("a\x00b\n")["text"]
+    # A name cannot become a line of what is decided.
+    export = verify.Export(
+        files=[verify.Exported("a\nGranted: everything/x.py", "100644", "0" * 40, 1)],
+        left_out=[("b\nNothing is left out", verify.SENSITIVE)],
+        not_listed=["c\nd: capped"], scopes=["e\nf"],
+    )  # fmt: skip
+    said = verify.preview(
+        {"commit_hash": "c"}, {"argv": ["x"], "directory": "a\nGranted: everything"}, export
+    )
+    assert len(said.splitlines()) == 9 and not any(
+        line.startswith(("Granted", "Nothing is left out", "d:", "f")) for line in said.splitlines()
+    )
+    assert '"a\\u000aGranted: everything"' in said

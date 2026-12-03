@@ -563,7 +563,7 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
         ):
             import asyncio
 
-            from relay.ingest import runs, verify
+            from relay.ingest import claims, runs, verify
 
             async with relay.pool.connection() as connection:
                 proposal = await verify.proposal_of(connection, project_id, typed[1])
@@ -575,8 +575,8 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 stands = await verify.grant_of(connection, proposal["proposal_id"])
                 under_way = await (
                     await connection.execute(
-                        "SELECT execution_id FROM ingest_verifications WHERE proposal_id = %s "
-                        "AND state <> 'ended'",
+                        "SELECT execution_id, state FROM ingest_verifications "
+                        "WHERE proposal_id = %s AND state <> 'ended'",
                         (proposal["proposal_id"],),
                     )
                 ).fetchall()
@@ -586,18 +586,31 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
             if doing == "verify-disallow":
                 if in_force is None:
                     raise CannotDecide(f"no grant of command {identity} is in force")
+                # One still being staged has not been admitted, and will not be: it is
+                # checked again at admission (I-5-B1.7).
+                reserved = [each for each in under_way if each["state"] in ("staging", "staged")]
+                admitted = [each for each in under_way if each not in reserved]
                 shown = (
                     f"In {project_id}, you are about to withdraw the grant to run:\n\n"
-                    f"  {json.dumps(proposal['argv'])}  in {proposal['directory']}\n\n"
+                    f"  {json.dumps(proposal['argv'])}  in "
+                    f"{claims.quoted(proposal['directory'])}\n\n"
                     "What this does: no new execution of it is admitted.\n"
                     "What it does not stop: an execution already admitted runs to its end or "
                     f"to its limit of {in_force['timeout_seconds']} seconds.\n"
                     + (
-                        "\nUnder way now, and not stopped by this: "
-                        + ", ".join(str(each["execution_id"]) for each in under_way)
+                        "\nAdmitted, and not stopped by this: "
+                        + ", ".join(str(each["execution_id"]) for each in admitted)
                         + ".\n"
-                        if under_way
-                        else "\nNone is under way now.\n"
+                        if admitted
+                        else "\nNone is admitted now.\n"
+                    )
+                    + (
+                        "Reserved and not yet admitted, and stopped by this before anything "
+                        "is started: "
+                        + ", ".join(str(each["execution_id"]) for each in reserved)
+                        + ".\n"
+                        if reserved
+                        else ""
                     )
                 )
                 action = "ingest_verify_disallow"
