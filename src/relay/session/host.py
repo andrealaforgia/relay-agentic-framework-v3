@@ -432,10 +432,16 @@ async def _turn(
             continued, ran = False, None
     if ran is None:
         briefing = from_the_record(
-            await conversations.context(pool, project_id, conversation),
-            await conversations.turns_before(pool, conversation, made.number),
+            await conversations.held(
+                pool, project_id, conversation,
+                await conversations.context(pool, project_id, conversation),
+            ),
+            await conversations.held(
+                pool, project_id, conversation,
+                await conversations.turns_before(pool, conversation, made.number),
+            ),
             said,
-        )
+        )  # fmt: skip
         ran = await made_call(briefing, None)
     # Whatever a result says was used is kept, whether or not the rest of it is.
     used, charged, estimated = (

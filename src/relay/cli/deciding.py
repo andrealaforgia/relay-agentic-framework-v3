@@ -619,7 +619,9 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                     "\nYOU ACCEPT THIS FAILING BASELINE AS A KNOWN LIMITATION: "
                     f"{json.dumps(question['subject'].get('argv'))} in "
                     f"{claims.quoted(str(question['subject'].get('directory')))}, of export "
-                    f"{str(question['subject'].get('export'))[:16]}, which gives "
+                    f"{str(question['subject'].get('export'))[:16]}, in image "
+                    f"{question['subject'].get('image')} with a limit of "
+                    f"{question['subject'].get('timeout_seconds')} seconds, which gives "
                     f"{json.dumps(question['subject'].get('report'))}. A different failure is "
                     "another question.\n"
                     if accepting

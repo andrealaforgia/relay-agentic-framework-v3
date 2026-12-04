@@ -69,9 +69,9 @@ class Rule:
             return None
 
     def component(self, name: str) -> bool:
-        return any(
-            (path == name or path.startswith(name + "/")) and self.file(path) for path in self._rows
-        )
+        """A component is named only where a file in it may be given. The root's files
+        are those with no directory (I-7-B1.8)."""
+        return any(_in(path, name) and self.file(path) for path in self._rows)
 
     def drawn_on(self, origin: Any, cited: list[dict[str, Any]]) -> list[list[str]] | str:
         """The files a model's text may have drawn on, or why it is not given."""
@@ -86,7 +86,9 @@ class Rule:
             return NOT_NOW
         return files
 
-    def claim(self, claim: dict[str, Any]) -> tuple[dict[str, Any], list[list[str]]]:
+    def claim(
+        self, claim: dict[str, Any], standing: list[dict[str, Any]] | None = None
+    ) -> tuple[dict[str, Any], list[list[str]]]:
         """A claim as it may be given, with what that rests on; or its identity and why not."""
         files = self.drawn_on(self._origins.get(claim["claim"]), claim["citations"])
         statement = None if isinstance(files, str) else self.text(claim["statement"])
@@ -97,9 +99,15 @@ class Rule:
             "claim": claim["claim"], "kind": claim["kind"], "scope": claim["scope"],
             "statement": statement, "asserted_status": claim["asserted_status"],
             "disputed": claim["disputed"],
+            # Where each review left it, and whose: never a reviewer's words (I-7-B1.14).
+            "review_standing": [
+                {"review": each["review"], "standing": each["standing"], "by": each["by"]}
+                for each in standing or []
+            ],
             "citations": [
                 {"path": each["path"], "lines": each["lines"], "version": each["version"],
-                 "relationship": each["relationship"], "file_kind": each["file_kind"]}
+                 "content": each["content"], "relationship": each["relationship"],
+                 "file_kind": each["file_kind"]}
                 for each in claim["citations"]
             ],
         }, files  # fmt: skip
@@ -136,11 +144,15 @@ async def rule_of(
 
 
 def _in(scope: str, component: str) -> bool:
+    if component == ".":
+        return scope == "." or "/" not in scope
     return scope == component or scope.startswith(component + "/")
 
 
 def _size(said: Any) -> int:
-    return len(json.dumps(said, default=str).encode())
+    """Bytes as given: indented as the tool and the briefing give it, one level down, as
+    it is in the context it is part of (I-7-B1.13)."""
+    return len(json.dumps({"understanding": said}, indent=2, default=str).encode())
 
 
 def _summary(each: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +160,7 @@ def _summary(each: dict[str, Any]) -> dict[str, Any]:
         "component": each["component"],
         **{level: each[level]["holds"] for level in LEVELS},
         "requires_human_decision": each["capabilities"]["requires_human_decision"],
+        "as": "assessed: see `does_that_still_apply`",
     }
 
 
@@ -157,9 +170,11 @@ def _behaviour(rule: Rule, behaviour: dict[str, Any], given: dict[str, list[list
     under = {claim["claim"] for part in behaviour["parts"] for claim in part["claims"]}
     origin = uuid.UUID(behaviour["call"]) if behaviour["call"] else None
     files = rule.drawn_on(origin, [])
+    # Positions start again for each kind: a part is its kind and its position (I-7-B1.7).
     words = {
-        part["position"]: rule.text(part["text"]) for part in behaviour["parts"] if part.get("text")
-    }
+        (part["kind"], part["position"]): rule.text(part["text"])
+        for part in behaviour["parts"] if part.get("text")
+    }  # fmt: skip
     why = (
         files if isinstance(files, str)
         else NOT_NOW if not under <= set(given)
@@ -174,7 +189,7 @@ def _behaviour(rule: Rule, behaviour: dict[str, Any], given: dict[str, list[list
              # A decision is its identity and the claim it names: never its words.
              "intended": None if not part.get("intent") else
              {"decision": part["intent"]["decision"], "claim": part["intent"]["claim"]},
-             **({} if why else {"text": words.get(part["position"])})}
+             **({} if why else {"text": words.get((part["kind"], part["position"]))})}
             for part in behaviour["parts"]
         ],
         "observed": "nothing: no execution is related to a behaviour",
@@ -188,7 +203,11 @@ def _of_component(rule: Rule, content: dict[str, Any], component: dict[str, Any]
     """The records of one section of a component, each with what it rests on; and what
     the component's first page says of the whole."""
     name = component["component"]
-    claims = [rule.claim(each) for each in content["claims"] if _in(each["scope"], name)]
+    standing = content.get("review_standing", {})
+    claims = [
+        rule.claim(each, standing.get(each["claim"])) for each in content["claims"]
+        if _in(each["scope"], name)
+    ]  # fmt: skip
     # A behaviour may rest on claims scoped elsewhere: each is held to the same rule.
     everywhere = [rule.claim(each) for each in content["claims"]]
     given = {said["claim"]: files for said, files in everywhere if "withheld" not in said}
@@ -296,8 +315,21 @@ async def supply(
             )
         rule = await rule_of(connection, accepted, secrets)
         content = accepted["content"]
+        # As assessed, and whether that still applies: what can be told without asking the
+        # remote or the installation is told; the rest is said to be not known here.
+        now = await theory.applies_now(
+            pool, accepted, observed={"commit": None, "why": "not read for the Interpreter"},
+            configuration=None, worker_route_now=None,
+        )  # fmt: skip
         head = {
             "theory_version": accepted["version"],
+            "readiness_as_assessed_at": content["readiness"]["assessed_at"],
+            "does_that_still_apply": {
+                **{name: value for name, value in now.items() if name not in ("remote_trunk",)},
+                "note": "`maintenance_ready` is as assessed. Whether the trunk, the configuration "
+                        "and the worker route are as they were is not read here: `relay ingest "
+                        "readiness` reads them",
+            },
             "from": {"run": content["run"], "commit": content["snapshot"]["commit"],
                      "generated_at": content["generated_at"]},
             "note": "What Relay holds, with what it rests on. Nothing in it was observed by "
@@ -336,7 +368,17 @@ async def supply(
                 }
                 said["too_large"] = "this record alone is too large to give"
                 rests_on = []
-            if page and _size({**head, "records": [*page, said]}) > limit - 256:
+            # With the continuation it would carry, at its largest.
+            ending = {
+                "more": len(records),
+                "next": {
+                    "after": len(records),
+                    "version": accepted["version"],
+                    "component": component,
+                    "section": section,
+                },
+            }
+            if page and _size({**head, "records": [*page, said], **ending}) > limit:
                 break
             page.append(said)
             files += rests_on
@@ -417,6 +459,29 @@ async def may_be_given(
         if not all(rule.file(path, version or None) for path, version in row["rested_on"]):
             return False
     return True
+
+
+async def inherit(connection: Connection, conversation: uuid.UUID, supplies: list[str]) -> None:
+    """A conversation given a text that drew on theory has, by that, been supplied what
+    the text drew on: recorded as its own supplies, to be held to the approval as its
+    own are, whenever it is (I-7-B1.2)."""
+    turn = await (
+        await connection.execute(
+            "SELECT turn_id FROM conversation_turns WHERE conversation_id = %s "
+            "AND state = 'intended' ORDER BY number DESC LIMIT 1",
+            (conversation,),
+        )
+    ).fetchone()
+    await connection.execute(
+        "INSERT INTO conversation_theory_supplies (supply_id, conversation_id, turn_id, project_id, "
+        "theory_id, version, components, files, approval_revision) "
+        "SELECT gen_random_uuid(), %s, %s, s.project_id, s.theory_id, s.version, s.components, "
+        "s.files, s.approval_revision FROM conversation_theory_supplies s "
+        "WHERE s.supply_id::text = ANY(%s) AND NOT EXISTS (SELECT 1 FROM "
+        "conversation_theory_supplies c WHERE c.conversation_id = %s AND c.theory_id = s.theory_id "
+        "AND c.components = s.components AND c.files = s.files)",
+        (conversation, None if turn is None else turn["turn_id"], list(supplies), conversation),
+    )
 
 
 async def of_conversation(connection: Connection, conversation: uuid.UUID) -> list[dict[str, Any]]:

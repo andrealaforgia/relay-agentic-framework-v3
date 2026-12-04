@@ -33,6 +33,9 @@ _INCOMING = "refs/relay/incoming"
 class Mirror:
     def __init__(self, path: Path) -> None:
         self._path = path
+        # Whether the last push accepted moved the remote's ref, rather than finding it
+        # already where it was sent (I-7-B1.11).
+        self.updated_the_ref = False
 
     async def pin_from(self, repository: str, ref: str, expected: str) -> None:
         """Fetch the commit `ref` points at, require it to be `expected`, and pin it.
@@ -265,6 +268,13 @@ class Mirror:
             redact=repository, timeout=timeout,
         )  # fmt: skip
         if status == 0:
+            # Accepted. Whether this push moved the ref is another thing: where the
+            # remote was already there, Git says `=` and has updated nothing (I-7-B1.11).
+            self.updated_the_ref = not any(
+                line.partition("\t")[0] == "="
+                and line.partition("\t")[2].partition("\t")[0].endswith(f":{ref}")
+                for line in output.decode(errors="replace").splitlines()
+            )
             return None
         for line in output.decode(errors="replace").splitlines():
             flag, _, rest = line.partition("\t")

@@ -74,7 +74,11 @@ def result_of(execution: dict[str, Any]) -> str:
 
 def baseline_key(command: dict[str, Any], execution: dict[str, Any]) -> str:
     image = (execution["enforced_policy"] or {}).get("image")
-    return f"baseline:{command['command']}:{execution['export']}:{image}:{result_of(execution)}"
+    # Everything executions are compared by, and what they showed (I-7-B1.10).
+    return (
+        f"baseline:{command['command']}:{execution['export']}:{image}:"
+        f"{execution['timeout_seconds']}:{result_of(execution)}"
+    )
 
 
 def history_of(command: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +121,8 @@ def history_of(command: dict[str, Any]) -> dict[str, Any]:
         "qualifying": [each["execution"] for each in qualifying],
         "others": others,
         "export": latest["export"],
+        "timeout_seconds": latest["timeout_seconds"],
+        "image": (latest["enforced_policy"] or {}).get("image"),
         "failing": bool(qualifying)
         and (qualifying[-1]["exit_code"] != 0 or (report or {}).get("verdict") == "FAILED"),
         "report": report,
@@ -124,10 +130,18 @@ def history_of(command: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def components_of(paths: list[str], shown_behaviours: list[dict[str, Any]]) -> list[str]:
+def components_of(
+    paths: list[str], shown_behaviours: list[dict[str, Any]], scopes: list[str]
+) -> list[str]:
+    """The components of a run: each top-level directory, each component a behaviour was
+    declared for, and the checkout's root (`.`) where anything is recorded of it: a
+    behaviour declared for the whole checkout, a claim scoped to it or to a file at the
+    root, or a command run there (I-7-B1.8)."""
     top = {each.split("/", 1)[0] for each in paths if "/" in each}
-    declared = {each["component"] for each in shown_behaviours if each["component"] != "."}
-    return sorted(top | declared)
+    declared = {each["component"] for each in shown_behaviours}
+    at_root = {each for each in paths if "/" not in each} | {"."}
+    root = {"."} if "." in declared or any(each in at_root for each in scopes) else set()
+    return sorted(top | declared | root)
 
 
 def question_scopes(question: dict[str, Any], by_claim: dict[str, dict[str, Any]],
@@ -159,6 +173,14 @@ def assess(
     paths = [each["path"] for each in run["rows"]]
     scopes = list(run["configuration"]["scopes"])
     gaps = [each["directory"] for each in run["gaps"]]
+
+    at_root = {each for each in paths if "/" not in each}
+
+    def inside(scope: str, component: str) -> bool:
+        """Whether a scope is in a component; the root's are `.` and its own files."""
+        if component == ".":
+            return scope == "." or scope in at_root
+        return _in(scope, component)
 
     def gate(
         name: str, holds: bool, rests_on: Any = None, why: str | None = None
@@ -194,18 +216,21 @@ def assess(
         if each["about"] == "baseline" and each["decision"] and each["decision"].get("accepts_limitation")
     }  # fmt: skip
     assessed = []
-    for component in components_of(paths, shown_behaviours):
+    recorded_scopes = [each["scope"] for each in claims_shown] + [
+        each["directory"] for each in commands
+    ]
+    for component in components_of(paths, shown_behaviours, recorded_scopes):
         covered = not scopes or any(_in(component, each) or each == "." for each in scopes)
         in_gap = [each for each in gaps if affects(each, component)]
         interfaces = [
             each for each in claims_shown
-            if each["kind"] == "interface" and _in(each["scope"], component) and supported(each)
+            if each["kind"] == "interface" and inside(each["scope"], component) and supported(each)
         ]  # fmt: skip
         dependencies = [
             each for each in claims_shown
-            if each["kind"] == "dependency" and _in(each["scope"], component) and supported(each)
+            if each["kind"] == "dependency" and inside(each["scope"], component) and supported(each)
         ]  # fmt: skip
-        mine = [each for each in shown_behaviours if _in(each["component"], component)]
+        mine = [each for each in shown_behaviours if inside(each["component"], component)]
         outcomes = [
             (each, part) for each in mine for part in each["parts"] if part["kind"] == "outcome"
         ]
@@ -226,7 +251,7 @@ def assess(
             gate("a behaviour of it has an inferred outcome", bool(inferred), sorted(set(inferred)),
                  "no behaviour declared for it has an outcome inferred from source or a test"),
         ]  # fmt: skip
-        of_it = [each for each in commands if _in(each["directory"], component)]
+        of_it = [each for each in commands if inside(each["directory"], component)]
         histories = [(each, history_of(each)) for each in of_it]
         reproducible = [
             (each, about) for each, about in histories if about["history"] == "reproducible"
@@ -234,6 +259,12 @@ def assess(
         contrary = [
             (each, about) for each, about in histories if about["history"] == "inconsistent"
         ]
+        # The one that satisfies the gates, where one does: whatever order they were
+        # proposed in (I-7-B1.10).
+        reproducible.sort(
+            key=lambda pair: (not pair[1]["operable_now"],
+                              bool(pair[1]["failing"] and pair[1]["key"] not in accepted))
+        )  # fmt: skip
         baseline = reproducible[0] if reproducible else None
         manifest = exports.get(baseline[1]["export"]) if baseline else None
         not_covered = []
@@ -267,7 +298,8 @@ def assess(
             claim["claim"]
             for each in mine for part in each["parts"] if part["kind"] in ("outcome", "failure_mode")
             for claim in part["claims"]
-            if any(about["standing"].split(":")[0] in DISPUTED for about in standing.get(claim["claim"], []))
+            # A challenge that was conceded is still a challenge of that claim (I-7-B1.9).
+            if any(about["standing"].startswith(DISPUTED) for about in standing.get(claim["claim"], []))
         })  # fmt: skip
         failing_unaccepted = bool(
             baseline and baseline[1]["failing"] and baseline[1]["key"] not in accepted

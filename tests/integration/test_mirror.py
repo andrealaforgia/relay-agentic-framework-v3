@@ -354,3 +354,22 @@ async def test_a_repository_that_never_answers_a_read_is_given_up_on_in_time(
                 await mirror.read_ref(address, "refs/heads/main", base=trunk, timeout=0.5)
     finally:
         silent.close()
+
+
+async def test_a_push_that_found_the_ref_already_there_did_not_move_it(tmp_path: Path) -> None:
+    """I-7-B1.11: Git accepts a push to a ref that is already at the commit, and says `=`.
+    That push moved nothing, and is not this installation's update of the ref."""
+    repository, trunk, candidate = subject_with_candidate(tmp_path)
+    git(repository, "update-ref", RELEASE, trunk)
+    mirror = Mirror(tmp_path / "control-plane" / "vat.git")
+    await mirror.pin_from(str(repository), ATTEMPT, candidate)
+    assert mirror.updated_the_ref is False
+
+    await mirror.advance(str(repository), candidate, RELEASE, expected=trunk, timeout=30)
+    assert mirror.updated_the_ref is True
+
+    again = Mirror(tmp_path / "control-plane" / "vat.git")
+    # Someone else put it there first: what was expected is no longer where the ref is.
+    assert await again.advance(str(repository), candidate, RELEASE, expected=trunk, timeout=30)
+    assert again.updated_the_ref is False
+    assert git(repository, "rev-parse", RELEASE) == candidate

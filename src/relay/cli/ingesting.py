@@ -801,7 +801,7 @@ async def _theory(
     if doing == "publish":
         assert run is not None
         made = await theory.publish(pool, project, run, secrets=known_secrets(os.environ))
-        files = await theory.project_files(pool, project, Path.cwd())
+        files = await theory.project_files(pool, project, known_secrets(os.environ))
         if not asked.json:
             if made["state"] == "accepted":
                 print(f"theory version {made['version']} of {project} is accepted (run {run})")
@@ -815,6 +815,8 @@ async def _theory(
                 )
             for name, state in files["files"].items():
                 print(_line("  ", f".relay/knowledge/{name}: {state}"))
+            if files.get("note"):
+                print(_line("  ", f".relay/knowledge: {files['note']}"))
         return ended(
             0 if made["state"] == "accepted" else 8, made["state"], None, **made, files=files
         )

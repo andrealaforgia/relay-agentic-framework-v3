@@ -10,6 +10,7 @@ provider session is lost, leaves all of it: `context` is what a new one is given
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Sequence
@@ -407,6 +408,52 @@ def _json(value: Any) -> Any:
     return None if value is None else Jsonb(value)
 
 
+async def held(pool: Pool, project_id: str, conversation: uuid.UUID, value: Any) -> Any:
+    """Whatever the Interpreter is about to be given, held to the approval as it is now:
+    a text written from theory that may no longer be given is replaced wherever it
+    appears, and a text that may be given is recorded as supplied to this conversation
+    (I-7-B1.1, I-7-B1.2). For every tool, not only those that read theory."""
+    from relay.ingest import understanding
+
+    async with pool.connection() as connection, connection.transaction():
+        rows = await (
+            await connection.execute(
+                "SELECT text, drew_on FROM analyses WHERE project_id = %s AND drew_on IS NOT NULL "
+                "UNION ALL SELECT text, drew_on FROM notes WHERE project_id = %s "
+                "AND drew_on IS NOT NULL UNION ALL SELECT problem, drew_on FROM features "
+                "WHERE project_id = %s AND drew_on IS NOT NULL",
+                (project_id, project_id, project_id),
+            )
+        ).fetchall()
+        if not rows:
+            return value
+        rules: dict[Any, Any] = {}
+        withheld: list[str] = []
+        whole = json.dumps(value, default=str)
+        for row in rows:
+            supplies = row["drew_on"]["supplies"]
+            if not await understanding.may_be_given(connection, supplies, rules=rules):
+                withheld.append(row["text"])
+            elif json.dumps(row["text"])[1:-1] in whole:
+                await understanding.inherit(connection, conversation, supplies)
+    # Longest first, so that a text containing another is replaced whole.
+    withheld.sort(key=len, reverse=True)
+
+    def scrub(each: Any) -> Any:
+        if isinstance(each, str):
+            for text in withheld:
+                if text and text in each:
+                    each = each.replace(text, understanding.WITHHELD)
+            return each
+        if isinstance(each, dict):
+            return {name: scrub(inner) for name, inner in each.items()}
+        if isinstance(each, list | tuple):
+            return [scrub(inner) for inner in each]
+        return each
+
+    return scrub(value) if withheld else value
+
+
 async def withheld_from(pool: Pool, conversation: uuid.UUID) -> int | None:
     """The first turn of a conversation in which it was supplied something of the
     project's theory that may not be given now; None where there is none. From that
@@ -587,7 +634,7 @@ async def context(
                 # The theory its problem was written from, where it was (I-7.8).
                 **(
                     {}
-                    if not each["drew_on"]
+                    if not each["drew_on"] or problems[each["feature_id"]] == understanding.WITHHELD
                     else {
                         "started_from_theory_versions": each["drew_on"]["versions"],
                         "components": each["drew_on"]["components"],
@@ -649,7 +696,11 @@ async def context(
                 "version": analysis["version"],
                 "feature": analysis["feature_id"],
                 "text": analysis_text,
-                **({} if not analysis["drew_on"] else {"drew_on_theory": analysis["drew_on"]}),
+                **(
+                    {}
+                    if not analysis["drew_on"] or analysis_text == understanding.WITHHELD
+                    else {"drew_on_theory": analysis["drew_on"]}
+                ),
                 "written": WRITTEN_BY,
                 "recorded_at": analysis["recorded_at"].isoformat(),
             }

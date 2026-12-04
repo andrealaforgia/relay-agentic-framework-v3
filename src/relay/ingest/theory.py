@@ -129,16 +129,9 @@ def identity_of(inputs: dict[str, Any]) -> str:
         "forgotten": run["forgotten_at"] is not None,
         "claims_revision": found["claims_revision"],
         "claims_digest": found["revisions"][-1]["digest"] if found["revisions"] else None,
-        "commands": [
-            {"command": each["command"], "grant": each["grant"],
-             "executions": [
-                 {name: execution[name] for name in ("execution", "state", "ended", "exit_code",
-                                                     "export", "image", "runner_report")}
-                 | {"captures": [(execution[stream] or {}).get("capture") for stream in ("stdout", "stderr")]}
-                 for execution in each["executions"]
-             ]}
-            for each in inputs["commands"]
-        ],
+        # Every fact a theory shows of a command and its executions: whatever of them
+        # changes makes another version (I-7-B1.6).
+        "commands": inputs["commands"],
         "exports": sorted(inputs["exports"]),
         "handoff": None if inputs["handoff"] is None else inputs["handoff"]["check"],
         "acknowledged": inputs["acknowledged"],
@@ -156,6 +149,8 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
     handoff = inputs["handoff"]
     if handoff is not None:
         handoff = {**handoff, "in_time": handoff["valid_until"] >= at.isoformat()
+                   # The check saw the remote's trunk at this run's commit (I-7-B1.12).
+                   and handoff["remote_commit"] == run["commit_hash"]
                    and handoff["commit"] == run["commit_hash"]}  # fmt: skip
     assessed = readiness.assess(
         run=run, claims_shown=everything, shown_behaviours=shown_behaviours,
@@ -308,10 +303,18 @@ def overview(content: dict[str, Any], version: int | None) -> bytes:
             f"`{part['intent']['decision']}`, claim `{part['intent']['claim']}`). Both claims "
             "are kept, each with its own evidence."
         )
+        stated = {each["claim"]: each["statement"] for each in content["claims"]}
         for otherwise in part["a_document_says_otherwise"]:
             for side in ("inferred", "document"):
+                # What each says, so that a reader can tell the two rules apart (I-7-B1.14).
+                confirmed = (
+                    " (the rule confirmed)"
+                    if otherwise[side]["claim"] == part["intent"]["claim"]
+                    else ""
+                )
                 said.append(
-                    f"  - {side}: claim `{otherwise[side]['claim']}`, "
+                    f"  - {side}{confirmed}: claim `{otherwise[side]['claim']}` says "
+                    f'"{claims._plain(stated.get(otherwise[side]["claim"], ""))}", citing '
                     + ", ".join(f"`{cited}`" for cited in otherwise[side]["citations"])
                 )
     if not marked:
@@ -405,7 +408,7 @@ async def publish(
                 (project, input_identity),
             )
         ).fetchone()
-        if same is not None:
+        if same is not None and not reasons:
             made = dict(same)  # the same inputs are the same version
         else:
             again = identity_of(await _inputs(connection, identity))
@@ -460,7 +463,12 @@ async def publish(
                 ).fetchone()
                 assert row is not None
                 version = row["next"]
-            files = files_of(content, version)
+            files = files_of(content, version) if state == "accepted" else {}
+            if state == "failed":
+                # What validation refused is not kept: only that it was, and why (I-7-B1.5).
+                content = {
+                    name: content[name] for name in ("schema", "project", "run", "snapshot")
+                } | {"withheld": "this candidate failed validation, and its content is not kept"}
             inserted = await (
                 await connection.execute(
                     "INSERT INTO ingest_theories (theory_id, project_id, run_id, version, state, "
@@ -509,6 +517,7 @@ async def derive_baselines(connection: Connection, inputs: dict[str, Any]) -> bo
         _, new = await questions._make(
             connection, inputs["found"], kind="baseline", key=about["key"],
             subject={"key": about["key"], "command": command["command"], "export": about["export"],
+                     "timeout_seconds": about["timeout_seconds"], "image": about["image"],
                      "argv": command["argv"], "directory": command["directory"],
                      "report": about["report"], "executions": about["qualifying"]},
             prompt=f"The baseline of {json.dumps(command['argv'])} in {command['directory']} fails "
@@ -523,34 +532,66 @@ async def derive_baselines(connection: Connection, inputs: dict[str, Any]) -> bo
     return made
 
 
-async def project_files(pool: Pool, project: str, root: Path) -> dict[str, Any]:
+async def project_files(
+    pool: Pool, project: str, secrets: tuple[str, ...] = (), hold: Hold | None = None
+) -> dict[str, Any]:
     """Write the accepted theory's two files, from the pointer and nothing else: the
-    version that is accepted now, whoever asks and whenever (I-7-R2.3). Each file is
-    written over nothing or over something Relay wrote; a person's edit is kept, and
-    said. What became of each file."""
+    version that is accepted now, whoever asks and whenever (I-7-R2.3). They are written
+    in the checkout the accepted run is of, wherever the command was run, and only if
+    that is still that project's checkout (I-7-B1.3). The publication lock is held from
+    the read of the pointer until both files are written: a slower writer cannot put an
+    older version over a newer (I-7-B1.4). Each file is written over nothing or over
+    something Relay wrote; a person's edit is kept, and said. A version that holds what
+    is now known to be secret is not written (I-7-B1.5)."""
     async with pool.connection() as connection:
+        before = await accepted_of(connection, project)
+    if before is None:
+        return {"version": None, "files": {}}
+    found = await runs.read(pool, str(before["run_id"]))
+    assert found is not None
+    try:
+        source = await runs.source_of(pool, runs.Asked(Path(found["root"]), project=project))
+    except Refused as refused:
+        return {"version": before["version"], "files": {}, "note": f"not written: {refused}"}
+    if str(source.root) != found["root"]:
+        return {"version": before["version"], "files": {},
+                "note": f"not written: the run is of the checkout at {found['root']}, and what "
+                        f"is there now is inside the checkout at {source.root}"}  # fmt: skip
+    if hold is not None:
+        await hold("before the files")
+    async with pool.connection() as connection, connection.transaction():
+        await runs._lock(connection, project)
         accepted = await accepted_of(connection, project)
-        if accepted is None:
-            return {"version": None, "files": {}}
+        assert accepted is not None
         ours = await (
             await connection.execute(
                 "SELECT files FROM ingest_theories WHERE project_id = %s AND files IS NOT NULL",
                 (project,),
             )
         ).fetchall()
-    files = files_of(accepted["content"], accepted["version"])
-    said: dict[str, str] = {}
-    try:
-        place = projections.Place(root)
-    except projections.Boundary as refused:
-        raise runs.BoundaryRefused(str(refused)) from None
-    with place:
-        held = place.knowledge()
-        for name, data in files.items():
-            written = {each["files"][name] for each in ours if name in each["files"]}
-            left = projections.advance(held, name, data, written | {projections.digest(data)})
-            said[name] = "at this version" if left is None else left
-    return {"version": accepted["version"], "theory": str(accepted["theory_id"]), "files": said}
+        files = files_of(accepted["content"], accepted["version"])
+        said: dict[str, str] = {}
+        for data in files.values():
+            try:
+                clean = redact_text(data.decode(), secrets) == data.decode()
+            except Unclassifiable:
+                clean = False
+            if not clean:
+                return {"version": accepted["version"], "files": {},
+                        "note": "not written: the accepted version holds a value that is now "
+                                "known to be secret. Publish a run that does not"}  # fmt: skip
+        try:
+            place = projections.Place(source.root)
+        except projections.Boundary as refused:
+            raise runs.BoundaryRefused(str(refused)) from None
+        with place:
+            held = place.knowledge()
+            for name, data in files.items():
+                written = {each["files"][name] for each in ours if name in each["files"]}
+                left = projections.advance(held, name, data, written | {projections.digest(data)})
+                said[name] = "at this version" if left is None else left
+    return {"version": accepted["version"], "theory": str(accepted["theory_id"]), "files": said,
+            "in": str(source.root)}  # fmt: skip
 
 
 # The handoff check, and whether an assessment still applies.

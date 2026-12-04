@@ -223,7 +223,9 @@ class Server:
 
     async def call(self, name: str, arguments: Any) -> Any:
         tool, do = self._tools[name]
-        return await do(**_check(tool, {} if arguments is None else arguments))
+        done = await do(**_check(tool, {} if arguments is None else arguments))
+        # One rule for everything given to the Interpreter (I-7-B1.1, I-7-B1.2).
+        return await conversations.held(self._pool, self._project, self._conversation, done)
 
     async def _status(self) -> Any:
         return await reading.status(self._pool, self._project)
@@ -244,7 +246,14 @@ class Server:
             raise Refused(str(none)) from none
 
     async def _ledger(self, subject: str | None = None, since: int = 0) -> Any:
-        return await reading.ledger(self._pool, self._project, subject, since)
+        # What ingest recorded is given by `understanding`, held to the approval; its
+        # events name paths, commands and claims, and are not given here (I-7-B1.1).
+        return [
+            {**each, "payload": {"withheld": "an ingest event: `understanding` gives what "
+                                             "Relay holds of the project"}}
+            if each["event"].startswith("ingest.") else each
+            for each in await reading.ledger(self._pool, self._project, subject, since)
+        ]  # fmt: skip
 
     async def _costs(self, feature: str | None = None) -> Any:
         try:

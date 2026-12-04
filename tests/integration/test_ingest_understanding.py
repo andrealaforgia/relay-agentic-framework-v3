@@ -7,6 +7,7 @@ Stand-ins only: no model is called."""
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -86,9 +87,13 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
         "kind": "structure",
         "withheld": understanding.A_PERSONS,
     }
-    assert by_claim[plain["entry"]]["citations"] == [
-        {"path": CODE, "lines": [1, 1], "version": "commit", "relationship": "supports", "file_kind": "source"}
-    ]  # fmt: skip
+    [cited] = by_claim[plain["entry"]]["citations"]
+    # The exact source: path, lines, version and the content's identity (I-7-B1.14).
+    assert cited == {"path": CODE, "lines": [1, 1], "version": "commit", "content": content,
+                     "relationship": "supports", "file_kind": "source"}  # fmt: skip
+    assert by_claim[plain["entry"]]["review_standing"] == []
+    assert context["understanding"]["does_that_still_apply"]["applies"] in ("no", "not known")
+    assert context["understanding"]["records"][0]["as"].startswith("assessed")
     whole = await server.call("understanding", {"component": "billing"})
     assert whole["records"][0]["discovered"] is False and whole["records"][0]["claims"] == 3
     assert whole["records"][0]["blockers"]["gate"] >= 1
@@ -135,6 +140,17 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     assert feature["a_newer_theory_is_accepted"] is True and MARKER in feature["problem"]
     assert await conversations.withheld_from(database, talk) is None
 
+    # Another conversation is given the first one's analysis while that may be given, and
+    # writes from it. What it was given goes with what it writes (I-7-B1.2).
+    other_talk = await conversations.open_conversation(database, "shop")
+    other_server = Server(relay, "shop", other_talk)
+    elsewhere = await conversations.begin_turn(database, other_talk, "What was found?", "m")
+    told_there = await other_server.call("context", {})
+    assert MARKER in told_there["analysis"]["text"]
+    quoted = await other_server.call("record_analysis", {"text": f"As found: {MARKER}."})
+    await conversations.settle_turn(database, elsewhere.turn_id, "applied", reply="As found.")
+    assert quoted["analysis"] == 2
+
     # The approval is narrowed: uncommitted source may no longer be given.
     await world.allow("claude")
     assert await conversations.withheld_from(database, talk) == 1  # the session is not resumed
@@ -149,13 +165,25 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     assert MARKER not in told, told
     assert (
         context["analysis"]["text"] == understanding.WITHHELD
-        and context["analysis"]["version"] == 1
+        and context["analysis"]["version"] == 2
     )
+    assert "drew_on_theory" not in context["analysis"]
+    assert await conversations.withheld_from(database, other_talk) is not None
     assert (
         context["notes"][0]["question"] == understanding.WITHHELD
         and context["notes"][0]["note"] == note["note"]
     )
     assert context["features"][0]["problem"] == understanding.WITHHELD
+    assert "components" not in context["features"][0]  # names are held as words are
+    # Every tool, not only those that read theory (I-7-B1.1).
+    for tool in ("ledger", "status", "roadmap", "context"):
+        given = await server.call(tool, {})
+        assert MARKER not in json.dumps(given, default=str), tool
+    ledger = await server.call("ledger", {})
+    assert all(
+        each["payload"] == {"withheld": "an ingest event: `understanding` gives what Relay holds of the project"}
+        for each in ledger if each["event"].startswith("ingest.")
+    ) and any(each["event"] == "feature.opened" for each in ledger)  # fmt: skip
     assert before[0]["the_product_owner_said"] == "What do we know of billing?"
     assert before[0]["the_interpreters_reply_is"] == understanding.WITHHELD
     assert (
@@ -183,16 +211,21 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     )
 
     # In pages: a continuation is of the version, and a record too large is said to be.
-    fits_one = 2 * len(json.dumps(by_claim[plain["entry"]]).encode()) + 10
+    whole_page = await understanding.supply(
+        database, "shop", other, component="billing", section="claims"
+    )
+    fits_one = understanding._size(whole_page) - 1  # it cannot all be on one page
     one = await understanding.supply(
         database, "shop", other, component="billing", section="claims", limit=fits_one
     )
-    assert len(one["records"]) == 1 and one["more"] == 2 and one["next"]["after"] == 1
+    assert one["more"] >= 1 and one["next"]["after"] == len(one["records"])
     read, following = list(one["records"]), one["next"]
+    assert understanding._size(one) <= fits_one and following is not None
     while following is not None:
         assert following["version"] == 2 and following["component"] == "billing"
         rest = await understanding.supply(database, "shop", other, **following, limit=fits_one)
         read, following = read + rest["records"], rest["next"]
+        assert understanding._size(rest) <= fits_one
     assert [each["claim"] for each in read] == [each["claim"] for each in page["records"]]
     tiny = await understanding.supply(
         database, "shop", other, component="billing", section="claims", limit=300
@@ -225,3 +258,34 @@ async def test_a_project_that_was_never_ingested_has_no_understanding_and_nothin
     assert await conversations.record_analysis(database, talk, "Nothing is known yet.") == 1
     assert (await conversations.analysis_of(database, "shop", 1))["drew_on"] is None  # type: ignore[index]
     assert await conversations.withheld_from(database, talk) is None
+
+
+def test_a_part_is_its_kind_and_its_position_and_the_root_is_a_component() -> None:
+    """I-7-B1.7, I-7-B1.8: no database needed, only the rule."""
+    from relay.ingest import inventory
+
+    call = uuid.uuid7()
+    rule = understanding.Rule(
+        {"in_force": True, "with_uncommitted": False, "revision": 1},
+        [{"path": "app.py", "version": "commit", "state": inventory.CLASSIFIED, "reason": None,
+          "kind": "source"}],
+        {}, {call: ["app.py"]}, (),
+    )  # fmt: skip
+    assert rule.component(".") and not rule.component("web")
+
+    def part(kind: str, text: str) -> dict[str, Any]:
+        return {"kind": kind, "position": 1, "state": "inferred", "text": text, "claims": [],
+                "differs_from_a_confirmed_rule": False, "intent": None}  # fmt: skip
+
+    said, _ = understanding._behaviour(
+        rule,
+        {"behaviour": "b", "component": ".", "call": str(call),
+         "parts": [part("stimulus", "An amount is sent."), part("outcome", "It is accepted."),
+                   part("failure_mode", "A negative amount is refused.")]},
+        {},
+    )  # fmt: skip
+    assert [(each["kind"], each["text"]) for each in said["parts"]] == [
+        ("stimulus", "An amount is sent."),
+        ("outcome", "It is accepted."),
+        ("failure_mode", "A negative amount is refused."),
+    ]

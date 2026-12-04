@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -167,12 +168,15 @@ async def test_a_theory_is_published_whole_or_the_accepted_one_stands(
     ]  # fmt: skip
     assert content["not_known"]["observed"].startswith("nothing")
 
-    files = await theory.project_files(handing.database, "shop", shop)
+    files = await theory.project_files(handing.database, "shop")
     assert files["files"] == {"theory.json": "at this version", "overview.md": "at this version"}
     written = json.loads((shop / ".relay/knowledge/theory.json").read_text())
     overview = (shop / ".relay/knowledge/overview.md").read_text()
     assert written["version"] == 1 and written["schema"] == "relay.theory/1"
     assert "the implementation differs from a rule the Product Owner confirmed" in overview
+    # What each side says, and which is the rule confirmed (I-7-B1.14).
+    assert 'says "VAT is 20 per cent."' in overview and 'says "VAT is 25 per cent."' in overview
+    assert f"document (the rule confirmed): claim `{by_key['doc']}`" in overview
     assert (
         str(decision["decision_id"]) in overview
         and by_key["code"] in overview
@@ -180,7 +184,7 @@ async def test_a_theory_is_published_whole_or_the_accepted_one_stands(
     )
     before = (shop / ".relay/knowledge/theory.json").read_bytes()
     (shop / ".relay/knowledge/overview.md").unlink()
-    assert (await theory.project_files(handing.database, "shop", shop))["files"][
+    assert (await theory.project_files(handing.database, "shop"))["files"][
         "overview.md"
     ] == "at this version"
     assert (shop / ".relay/knowledge/theory.json").read_bytes() == before
@@ -197,7 +201,7 @@ async def test_a_theory_is_published_whole_or_the_accepted_one_stands(
 
     # A person's edit of a projection is kept, and fails nothing.
     (shop / ".relay/knowledge/overview.md").write_text("my notes\n")
-    left = await theory.project_files(handing.database, "shop", shop)
+    left = await theory.project_files(handing.database, "shop")
     assert (
         "not as Relay wrote it" in left["files"]["overview.md"]
         and left["files"]["theory.json"] == "at this version"
@@ -690,3 +694,123 @@ async def test_publishing_readiness_and_the_handoff_check_through_the_commands(
     # It is one of what a theory rests on: published again, it is another version.
     newer = json.loads(with_no_terminal(["ingest", "publish", "--json"], shell, root).out)
     assert (newer["state"], newer["version"]) == ("accepted", 2)
+
+
+async def test_what_the_first_review_of_the_built_slice_found(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-7-B1.3 to I-7-B1.6, I-7-B1.8 to I-7-B1.10, I-7-B1.12, I-7-B1.14."""
+    from tests.integration.person import with_no_terminal
+
+    by_key = await understood(handing)
+    first = await accepted_after(handing)
+
+    # B1.3: the files go to the accepted run's checkout, wherever the command is run.
+    (shop / "billing" / "deeper").mkdir()
+    published = with_no_terminal(
+        ["ingest", "publish", "--run", handing.identity], shell, shop / "billing"
+    )
+    assert published.code == 0, published.printed
+    assert (shop / ".relay/knowledge/theory.json").exists()
+    assert not (shop / "billing" / ".relay").exists()
+    elsewhere = await theory.project_files(handing.database, "shop")
+    assert elsewhere["in"] == str(shop) and elsewhere["files"]["theory.json"] == "at this version"
+
+    # B1.4: a slower writer reads the pointer under the lock it writes under: version 2
+    # accepted and written meanwhile is what stays.
+    await ran(handing, report=said(2))
+
+    async def overtaken(point: str) -> None:
+        await publish(handing)  # accepts version 2; its own files are written next
+        assert (await theory.project_files(handing.database, "shop"))["version"] == 2
+
+    slow = await theory.project_files(handing.database, "shop", hold=overtaken)
+    assert slow["version"] == 2
+    assert json.loads((shop / ".relay/knowledge/theory.json").read_text())["version"] == 2
+
+    # B1.5: what validation refuses now is not written, and the failed attempt keeps none of it.
+    statement = "Statement of adds."
+    refused = await publish(handing, secrets=(statement,))
+    assert refused["state"] == "failed" and "known to be secret" in refused["reasons"][0]
+    (shop / ".relay/knowledge/theory.json").unlink()
+    kept = await theory.project_files(handing.database, "shop", (statement,))
+    assert kept["files"] == {} and "known to be secret" in kept["note"]
+    assert not (shop / ".relay/knowledge/theory.json").exists()
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT content::text AS said FROM ingest_theories WHERE theory_id = %s",
+                (uuid.UUID(refused["theory"]),),
+            )
+        ).fetchone()
+    assert row is not None and statement not in row["said"]
+    still = await accepted(handing)
+    assert still is not None and still["version"] == 2
+
+    # B1.6: any fact of an execution the theory shows makes another version.
+    async with handing.database.connection() as connection:
+        await connection.execute("UPDATE ingest_verifications SET cleanup_owed = NOT cleanup_owed")
+    assert (await publish(handing))["version"] == 3
+
+    # B1.12: a handoff check that saw the remote's trunk elsewhere is not evidence.
+    async def moved(project: dict[str, Any], root: str) -> dict[str, Any]:
+        return {"repository": "r", "ref": "refs/heads/main", "commit": "b" * 40, "why": None}
+
+    await theory.handoff_check(
+        handing.database, "shop", handing.identity, doctor_says(), {}, observe=moved
+    )
+    billing = of((await accepted_after(handing))["content"], "billing")
+    assert (
+        gates(billing["maintenance_ready"])["a handoff check established every prerequisite"]
+        is False
+    )
+
+    # B1.14: the overview says what each side of a conflict says.
+    assert first["version"] == 1 and by_key
+
+
+def test_a_root_only_project_has_a_component_and_a_conceded_claim_is_still_disputed() -> None:
+    """I-7-B1.8, I-7-B1.9, I-7-B1.10."""
+    assert readiness.components_of(["app.py", "test_app.py"], [{"component": "."}], []) == ["."]
+    assert readiness.components_of(["app.py"], [], ["app.py"]) == ["."]
+    assert readiness.components_of(["app.py", "web/x.py"], [], []) == ["web"]
+    assert "challenged, and conceded by another provider (codex)".startswith(readiness.DISPUTED)
+
+    def one(number: int, timeout: int, **more: Any) -> dict[str, Any]:
+        return {"execution": str(number), "state": "ended", "ended": "exited", "outcome": "failed",
+                "exit_code": 1, "export": "e", "image": "i", "timeout_seconds": timeout, "proposal": "p",
+                "enforced_policy": {"image": "sha"}, "stdout": {"capture": "complete"},
+                "stderr": {"capture": "complete"}, "runner_report": said(2, failures=1), **more}  # fmt: skip
+
+    quick = readiness.history_of({"command": "c", "executions": [one(1, 5), one(2, 5)]})
+    slow = readiness.history_of({"command": "c", "executions": [one(1, 300), one(2, 300)]})
+    assert quick["key"] != slow["key"]
+
+
+async def test_the_baseline_is_one_that_holds_whatever_order_commands_were_proposed_in(
+    handing: Handing,
+) -> None:
+    """I-7-B1.10, I-7-B1.9: the first command's latest execution timed out, the second runs."""
+    await understood(handing)
+    for _ in range(2):
+        await ran(handing, report=said(2))
+    await ran(handing, ended="its time ran out", exit_code=None)
+    for _ in range(2):
+        await ran(handing, report=said(3), argv=("python", "-m", "unittest", "-v"))
+    billing = of((await accepted_after(handing))["content"], "billing")
+    assert gates(billing["verified"])["that baseline still runs"] is True
+    assert billing["baseline"]["report"]["counts"]["ran"] == 3
+
+    # A conceded challenge of the claim under the outcome keeps the gate from holding.
+    async with handing.database.connection() as connection:
+        inputs = await theory._inputs(connection, uuid.UUID(handing.identity))
+    content = theory.built(inputs, datetime.now(UTC))
+    under = content["behaviours"][0]["parts"][1]["claims"][0]["claim"]
+    assessed = readiness.assess(
+        run=inputs["run"], claims_shown=content["claims"], shown_behaviours=content["behaviours"],
+        questions_shown=content["questions"],
+        standing={under: [{"review": "r", "standing": "challenged, and conceded by another provider (codex)", "by": "x"}]},
+        commands=inputs["commands"], exports=inputs["exports"], handoff=None, acknowledged_integration=None,
+    )  # fmt: skip
+    billing = next(each for each in assessed["components"] if each["component"] == "billing")
+    assert gates(billing["verified"])["no claim under its outcomes is in dispute"] is False

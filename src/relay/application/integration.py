@@ -1004,7 +1004,8 @@ class Integration:
 
         try:
             await self._recover_the_pin(intent)
-            await self._mirror(intent["project_id"]).advance(
+            mirror = self._mirror(intent["project_id"])
+            await mirror.advance(
                 intent["repository"],
                 intent["candidate_revision"],
                 f"refs/heads/{intent['trunk']}",
@@ -1032,7 +1033,9 @@ class Integration:
                 return _receipt_of(await _intent(connection, intent_id))
         # The remote accepted this installation's push of this revision to this ref:
         # the one thing that establishes that it may integrate there (I-7-R3.1).
-        return await self._converged(intent_id, acknowledged=True)
+        # Where the remote was already at this revision, this push updated nothing, and
+        # shows no such thing (I-7-B1.11).
+        return await self._converged(intent_id, acknowledged=mirror.updated_the_ref)
 
     async def _heard(self, send_id: uuid.UUID, heard: str, reason: str) -> None:
         """Put on record what Git said to one send, and wait until it is."""
