@@ -14,6 +14,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,9 @@ from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 
-SCHEMA = "relay.theory/1"
+SCHEMA = "relay.theory/2"
+# How the two files are made from a version: what changes them makes another (I-7-B2.5).
+RENDERING = "relay.theory-files/2"
 THEORY, OVERVIEW = "theory.json", "overview.md"
 Hold = Callable[[str], Awaitable[None]]
 
@@ -55,8 +58,26 @@ async def observe_trunk(project: dict[str, Any], root: str) -> dict[str, Any]:
             "why": None if head else "the remote has no such ref"}  # fmt: skip
 
 
+def settled(commands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What a theory shows of the project's commands: only what is settled. An execution
+    that has not ended, whether one is owed cleanup, and how many uses a grant has had
+    change under no lock a publication holds, and are not part of it (I-7-B2.7)."""
+    return [
+        {**each,
+         "grant": None if each["grant"] is None
+         else {name: value for name, value in each["grant"].items() if name != "used"},
+         "executions": [
+             {name: value for name, value in execution.items() if name != "cleanup_owed"}
+             for execution in each["executions"] if execution["state"] == "ended"
+         ]}
+        for each in commands
+    ]  # fmt: skip
+
+
 async def _inputs(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
-    """Everything a candidate rests on, read in this transaction."""
+    """Everything a candidate rests on, read in this transaction: times in UTC, whatever
+    the session's (I-7-B2.10)."""
+    await connection.execute("SET LOCAL TIME ZONE 'UTC'")
     found = await claims._read(connection, run)
     record = await (
         await connection.execute("SELECT * FROM ingestion_runs WHERE run_id = %s", (run,))
@@ -100,7 +121,7 @@ async def _inputs(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
     return {
         "found": found,
         "run": {**dict(record), "rows": [dict(each) for each in rows], "gaps": [dict(each) for each in gaps]},
-        "commands": listed["commands"],
+        "commands": settled(listed["commands"]),
         "exports": exports,
         "handoff": None if handoff is None else {
             "check": str(handoff["check_id"]), "commit": handoff["commit_hash"],
@@ -125,6 +146,7 @@ def identity_of(inputs: dict[str, Any]) -> str:
     said = {
         "rules": readiness.RULES,
         "schema": SCHEMA,
+        "rendering": RENDERING,
         "run": str(run["run_id"]),
         "forgotten": run["forgotten_at"] is not None,
         "claims_revision": found["claims_revision"],
@@ -148,7 +170,7 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
     standing = reviews.standing(found)
     handoff = inputs["handoff"]
     if handoff is not None:
-        handoff = {**handoff, "in_time": handoff["valid_until"] >= at.isoformat()
+        handoff = {**handoff, "in_time": datetime.fromisoformat(handoff["valid_until"]) >= at
                    # The check saw the remote's trunk at this run's commit (I-7-B1.12).
                    and handoff["remote_commit"] == run["commit_hash"]
                    and handoff["commit"] == run["commit_hash"]}  # fmt: skip
@@ -206,51 +228,53 @@ async def validated(
     inputs: dict[str, Any],
     content: dict[str, Any],
     secrets: tuple[str, ...],
-) -> list[str]:
-    """Why a candidate cannot be a theory, with no model asked. None of these is that it
-    is partial (I-7 section 1)."""
+) -> list[tuple[str, str]]:
+    """Why a candidate cannot be a theory, with no model asked: each as a code, which is
+    kept, and what the operator is told, which is not, since it may name a path or a
+    claim (I-7-B2.6). None of these is that it is partial (I-7 section 1)."""
     run, found = inputs["run"], inputs["found"]
-    why: list[str] = []
+    why: list[tuple[str, str]] = []
     if run["state"] != "published":
-        why.append(f"the run is {run['state']}, and not published")
+        why.append(("the run is not published", f"the run is {run['state']}, and not published"))
     if run["forgotten_at"] is not None and run["include_dirty"]:
-        why.append("the run was forgotten: what it kept of uncommitted source is gone")
+        why.append(("the run was forgotten",
+                    "the run was forgotten: what it kept of uncommitted source is gone"))  # fmt: skip
     known = {each["claim"] for each in content["claims"]}
     rows = {each["path"]: each for each in run["rows"]}
     for claim in content["claims"]:
         for cited in claim["citations"]:
             row = rows.get(cited["path"])
             if row is None or row["content"] != cited["content"]:
-                why.append(
-                    f"claim {claim['claim']} cites {cited['path']} as the run does not have it"
-                )
+                why.append(("a citation is not of what the run has",
+                            f"claim {claim['claim']} cites {cited['path']} as the run does not have it"))  # fmt: skip
                 continue
             data = await claims._content(connection, run, {**row, "version": cited["version"]})
             if isinstance(data, str):
-                why.append(f"claim {claim['claim']}: {cited['path']}: {data}")
+                why.append(("a cited file could not be read",
+                            f"claim {claim['claim']}: {cited['path']}: {data}"))  # fmt: skip
             elif cited["lines"] and cited["lines"][1] > claims.lines_of(data):
-                why.append(
-                    f"claim {claim['claim']} cites lines of {cited['path']} that are not there"
-                )
+                why.append(("cited lines are not there",
+                            f"claim {claim['claim']} cites lines of {cited['path']} that are not there"))  # fmt: skip
     for relation in found["relations"]:
         if (
             relation["type"] == "contradicts"
             and not {str(relation["source_claim"]), str(relation["target_claim"])} <= known
         ):
-            why.append("a recorded contradiction has an end that is not in the theory")
+            why.append(("a contradiction has an end that is not in it",
+                        "a recorded contradiction has an end that is not in the theory"))  # fmt: skip
     for behaviour in content["behaviours"]:
         for part in behaviour["parts"]:
             if any(each["claim"] not in known for each in part["claims"]):
-                why.append(
-                    f"behaviour {behaviour['behaviour']} rests on a claim that is not in the theory"
-                )
+                why.append(("a behaviour rests on a claim that is not in it",
+                            f"behaviour {behaviour['behaviour']} rests on a claim that is not in the theory"))  # fmt: skip
+    whole = json.dumps(content, sort_keys=True, default=str)
     try:
-        if redact_text(json.dumps(content, sort_keys=True, default=str), secrets) != json.dumps(
-            content, sort_keys=True, default=str
-        ):
-            why.append("it holds a value that is known to be secret")
+        if redact_text(whole, secrets) != whole:
+            why.append(("it holds a value that is known to be secret",
+                        "it holds a value that is known to be secret"))  # fmt: skip
     except Unclassifiable:
-        why.append("redaction could not classify something in it")
+        why.append(("redaction could not classify something in it",
+                    "redaction could not classify something in it"))  # fmt: skip
     return why
 
 
@@ -364,9 +388,15 @@ async def publish(
     # that publication does not change what it is about to read (I-7-R3.5).
     async with pool.connection() as connection, connection.transaction():
         await runs._lock(connection, project)
-        before = await _inputs(connection, identity)
-        if before["run"]["project_id"] != project:
+        # The run is this project's before anything of it is read (I-7-B2.11).
+        whose = await (
+            await connection.execute(
+                "SELECT project_id FROM ingestion_runs WHERE run_id = %s", (identity,)
+            )
+        ).fetchone()
+        if whose is None or whose["project_id"] != project:
             raise Refused(f"{project} has no ingestion run {run}")
+        before = await _inputs(connection, identity)
         if await derive_baselines(connection, before):
             now = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
             assert now is not None
@@ -396,11 +426,15 @@ async def publish(
     input_identity = identity_of(inputs)
     digest = hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
     await at("built")
-    observed = await observe(dict(the_project), str(inputs["run"]["root"]))
-    await at("observed")
+    codes = [code for code, _ in reasons]
     async with pool.connection() as connection, connection.transaction():
-        # Under the lock every writer of a candidate's inputs takes (I-7-R3.3).
+        # Under the lock every writer of a candidate's inputs takes (I-7-R3.3); and the
+        # remote is read under it, so that what it said is of this moment (I-7-B2.7).
         await runs._lock(connection, project)
+        observed = await observe(dict(the_project), str(inputs["run"]["root"]))
+        answered = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
+        assert answered is not None
+        observed = {**observed, "answered_at": answered["at"].isoformat()}
         same = await (
             await connection.execute(
                 "SELECT * FROM ingest_theories WHERE project_id = %s AND input_identity = %s "
@@ -408,14 +442,15 @@ async def publish(
                 (project, input_identity),
             )
         ).fetchone()
-        if same is not None and not reasons:
+        if same is not None and not codes:
             made = dict(same)  # the same inputs are the same version
         else:
             again = identity_of(await _inputs(connection, identity))
             current = await accepted_of(connection, project)
             run_now = inputs["run"]
-            state, why = "accepted", list(reasons)
-            if reasons:
+            # What is kept of a refusal is its codes: the operator is told the rest.
+            state, why = "accepted", list(codes)
+            if codes:
                 state = "failed"
             elif again != input_identity:
                 state, why = "superseded", ["what it was built from changed before it was accepted"]
@@ -466,9 +501,9 @@ async def publish(
             files = files_of(content, version) if state == "accepted" else {}
             if state == "failed":
                 # What validation refused is not kept: only that it was, and why (I-7-B1.5).
-                content = {
-                    name: content[name] for name in ("schema", "project", "run", "snapshot")
-                } | {"withheld": "this candidate failed validation, and its content is not kept"}
+                content = {name: content[name] for name in ("schema", "project", "run")} | {
+                    "withheld": "this candidate failed validation, and its content is not kept"
+                }
             inserted = await (
                 await connection.execute(
                     "INSERT INTO ingest_theories (theory_id, project_id, run_id, version, state, "
@@ -502,6 +537,8 @@ async def publish(
         "theory": str(made["theory_id"]), "state": made["state"], "version": made["version"],
         "reasons": made["reasons"], "digest": made["digest"], "run": run,
         "trunk": made["trunk_observation"],
+        # For the operator, now: what each refusal was about. Not kept.
+        "details": [detail for _, detail in reasons],
     }  # fmt: skip
 
 
@@ -563,6 +600,11 @@ async def project_files(
         await runs._lock(connection, project)
         accepted = await accepted_of(connection, project)
         assert accepted is not None
+        if accepted["run_id"] != before["run_id"]:
+            # Another run's version was accepted meanwhile: its checkout is the one it is
+            # written in, by whoever accepted it (I-7-B2.4).
+            return {"version": accepted["version"], "files": {},
+                    "note": "not written here: a version of another run was accepted meanwhile"}  # fmt: skip
         ours = await (
             await connection.execute(
                 "SELECT files FROM ingest_theories WHERE project_id = %s AND files IS NOT NULL",
@@ -581,15 +623,27 @@ async def project_files(
                         "note": "not written: the accepted version holds a value that is now "
                                 "known to be secret. Publish a run that does not"}  # fmt: skip
         try:
-            place = projections.Place(source.root)
+            place = projections.Place(source.root, source.identity)
         except projections.Boundary as refused:
             raise runs.BoundaryRefused(str(refused)) from None
         with place:
             held = place.knowledge()
             for name, data in files.items():
-                written = {each["files"][name] for each in ours if name in each["files"]}
-                left = projections.advance(held, name, data, written | {projections.digest(data)})
+                # Every form Relay has written of this file, however it was rendered.
+                written = {
+                    digest for each in ours for key, digest in each["files"].items()
+                    if key == name or key.startswith(name + "#")
+                }  # fmt: skip
+                made = projections.digest(data)
+                left = projections.advance(held, name, data, written | {made})
                 said[name] = "at this version" if left is None else left
+                if left is None and made not in written:
+                    # Rendered anew for this version: recorded as Relay's (I-7-B2.5).
+                    await connection.execute(
+                        "UPDATE ingest_theories SET files = files || jsonb_build_object(%s::text, %s::text) "
+                        "WHERE theory_id = %s",
+                        (f"{name}#{made[:16]}", made, accepted["theory_id"]),
+                    )
     return {"version": accepted["version"], "theory": str(accepted["theory_id"]), "files": said,
             "in": str(source.root)}  # fmt: skip
 
@@ -721,7 +775,10 @@ async def applies_now(
         "its_handoff_check_is_in_time": said(
             # By the time the assessment itself says it is good until: nothing is written
             # when that time passes, and nothing needs to be. `at` is for tests.
-            None if check is None else check["valid_until"] >= (at or now["at"]).isoformat()
+            # Instants, compared as instants, in whatever zone each is written (I-7-B2.10).
+            None
+            if check is None
+            else datetime.fromisoformat(check["valid_until"]) >= (at or now["at"])
         ),
         "its_handoff_check_is_the_latest": said(
             None if check is None else str(now["latest"]) == check["check"]

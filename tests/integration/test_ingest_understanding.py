@@ -150,6 +150,18 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     assert feature["a_newer_theory_is_accepted"] is True and MARKER in feature["problem"]
     assert await conversations.withheld_from(database, talk) is None
 
+    # What the Interpreter prepares is its words too (I-7-B2.1); and a note whose words
+    # are a component's name withholds the note, and nothing else (I-7-B2.2).
+    third_turn_before = await conversations.begin_turn(database, talk, "Pause it.", "m")
+    made = await server.call(
+        "prepare",
+        {"action": "pause", "of": "F1", "why": f"Because of {MARKER}.", "reason": f"See {MARKER}."},
+    )
+    await server.call("note_question", {"text": "billing"})
+    await conversations.settle_turn(
+        database, third_turn_before.turn_id, "applied", reply="Prepared."
+    )
+
     # Another conversation is given the first one's analysis while that may be given, and
     # writes from it. What it was given goes with what it writes (I-7-B1.2).
     other_talk = await conversations.open_conversation(database, "shop")
@@ -185,6 +197,16 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     )
     assert context["features"][0]["problem"] == understanding.WITHHELD
     assert "components" not in context["features"][0]  # names are held as words are
+    [waiting] = [
+        each for each in context["prepared_and_not_confirmed"] if each["code"] == made["prepared"]
+    ]
+    assert (
+        waiting["why"] == waiting["reason"] == understanding.WITHHELD
+        and waiting["action"] == "pause"
+    )
+    assert understanding.WITHHELD in [each["question"] for each in context["notes"]]
+    named = await server.call("understanding", {})
+    assert "billing" in [each["component"] for each in named["records"]]
     # Every tool, not only those that read theory (I-7-B1.1).
     for tool in ("ledger", "status", "roadmap", "context"):
         given = await server.call(tool, {})
@@ -250,7 +272,9 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
         )
         counted = (await supplied.fetchone())["n"]  # type: ignore[index]
     nothing = await understanding.supply(database, "shop", other)
-    assert nothing["withheld"].startswith("everything: no approval") and "records" not in nothing
+    # The version, and nothing of what it is of (I-7-B2.3).
+    assert set(nothing) == {"theory_version", "withheld"}
+    assert nothing["withheld"].startswith("everything: no approval")
     async with database.connection() as connection:
         supplied = await connection.execute(
             "SELECT count(*) AS n FROM conversation_theory_supplies"
@@ -299,3 +323,28 @@ def test_a_part_is_its_kind_and_its_position_and_the_root_is_a_component() -> No
         ("outcome", "It is accepted."),
         ("failure_mode", "A negative amount is refused."),
     ]
+
+
+def test_the_root_holds_its_files_and_not_its_directories() -> None:
+    """I-7-B2.8: readiness and the Interpreter agree about what is in `.`."""
+    from relay.ingest import inventory
+
+    def row(path: str) -> dict[str, Any]:
+        return {"path": path, "version": "commit", "state": inventory.CLASSIFIED, "reason": None,
+                "kind": "source"}  # fmt: skip
+
+    rule = understanding.Rule(
+        {"in_force": True, "with_uncommitted": False, "revision": 1},
+        [row("README.md"), row("billing/vat.py")], {}, {}, (),
+    )  # fmt: skip
+    assert rule.inside("README.md", ".") and rule.inside(".", ".")
+    assert not rule.inside("billing", ".") and not rule.inside("billing/vat.py", ".")
+    # The whole checkout can be named wherever any file may be given.
+    below = understanding.Rule(
+        {"in_force": True, "with_uncommitted": False, "revision": 1},
+        [row("billing/vat.py")],
+        {},
+        {},
+        (),
+    )
+    assert below.component(".") and below.nameable(".") and not below.nameable("web")

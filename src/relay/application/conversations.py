@@ -10,7 +10,6 @@ provider session is lost, leaves all of it: `context` is what a new one is given
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from collections.abc import Sequence
@@ -409,44 +408,55 @@ def _json(value: Any) -> Any:
 
 
 async def held(pool: Pool, project_id: str, conversation: uuid.UUID, value: Any) -> Any:
-    """Whatever the Interpreter is about to be given, held to the approval as it is now:
-    a text written from theory that may no longer be given is replaced wherever it
-    appears, and a text that may be given is recorded as supplied to this conversation
-    (I-7-B1.1, I-7-B1.2). For every tool, not only those that read theory."""
+    """Whatever the Interpreter is about to be given, held to the approval as it is now,
+    by what each field is: a feature's problem, wherever a tool gives one, is withheld
+    where the theory it was written from may no longer be given, and recorded as given
+    to this conversation where it may (I-7-B1.1, I-7-B1.2, I-7-B2.2). Analyses, notes
+    and prepared actions are given only by `context`, which holds them itself."""
     from relay.ingest import understanding
 
     async with pool.connection() as connection, connection.transaction():
         rows = await (
             await connection.execute(
-                "SELECT text, drew_on FROM analyses WHERE project_id = %s AND drew_on IS NOT NULL "
-                "UNION ALL SELECT text, drew_on FROM notes WHERE project_id = %s "
-                "AND drew_on IS NOT NULL UNION ALL SELECT problem, drew_on FROM features "
-                "WHERE project_id = %s AND drew_on IS NOT NULL",
-                (project_id, project_id, project_id),
+                "SELECT problem, drew_on FROM features WHERE project_id = %s "
+                "AND drew_on IS NOT NULL",
+                (project_id,),
             )
         ).fetchall()
         if not rows:
             return value
         rules: dict[Any, Any] = {}
-        withheld: list[str] = []
-        whole = json.dumps(value, default=str)
+        problems: dict[str, list[list[str]]] = {}
         for row in rows:
-            supplies = row["drew_on"]["supplies"]
+            problems.setdefault(row["problem"], []).append(row["drew_on"]["supplies"])
+        withheld: set[str] = set()
+        given: list[list[str]] = []
+
+        def found(each: Any) -> None:
+            if isinstance(each, dict):
+                for name, inner in each.items():
+                    if name == "problem" and isinstance(inner, str) and inner in problems:
+                        given.extend(problems[inner])
+                    found(inner)
+            elif isinstance(each, list | tuple):
+                for inner in each:
+                    found(inner)
+
+        found(value)
+        for supplies in given:
             if not await understanding.may_be_given(connection, supplies, rules=rules):
-                withheld.append(row["text"])
-            elif json.dumps(row["text"])[1:-1] in whole:
+                withheld |= {text for text, every in problems.items() if supplies in every}
+            else:
                 await understanding.inherit(connection, conversation, supplies)
-    # Longest first, so that a text containing another is replaced whole.
-    withheld.sort(key=len, reverse=True)
 
     def scrub(each: Any) -> Any:
-        if isinstance(each, str):
-            for text in withheld:
-                if text and text in each:
-                    each = each.replace(text, understanding.WITHHELD)
-            return each
         if isinstance(each, dict):
-            return {name: scrub(inner) for name, inner in each.items()}
+            return {
+                name: understanding.WITHHELD
+                if name == "problem" and isinstance(inner, str) and inner in withheld
+                else scrub(inner)
+                for name, inner in each.items()
+            }
         if isinstance(each, list | tuple):
             return [scrub(inner) for inner in each]
         return each
@@ -554,7 +564,7 @@ async def context(
         reviews = await reviews_under_way(connection, project_id)
         prepared = await (
             await connection.execute(
-                "SELECT code, verb, target, said, reason, why, prepared_by, prepared_at, "
+                "SELECT code, verb, target, said, reason, why, prepared_by, prepared_at, drew_on, "
                 "expires_at, consumed_by FROM prepared_actions p WHERE project_id = %s "
                 "AND ended IS NULL AND ("
                 # Waiting to be confirmed, and still good.
@@ -599,12 +609,16 @@ async def context(
             )
         ).fetchone()
 
-        async def given(text: str, drew_on: Any) -> str:
-            if not drew_on:
+        async def given(text: Any, drew_on: Any) -> Any:
+            """A text the Interpreter wrote, as it may be given now; given, it is
+            supplied again, to this conversation (I-7-B1.2)."""
+            if not drew_on or text is None:
                 return text
             key = ",".join(drew_on["supplies"])
             if key not in kept:
                 kept[key] = await understanding.may_be_given(connection, drew_on["supplies"])
+                if kept[key] and conversation is not None:
+                    await understanding.inherit(connection, conversation, drew_on["supplies"])
             return text if kept[key] else understanding.WITHHELD
 
         problems = {
@@ -614,6 +628,11 @@ async def context(
             None if analysis is None else await given(analysis["text"], analysis["drew_on"])
         )
         note_texts = {each["note_id"]: await given(each["text"], each["drew_on"]) for each in notes}
+        # What the Interpreter prepared is its words too (I-7-B2.1).
+        prepared_words = {
+            each["code"]: {name: await given(each[name], each["drew_on"]) for name in ("said", "reason", "why")}
+            for each in prepared
+        }  # fmt: skip
     understood = (
         {} if conversation is None
         else {"understanding": await understanding.supply(
@@ -674,9 +693,9 @@ async def context(
                 "code": each["code"],
                 "action": each["verb"],
                 "of": each["target"],
-                "text": each["said"],
-                "reason": each["reason"],
-                "why": each["why"],
+                "text": prepared_words[each["code"]]["said"],
+                "reason": prepared_words[each["code"]]["reason"],
+                "why": prepared_words[each["code"]]["why"],
                 "prepared_by": each["prepared_by"],
                 "state": (
                     "waiting to be confirmed"

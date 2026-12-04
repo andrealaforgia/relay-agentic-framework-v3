@@ -807,7 +807,7 @@ async def _theory(
                 print(f"theory version {made['version']} of {project} is accepted (run {run})")
             else:
                 print(_line("", f"not accepted ({made['state'].replace('_', ' ')}): "
-                                + "; ".join(made["reasons"])))  # fmt: skip
+                                + "; ".join(made["details"] or made["reasons"])))  # fmt: skip
                 print(
                     f"The accepted theory is unchanged: version {files['version']}."
                     if files["version"] is not None

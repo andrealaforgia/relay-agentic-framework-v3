@@ -294,9 +294,15 @@ class Server:
             # does: what cannot be done is refused here, and what can is kept with the
             # record as it was shown.
             decision = await deciding.resolve(self._relay, self._project, action, of, text, reason)
+            from relay.ingest import understanding
+
+            # Its words are the Interpreter's, written with whatever its conversation had
+            # been given of the project's theory (I-7-B2.1).
+            async with self._pool.connection() as connection:
+                drew_on = await understanding.drawn_on(connection, self._conversation)
             made = await prepared.prepare(
                 self._pool, self._project, action, decision.target_id or of, text, reason, why,
-                decision.shown, decision.basis, by=THE_INTERPRETER,
+                decision.shown, decision.basis, by=THE_INTERPRETER, drew_on=drew_on,
             )  # fmt: skip
         except (deciding.CannotDecide, LookupError, ValueError) as no:
             raise Refused(str(no)) from no

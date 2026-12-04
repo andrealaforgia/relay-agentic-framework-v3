@@ -51,6 +51,20 @@ class Rule:
         self.approval = approval if approval and approval["in_force"] else None
         self._rows = {each["path"]: each for each in rows}
         self._origins, self._scopes, self._secrets = origins, scopes, secrets
+        # The files at the root: a directory's name is not one of them (I-7-B2.8).
+        self._at_root = {path for path in self._rows if "/" not in path}
+
+    def inside(self, scope: str, component: str) -> bool:
+        """Whether a scope is in a component, as readiness has it: the root (`.`) holds
+        `.` and the files at the root, and nothing in a directory."""
+        if component == ".":
+            return scope == "." or scope in self._at_root
+        return _in(scope, component)
+
+    def nameable(self, scope: str) -> bool:
+        """Whether a scope may be named: `.`, a file that may be given, or a directory
+        with one in it (I-7-B2.3)."""
+        return scope == "." and self.component(".") or self.file(scope) or self.component(scope)
 
     def file(self, path: str, version: str | None = None) -> bool:
         row = self._rows.get(path)
@@ -69,9 +83,9 @@ class Rule:
             return None
 
     def component(self, name: str) -> bool:
-        """A component is named only where a file in it may be given. The root's files
-        are those with no directory (I-7-B1.8)."""
-        return any(_in(path, name) and self.file(path) for path in self._rows)
+        """A component is named only where a file in it may be given. `.` is the whole
+        checkout: named where any file may be (I-7-B1.8, I-7-B2.8)."""
+        return any((name == "." or _in(path, name)) and self.file(path) for path in self._rows)
 
     def drawn_on(self, origin: Any, cited: list[dict[str, Any]]) -> list[list[str]] | str:
         """The files a model's text may have drawn on, or why it is not given."""
@@ -92,6 +106,8 @@ class Rule:
         """A claim as it may be given, with what that rests on; or its identity and why not."""
         files = self.drawn_on(self._origins.get(claim["claim"]), claim["citations"])
         statement = None if isinstance(files, str) else self.text(claim["statement"])
+        if not isinstance(files, str) and not self.nameable(claim["scope"]):
+            files = NOT_NOW  # its scope names what may not be given
         if isinstance(files, str) or statement is None:
             why = files if isinstance(files, str) else UNREDACTABLE
             return {"claim": claim["claim"], "kind": claim["kind"], "withheld": why}, []
@@ -144,8 +160,6 @@ async def rule_of(
 
 
 def _in(scope: str, component: str) -> bool:
-    if component == ".":
-        return scope == "." or "/" not in scope
     return scope == component or scope.startswith(component + "/")
 
 
@@ -170,6 +184,8 @@ def _behaviour(rule: Rule, behaviour: dict[str, Any], given: dict[str, list[list
     under = {claim["claim"] for part in behaviour["parts"] for claim in part["claims"]}
     origin = uuid.UUID(behaviour["call"]) if behaviour["call"] else None
     files = rule.drawn_on(origin, [])
+    if not isinstance(files, str) and not rule.nameable(behaviour["component"]):
+        files = NOT_NOW
     # Positions start again for each kind: a part is its kind and its position (I-7-B1.7).
     words = {
         (part["kind"], part["position"]): rule.text(part["text"])
@@ -206,7 +222,7 @@ def _of_component(rule: Rule, content: dict[str, Any], component: dict[str, Any]
     standing = content.get("review_standing", {})
     claims = [
         rule.claim(each, standing.get(each["claim"])) for each in content["claims"]
-        if _in(each["scope"], name)
+        if rule.inside(each["scope"], name)
     ]  # fmt: skip
     # A behaviour may rest on claims scoped elsewhere: each is held to the same rule.
     everywhere = [rule.claim(each) for each in content["claims"]]
@@ -214,7 +230,7 @@ def _of_component(rule: Rule, content: dict[str, Any], component: dict[str, Any]
     behaviours = [
         _behaviour(rule, each, given)
         for each in content["behaviours"]
-        if _in(each["component"], name)
+        if rule.inside(each["component"], name)
     ]
     gates = [
         {"level": level, "gate": gate["gate"],
@@ -337,8 +353,10 @@ async def supply(
                     "readiness is by component: never of the repository.",
         }  # fmt: skip
         if rule.approval is None:
-            return {**head, "withheld": "everything: no approval to give this project's source "
-                                        f"to {PROVIDER} is in force (`relay ingest allow {PROVIDER}`)"}  # fmt: skip
+            # The version, and nothing of what it is of (I-7-B2.3).
+            return {"theory_version": accepted["version"],
+                    "withheld": "everything: no approval to give this project's source "
+                                f"to {PROVIDER} is in force (`relay ingest allow {PROVIDER}`)"}  # fmt: skip
         every = content["readiness"]["components"]
         named = [each for each in every if rule.component(each["component"])]
         files: list[list[str]] = []

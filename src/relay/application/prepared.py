@@ -10,6 +10,9 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Any
+
+from psycopg.types.json import Jsonb
 
 from relay.persistence.database import Pool
 
@@ -45,6 +48,7 @@ async def prepare(
     basis: str,
     good_for: timedelta = GOOD_FOR,
     by: str = "the command line",
+    drew_on: dict[str, Any] | None = None,
 ) -> Prepared:
     if not why.strip():
         raise ValueError("an action is prepared with why it is proposed")
@@ -52,9 +56,22 @@ async def prepare(
     async with pool.connection() as connection:
         await connection.execute(
             "INSERT INTO prepared_actions (code, project_id, verb, target, said, reason, why, "
-            "shown, basis, expires_at, prepared_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now() + %s, %s)",
-            (code, project_id, verb, target, said, reason, why.strip(), shown, basis, good_for, by),
+            "shown, basis, expires_at, prepared_by, drew_on) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now() + %s, %s, %s)",
+            (
+                code,
+                project_id,
+                verb,
+                target,
+                said,
+                reason,
+                why.strip(),
+                shown,
+                basis,
+                good_for,
+                by,
+                None if drew_on is None else Jsonb(drew_on),
+            ),  # fmt: skip
         )
     found = await find(pool, code)
     assert found is not None

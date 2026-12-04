@@ -16,7 +16,7 @@ import pytest
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from relay.ingest import claims, questions, readiness, runs, theory, verify
+from relay.ingest import claims, projections, questions, readiness, runs, theory, verify
 from relay.persistence.ledger import append_event, read_events
 from tests.integration.test_ingest import count
 from tests.integration.test_ingest_behaviours import (  # noqa: F401 - fixtures
@@ -172,7 +172,7 @@ async def test_a_theory_is_published_whole_or_the_accepted_one_stands(
     assert files["files"] == {"theory.json": "at this version", "overview.md": "at this version"}
     written = json.loads((shop / ".relay/knowledge/theory.json").read_text())
     overview = (shop / ".relay/knowledge/overview.md").read_text()
-    assert written["version"] == 1 and written["schema"] == "relay.theory/1"
+    assert written["version"] == 1 and written["schema"] == theory.SCHEMA
     assert "the implementation differs from a rule the Product Owner confirmed" in overview
     # What each side says, and which is the rule confirmed (I-7-B1.14).
     assert 'says "VAT is 20 per cent."' in overview and 'says "VAT is 25 per cent."' in overview
@@ -279,7 +279,8 @@ async def test_what_may_become_the_projects_accepted_theory(
     later = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
 
     async def overtaken(point: str) -> None:
-        if point == "observed":
+        # Before its acceptance's lock: the remote is read under that lock.
+        if point == "built":
             other = await theory.publish(handing.database, "shop", later)
             assert (other["state"], other["version"]) == ("accepted", 2)
 
@@ -747,9 +748,16 @@ async def test_what_the_first_review_of_the_built_slice_found(
     still = await accepted(handing)
     assert still is not None and still["version"] == 2
 
-    # B1.6: any fact of an execution the theory shows makes another version.
+    # B1.6, B2.7: what changes under no lock a publication holds is not in the theory:
+    # whether cleanup is owed changes nothing; an execution that ends makes a new version.
     async with handing.database.connection() as connection:
         await connection.execute("UPDATE ingest_verifications SET cleanup_owed = NOT cleanup_owed")
+    assert (await publish(handing))["version"] == 2
+    stored = await accepted(handing)
+    assert stored is not None and "cleanup_owed" not in json.dumps(
+        stored["content"]["verification"]
+    )
+    await ran(handing, report=said(2))
     assert (await publish(handing))["version"] == 3
 
     # B1.12: a handoff check that saw the remote's trunk elsewhere is not evidence.
@@ -814,3 +822,133 @@ async def test_the_baseline_is_one_that_holds_whatever_order_commands_were_propo
     )  # fmt: skip
     billing = next(each for each in assessed["components"] if each["component"] == "billing")
     assert gates(billing["verified"])["no claim under its outcomes is in dispute"] is False
+
+
+async def test_what_the_second_review_of_the_built_slice_found(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-7-B2.4 to I-7-B2.7, I-7-B2.9 to I-7-B2.11."""
+    from tests.integration.person import with_no_terminal
+
+    await understood(handing)
+    first = await accepted_after(handing)
+
+    # B2.11: a run that is not there is refused, and nothing is recorded.
+    rows = await count(handing.database, "ingest_theories")
+    with pytest.raises(runs.Refused, match="has no ingestion run"):
+        await theory.publish(handing.database, "shop", str(uuid.uuid7()))
+    assert await count(handing.database, "ingest_theories") == rows
+
+    # B2.4: the files are of the run whose pointer was read under the lock.
+    later = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+
+    async def another_accepted(point: str) -> None:
+        assert (await theory.publish(handing.database, "shop", later))["state"] == "accepted"
+
+    bound = await theory.project_files(handing.database, "shop", hold=another_accepted)
+    assert bound["files"] == {} and "another run was accepted meanwhile" in bound["note"]
+
+    # B2.5: what the rules and the rendering are is part of what a version is of; and a
+    # file Relay wrote for a version in another rendering is still Relay's.
+    async with handing.database.connection() as connection:
+        inputs = await theory._inputs(connection, uuid.UUID(handing.identity))
+    before = theory.identity_of(inputs)
+    original = theory.RENDERING
+    try:
+        theory.RENDERING = "relay.theory-files/1"
+        assert theory.identity_of(inputs) != before
+    finally:
+        theory.RENDERING = original
+    await theory.project_files(handing.database, "shop")
+    rendered_before = b"# an overview, as an earlier Relay rendered it\n"
+    (shop / ".relay/knowledge/overview.md").write_bytes(rendered_before)
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_theories SET files = jsonb_set(files, '{overview.md}', to_jsonb(%s::text)) "
+            "WHERE theory_id = (SELECT theory_id FROM ingest_accepted_theory WHERE project_id = 'shop')",
+            (projections.digest(rendered_before),),
+        )
+    rendered = await theory.project_files(handing.database, "shop")
+    assert rendered["files"]["overview.md"] == "at this version"
+    assert (shop / ".relay/knowledge/overview.md").read_bytes() != rendered_before
+    again = await theory.project_files(handing.database, "shop")
+    assert again["files"]["overview.md"] == "at this version"
+
+    # B2.6: a refusal is kept as codes; the details, which may name paths, are not kept.
+    statement = "Statement of adds."
+    refused = await theory.publish(handing.database, "shop", handing.identity, secrets=(statement,))
+    assert (
+        refused["reasons"] == ["it holds a value that is known to be secret"] and refused["details"]
+    )
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT content, reasons FROM ingest_theories WHERE theory_id = %s",
+                (uuid.UUID(refused["theory"]),),
+            )
+        ).fetchone()
+    assert row is not None and set(row["content"]) == {"schema", "project", "run", "withheld"}
+    events = [
+        each
+        for each in await read_events(handing.database, "shop")
+        if each.subject_id == refused["theory"]
+    ]
+    assert events[0].payload["reasons"] == ["it holds a value that is known to be secret"]
+
+    # B2.10: the same inputs read in another time zone are the same version; an instant
+    # compared in another zone is the same instant.
+    async with handing.database.connection() as connection:
+        await connection.execute("SET TIME ZONE 'Asia/Tokyo'")
+        async with connection.transaction():
+            elsewhere = await theory._inputs(connection, uuid.UUID(handing.identity))
+    assert theory.identity_of(elsewhere) == before
+    from datetime import timedelta, timezone
+
+    # The later run's theory is the accepted one now: its check is the one that counts.
+    await theory.handoff_check(handing.database, "shop", later, doctor_says(), {})
+    assert (await theory.publish(handing.database, "shop", later))["state"] == "accepted"
+    stored = await accepted(handing)
+    assert stored is not None
+    check = stored["content"]["readiness"]["handoff_check"]
+    good_until = datetime.fromisoformat(check["valid_until"])
+    half_an_hour_before = (good_until - timedelta(minutes=30)).astimezone(
+        timezone(timedelta(hours=1))
+    )
+    observed = {"repository": "r", "ref": "refs/heads/main", "commit": handing.commit, "why": None}
+    timely = await theory.applies_now(
+        handing.database, stored, observed=observed, configuration={}, worker_route_now=True,
+        at=half_an_hour_before,
+    )  # fmt: skip
+    assert timely["its_handoff_check_is_in_time"] == "yes"
+    assert first["version"] == 1
+
+
+async def test_a_withdrawn_command_holds_nothing_up(handing: Handing) -> None:
+    """I-7-B2.9: its history is kept; it is not a contrary result, and cannot be run."""
+    await understood(handing)
+    for _ in range(2):
+        await ran(handing, report=said(2))
+    await ran(handing, report=said(2), argv=("python", "-m", "pytest"))
+    await ran(handing, report=said(2, failures=1), exit_code=1, argv=("python", "-m", "pytest"))
+    async with handing.database.connection() as connection:
+        inputs = await theory._inputs(connection, uuid.UUID(handing.identity))
+    content = theory.built(inputs, datetime.now(UTC))
+    assert of(content, "billing")["contrary_results"] != []
+
+    def assessed(commands: list[dict[str, Any]]) -> dict[str, Any]:
+        found = readiness.assess(
+            run=inputs["run"], claims_shown=content["claims"], shown_behaviours=content["behaviours"],
+            questions_shown=content["questions"], standing={}, commands=commands,
+            exports=inputs["exports"], handoff=None, acknowledged_integration=None,
+        )  # fmt: skip
+        return next(each for each in found["components"] if each["component"] == "billing")
+
+    withdrawn = [
+        {**each, "grant": {**(each["grant"] or {}), "standing": "withdrawn", "in_force": False}}
+        if each["argv"][-1] == "pytest" else each
+        for each in inputs["commands"]
+    ]  # fmt: skip
+    billing = assessed(withdrawn)
+    assert billing["contrary_results"] == []
+    assert gates(billing["verified"])["no command of it gives a contrary result"] is True
+    assert gates(billing["verified"])["a baseline of it is reproducible"] is True

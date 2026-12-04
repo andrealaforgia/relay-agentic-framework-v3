@@ -20,7 +20,7 @@ from typing import Any
 
 from relay.ingest import behaviours, verify
 
-RULES = "relay.readiness/1"
+RULES = "relay.readiness/2"
 STATIC = ("source", "test")
 CLEARS = ("answered", "not_applicable")
 DISPUTED = ("challenged", "escalated", "information requested")
@@ -253,11 +253,19 @@ def assess(
         ]  # fmt: skip
         of_it = [each for each in commands if inside(each["directory"], component)]
         histories = [(each, history_of(each)) for each in of_it]
+        # A command whose grant is withdrawn keeps its history; it cannot be run again,
+        # and it holds nothing up (I-7-B2.9).
+        for each, about in histories:
+            if (each.get("grant") or {}).get("standing") == "withdrawn":
+                about["operable_now"] = False
+                about["withdrawn"] = True
         reproducible = [
             (each, about) for each, about in histories if about["history"] == "reproducible"
         ]
         contrary = [
-            (each, about) for each, about in histories if about["history"] == "inconsistent"
+            (each, about)
+            for each, about in histories
+            if about["history"] == "inconsistent" and not about.get("withdrawn")
         ]
         # The one that satisfies the gates, where one does: whatever order they were
         # proposed in (I-7-B1.10).
