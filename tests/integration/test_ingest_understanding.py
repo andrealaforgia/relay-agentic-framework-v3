@@ -29,6 +29,16 @@ from tests.integration.test_ingest_theory import ran, said
 MARKER = "zq-working-words-77"
 
 
+@pytest.fixture(autouse=True)
+def attempts_named_as_before() -> Any:
+    """`assemble` names this process's attempt refs under the installation; put that back,
+    or every later test in the process looks for its refs under another name."""
+    from relay.git.checkout import name_attempts_under
+
+    yield
+    name_attempts_under("")
+
+
 async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_as_it_is(
     database: AsyncConnectionPool, broker: redis.Redis, shop: Path, shell: dict[str, str],
     means: calls.Means, runner_image: str,
