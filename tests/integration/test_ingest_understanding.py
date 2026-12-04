@@ -207,6 +207,38 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     assert understanding.WITHHELD in [each["question"] for each in context["notes"]]
     named = await server.call("understanding", {})
     assert "billing" in [each["component"] for each in named["records"]]
+
+    # B3.1: the Product Owner confirms the action the Interpreter prepared; what the
+    # confirmation carried is held to that action's record wherever it is read.
+    from relay.application import prepared
+    from relay.application.stories import close_feature
+
+    confirming = HumanAction(
+        PRODUCT_OWNER, "confirm-pause", "F1", "pause", {"reason": f"See {MARKER}."}
+    )
+    await close_feature(database, "shop", confirming)
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE prepared_actions SET consumed_by = 'confirm-pause' WHERE code = %s",
+            (made["prepared"],),
+        )
+    [paused] = [
+        each for each in await server.call("ledger", {}) if each["event"] == "feature.paused"
+    ]
+    assert paused["payload"]["said"] == understanding.WITHHELD
+    assert paused["payload"]["request_id"] == "confirm-pause"
+
+    # B3.2: one the Interpreter prepared before what it drew on was recorded is withheld.
+    from relay.session.server import THE_INTERPRETER
+
+    old = await prepared.prepare(
+        database, "shop", "resume", "F1", None, None, "An older why.", "shown", "basis",
+        by=THE_INTERPRETER,
+    )  # fmt: skip
+    told_now = await conversations.context(database, "shop", talk)
+    [older] = [each for each in told_now["prepared_and_not_confirmed"] if each["code"] == old.code]
+    assert older["why"] == understanding.WITHHELD
+
     # Every tool, not only those that read theory (I-7-B1.1).
     for tool in ("ledger", "status", "roadmap", "context"):
         given = await server.call(tool, {})
@@ -216,6 +248,12 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
         each["payload"] == {"withheld": "an ingest event: `understanding` gives what Relay holds of the project"}
         for each in ledger if each["event"].startswith("ingest.")
     ) and any(each["event"] == "feature.opened" for each in ledger)  # fmt: skip
+    # B3.4, after the rest: another feature with the same words, stated by the Product Owner, is theirs.
+    same_words = HumanAction(PRODUCT_OWNER, "start-2", "", "start", {"problem": recorded["text"]})
+    assert (await relay.stories.start_feature("shop", same_words)).outcome == "started F2"
+    shown_status = await server.call("status", {})
+    problems = {each["feature"]: each["problem"] for each in shown_status["features"]}
+    assert problems == {"F1": understanding.WITHHELD, "F2": recorded["text"]}
     assert before[0]["the_product_owner_said"] == "What do we know of billing?"
     assert before[0]["the_interpreters_reply_is"] == understanding.WITHHELD
     assert (
@@ -233,14 +271,19 @@ async def test_the_interpreter_is_given_sourced_knowledge_held_to_the_approval_a
     await conversations.settle_turn(database, third.turn_id, "applied", reply="Here.")
     # The feature's own work is not touched: its problem is as it was approved.
     async with database.connection() as connection:
-        row = await (await connection.execute("SELECT problem, drew_on FROM features")).fetchone()
+        row = await (
+            await connection.execute(
+                "SELECT problem, drew_on FROM features WHERE feature_id = 'F1'"
+            )
+        ).fetchone()
         assert row is not None and MARKER in row["problem"] and row["drew_on"]["versions"] == [1]
     # A session of another conversation, afresh.
     other = await conversations.open_conversation(database, "shop")
     await conversations.begin_turn(database, other, "Hello.", "m")
-    assert MARKER not in json.dumps(
-        await conversations.context(database, "shop", other), default=str
-    )
+    afresh = await conversations.context(database, "shop", other)
+    # F2's problem is the Product Owner's own words, stated with no theory: it is theirs.
+    afresh["features"] = [each for each in afresh["features"] if each["feature"] != "F2"]
+    assert MARKER not in json.dumps(afresh, default=str)
 
     # In pages: a continuation is of the version, and a record too large is said to be.
     whole_page = await understanding.supply(
@@ -348,3 +391,81 @@ def test_the_root_holds_its_files_and_not_its_directories() -> None:
         (),
     )
     assert below.component(".") and below.nameable(".") and not below.nameable("web")
+
+
+def test_a_withheld_behaviour_does_not_name_its_component() -> None:
+    """I-7-B3.3: a component whose files may not be given is not named, even as the
+    component a withheld behaviour belongs to."""
+    from relay.ingest import inventory
+
+    rows = [
+        {"path": "billing/vat.py", "version": "commit", "state": inventory.CLASSIFIED,
+         "reason": None, "kind": "source"},
+        {"path": "billing/secret/notes.py", "version": "working", "state": inventory.CLASSIFIED,
+         "reason": None, "kind": "source"},
+    ]  # fmt: skip
+    rule = understanding.Rule(
+        {"in_force": True, "with_uncommitted": False, "revision": 1}, rows, {}, {}, ()
+    )
+    assert rule.component("billing") and not rule.component("billing/secret")
+    said, _ = understanding._behaviour(
+        rule,
+        {"behaviour": "b", "component": "billing/secret", "call": str(uuid.uuid7()),
+         "parts": [{"kind": "outcome", "position": 1, "state": "inferred", "text": "words",
+                    "claims": [], "differs_from_a_confirmed_rule": False, "intent": None}]},
+        {},
+    )  # fmt: skip
+    assert said["component"] is None and said["words_withheld"] == understanding.NOT_NOW
+    assert "billing/secret" not in json.dumps(said)
+
+
+async def test_a_record_that_fits_on_a_page_of_its_own_is_given(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-7-B3.9: too large only where it cannot be given alone."""
+    world = World(database, await a_run(database, shell, shop), means)
+    await world.allow("claude")
+    long = "VAT is added. " * 140  # about 2,000 characters: as long as a statement may be
+    by_key = await world.authored(
+        claim("long", CODE, [1, 1], kind="interface", statement=long.strip())
+    )
+    assert (await theory.publish(database, "shop", world.identity))["state"] == "accepted"
+    talk = await conversations.open_conversation(database, "shop")
+    await conversations.begin_turn(database, talk, "Tell me.", "m")
+    whole = await understanding.supply(
+        database, "shop", talk, component="billing", section="claims"
+    )
+    [record] = whole["records"]
+    # The page, with room for the continuation a page reserves.
+    alone = understanding._size(whole) + 300
+    assert understanding._size(record) > alone // 2  # it would not have fitted half a page
+    again = await understanding.supply(
+        database, "shop", talk, component="billing", section="claims", limit=alone
+    )
+    assert again["records"] == [record] and record["claim"] == by_key["long"]
+    assert "too_large" not in record
+
+
+def test_a_claim_whose_scope_may_not_be_named_is_withheld() -> None:
+    """I-7-B2.3: its citations may be given; its scope names what may not."""
+    from relay.ingest import inventory
+
+    rows = [
+        {"path": "billing/vat.py", "version": "commit", "state": inventory.CLASSIFIED,
+         "reason": None, "kind": "source"},
+        {"path": "billing/notes.py", "version": "working", "state": inventory.CLASSIFIED,
+         "reason": None, "kind": "source"},
+    ]  # fmt: skip
+    call = uuid.uuid7()
+    rule = understanding.Rule(
+        {"in_force": True, "with_uncommitted": False, "revision": 1}, rows,
+        {"c": call}, {call: ["billing/vat.py"]}, (),
+    )  # fmt: skip
+    cited = [{"path": "billing/vat.py", "lines": [1, 1], "version": "commit", "content": "git:x",
+              "relationship": "supports", "file_kind": "source"}]  # fmt: skip
+    base = {"claim": "c", "kind": "interface", "statement": "It adds VAT.", "asserted_status": "supported",
+            "disputed": False, "citations": cited}  # fmt: skip
+    given, _ = rule.claim({**base, "scope": "billing/vat.py"})
+    assert given["statement"] == "It adds VAT."
+    withheld, _ = rule.claim({**base, "scope": "billing/notes.py"})
+    assert withheld == {"claim": "c", "kind": "interface", "withheld": understanding.NOT_NOW}

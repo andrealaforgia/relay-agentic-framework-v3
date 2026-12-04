@@ -803,8 +803,15 @@ async def _theory(
         made = await theory.publish(pool, project, run, secrets=known_secrets(os.environ))
         files = await theory.project_files(pool, project, known_secrets(os.environ))
         if not asked.json:
-            if made["state"] == "accepted":
+            now = made["accepted_now"]
+            if made["state"] == "accepted" and now and now["version"] == made["version"]:
                 print(f"theory version {made['version']} of {project} is accepted (run {run})")
+            elif made["state"] == "accepted":
+                print(
+                    f"these inputs made theory version {made['version']} of {project}; the "
+                    f"version accepted now is {now['version'] if now else 'none'}"
+                    + (f", of run {now['run']}" if now else "")
+                )
             else:
                 print(_line("", f"not accepted ({made['state'].replace('_', ' ')}): "
                                 + "; ".join(made["details"] or made["reasons"])))  # fmt: skip
@@ -817,9 +824,11 @@ async def _theory(
                 print(_line("  ", f".relay/knowledge/{name}: {state}"))
             if files.get("note"):
                 print(_line("  ", f".relay/knowledge: {files['note']}"))
-        return ended(
-            0 if made["state"] == "accepted" else 8, made["state"], None, **made, files=files
+        # 0 only where what these inputs made is the version accepted now (I-7-B3.8).
+        current = (
+            made["accepted_now"] is not None and made["accepted_now"]["version"] == made["version"]
         )
+        return ended(0 if current else 8, made["state"], None, **made, files=files)
     async with pool.connection() as connection:
         accepted = await theory.accepted_of(connection, project)
         the_project = await (

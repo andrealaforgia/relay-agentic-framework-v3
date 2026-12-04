@@ -71,7 +71,7 @@ async def prepare(
                 good_for,
                 by,
                 None if drew_on is None else Jsonb(drew_on),
-            ),  # fmt: skip
+            ),
         )
     found = await find(pool, code)
     assert found is not None

@@ -299,7 +299,14 @@ class Server:
             # Its words are the Interpreter's, written with whatever its conversation had
             # been given of the project's theory (I-7-B2.1).
             async with self._pool.connection() as connection:
-                drew_on = await understanding.drawn_on(connection, self._conversation)
+                drew_on = await understanding.drawn_on(connection, self._conversation) or {
+                    # Recorded even when nothing was: so that no record is not mistaken
+                    # for an action from before these were kept (I-7-B3.2).
+                    "this_turn_read": None,
+                    "versions": [],
+                    "components": [],
+                    "supplies": [],
+                }
             made = await prepared.prepare(
                 self._pool, self._project, action, decision.target_id or of, text, reason, why,
                 decision.shown, decision.basis, by=THE_INTERPRETER, drew_on=drew_on,

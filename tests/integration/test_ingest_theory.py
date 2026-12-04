@@ -952,3 +952,133 @@ async def test_a_withdrawn_command_holds_nothing_up(handing: Handing) -> None:
     assert billing["contrary_results"] == []
     assert gates(billing["verified"])["no command of it gives a contrary result"] is True
     assert gates(billing["verified"])["a baseline of it is reproducible"] is True
+
+
+async def test_what_the_last_review_of_the_built_slice_found(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-7-B3.5 to I-7-B3.8."""
+    import asyncio
+
+    from tests.integration.person import with_no_terminal
+
+    await understood(handing)
+    first = await accepted_after(handing)
+
+    # B3.6: the digest of a new rendering is recorded before the file is replaced.
+    rendered_before = b"# an overview, as an earlier Relay rendered it\n"
+    (shop / ".relay/knowledge").mkdir(parents=True, exist_ok=True)
+    (shop / ".relay/knowledge/overview.md").write_bytes(rendered_before)
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_theories SET files = jsonb_set(files, '{overview.md}', to_jsonb(%s::text)) "
+            "WHERE theory_id = %s",
+            (projections.digest(rendered_before), first["theory_id"]),
+        )
+    original = projections.advance
+
+    def dies(held: int, name: str, *rest: Any) -> Any:
+        if name == "overview.md":
+            raise SystemExit("the process died before the file was replaced")
+        return original(held, name, *rest)
+
+    projections.advance = dies  # type: ignore[assignment]
+    try:
+        with pytest.raises(SystemExit):
+            await theory.project_files(handing.database, "shop")
+    finally:
+        projections.advance = original  # type: ignore[assignment]
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT files FROM ingest_theories WHERE theory_id = %s", (first["theory_id"],)
+            )
+        ).fetchone()
+    assert row is not None and any(key.startswith("overview.md#") for key in row["files"])
+
+    # B3.8: an older publication replayed says which version it made, and which is accepted now.
+    later = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    assert (await theory.publish(handing.database, "shop", later))["state"] == "accepted"
+    replayed = await publish(handing)
+    assert replayed["version"] == 1 and replayed["accepted_now"]["run"] == later
+    told = with_no_terminal(["ingest", "publish", "--run", handing.identity], shell, shop)
+    assert told.code == 8 and "the version accepted now is" in told.printed, told.printed
+    # B3.5: a proposal waits for the lock a publication's acceptance holds.
+    found = await runs.read(handing.database, handing.identity)
+    assert found is not None
+    export = verify.export_of(found)
+    async with handing.database.connection() as holding, holding.transaction():
+        await runs._lock(holding, "shop")
+
+        async def propose() -> None:
+            async with handing.database.connection() as connection, connection.transaction():
+                await verify.propose_in(
+                    connection, found, export, ["python", "-m", "pytest"], "billing", "operator"
+                )
+
+        waiting = asyncio.ensure_future(propose())
+        await asyncio.sleep(1.0)
+        assert not waiting.done()  # held until the publication's transaction ends
+    await asyncio.wait_for(waiting, 30)
+
+
+async def test_a_withdrawn_failing_command_is_not_asked_about(handing: Handing) -> None:
+    """I-7-B3.7: withdrawn before the question is derived, and after."""
+    await understood(handing)
+    for _ in range(2):
+        await ran(handing, report=said(2))
+    for _ in range(2):
+        await ran(handing, report=said(2, failures=1), exit_code=1, argv=("python", "-m", "pytest"))
+    async with handing.database.connection() as connection:
+        inputs = await theory._inputs(connection, uuid.UUID(handing.identity))
+    withdrawn = [
+        {**each, "grant": {**(each["grant"] or {}), "standing": "withdrawn", "in_force": False}}
+        if each["argv"][-1] == "pytest" else each
+        for each in inputs["commands"]
+    ]  # fmt: skip
+    async with handing.database.connection() as connection, connection.transaction():
+        assert await theory.derive_baselines(connection, {**inputs, "commands": withdrawn}) is False
+        # Derived while it was in force, then withdrawn: it holds nothing up.
+        assert await theory.derive_baselines(connection, inputs) is True
+    async with handing.database.connection() as connection:
+        inputs = await theory._inputs(connection, uuid.UUID(handing.identity))
+    content = theory.built(inputs, datetime.now(UTC))
+    assert [each["about"] for each in content["questions"]].count("baseline") == 1
+    withdrawn = [
+        {**each, "grant": {**(each["grant"] or {}), "standing": "withdrawn", "in_force": False}}
+        if each["argv"][-1] == "pytest" else each
+        for each in inputs["commands"]
+    ]  # fmt: skip
+    found = readiness.assess(
+        run=inputs["run"], claims_shown=content["claims"], shown_behaviours=content["behaviours"],
+        questions_shown=content["questions"], standing={}, commands=withdrawn,
+        exports=inputs["exports"], handoff=None, acknowledged_integration=None,
+    )  # fmt: skip
+    billing = next(each for each in found["components"] if each["component"] == "billing")
+    assert billing["held_up_by"] == []
+
+
+async def test_what_is_unsettled_or_written_in_another_zone_is_not_another_version(
+    handing: Handing,
+) -> None:
+    """I-7-B2.7, I-7-B2.10: an execution that has not ended is not part of a theory, and
+    an ended one's times are read in UTC whatever the session's zone."""
+    await understood(handing)
+    await ran(handing, report=said(2))
+    first = await accepted_after(handing)
+    async with handing.database.connection() as connection:
+        await connection.execute("SET TIME ZONE 'Asia/Tokyo'")
+        async with connection.transaction():
+            elsewhere = await theory._inputs(connection, uuid.UUID(handing.identity))
+    async with handing.database.connection() as connection, connection.transaction():
+        here = await theory._inputs(connection, uuid.UUID(handing.identity))
+    assert theory.identity_of(elsewhere) == theory.identity_of(here)
+    # Another execution reserved and started, and not ended: the same version.
+    execution = await ran(handing, report=said(2))
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_verifications SET state = 'started', ended_at = NULL, ended_as = NULL "
+            "WHERE execution_id = %s",
+            (uuid.UUID(execution),),
+        )
+    assert (await publish(handing))["version"] == first["version"]

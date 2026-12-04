@@ -533,7 +533,15 @@ async def publish(
                          "input_identity": input_identity},
             )  # fmt: skip
     await at("accepted")
+    # Which version these inputs made, and which is accepted now: two facts, which a
+    # replay of an older publication shows to differ (I-7-B3.8).
+    async with pool.connection() as connection:
+        now_accepted = await accepted_of(connection, project)
     return {
+        "accepted_now": None if now_accepted is None else {
+            "version": now_accepted["version"], "theory": str(now_accepted["theory_id"]),
+            "run": str(now_accepted["run_id"]),
+        },
         "theory": str(made["theory_id"]), "state": made["state"], "version": made["version"],
         "reasons": made["reasons"], "digest": made["digest"], "run": run,
         "trunk": made["trunk_observation"],
@@ -550,6 +558,8 @@ async def derive_baselines(connection: Connection, inputs: dict[str, Any]) -> bo
         about = readiness.history_of(command)
         if about["history"] != "reproducible" or not about["failing"]:
             continue
+        if (command.get("grant") or {}).get("standing") == "withdrawn":
+            continue  # it holds nothing up, and is not asked about (I-7-B3.7)
         counts = (about["report"] or {}).get("counts")
         _, new = await questions._make(
             connection, inputs["found"], kind="baseline", key=about["key"],
@@ -635,15 +645,18 @@ async def project_files(
                     if key == name or key.startswith(name + "#")
                 }  # fmt: skip
                 made = projections.digest(data)
+                if made not in written:
+                    # Rendered anew for this version: recorded as Relay's, and committed,
+                    # before the file is replaced. A crash between the two leaves a file
+                    # Relay knows to be its own (I-7-B2.5, I-7-B3.6).
+                    async with pool.connection() as recording:
+                        await recording.execute(
+                            "UPDATE ingest_theories SET files = files || "
+                            "jsonb_build_object(%s::text, %s::text) WHERE theory_id = %s",
+                            (f"{name}#{made[:16]}", made, accepted["theory_id"]),
+                        )
                 left = projections.advance(held, name, data, written | {made})
                 said[name] = "at this version" if left is None else left
-                if left is None and made not in written:
-                    # Rendered anew for this version: recorded as Relay's (I-7-B2.5).
-                    await connection.execute(
-                        "UPDATE ingest_theories SET files = files || jsonb_build_object(%s::text, %s::text) "
-                        "WHERE theory_id = %s",
-                        (f"{name}#{made[:16]}", made, accepted["theory_id"]),
-                    )
     return {"version": accepted["version"], "theory": str(accepted["theory_id"]), "files": said,
             "in": str(source.root)}  # fmt: skip
 

@@ -211,6 +211,8 @@ def _behaviour(rule: Rule, behaviour: dict[str, Any], given: dict[str, list[list
         "observed": "nothing: no execution is related to a behaviour",
     }  # fmt: skip
     if why:
+        if not rule.nameable(behaviour["component"]):
+            said["component"] = None  # its name is what may not be given (I-7-B3.3)
         return {**said, "words_withheld": why}, []
     return said, [*files, *(pair for claim in under for pair in given[claim])]
 
@@ -380,7 +382,11 @@ async def supply(
         page: list[Any] = []
         position = after
         for said, rests_on in records[after:]:
-            if _size(said) > limit // 2:
+            # Too large only where it cannot be given on a page of its own (I-7-B3.9).
+            alone = {**head, "records": [said], "more": len(records),
+                     "next": {"after": len(records), "version": accepted["version"],
+                              "component": component, "section": section}}  # fmt: skip
+            if _size(alone) > limit:
                 said = {
                     name: said[name] for name in ("claim", "behaviour", "component") if name in said
                 }

@@ -409,59 +409,93 @@ def _json(value: Any) -> Any:
 
 async def held(pool: Pool, project_id: str, conversation: uuid.UUID, value: Any) -> Any:
     """Whatever the Interpreter is about to be given, held to the approval as it is now,
-    by what each field is: a feature's problem, wherever a tool gives one, is withheld
-    where the theory it was written from may no longer be given, and recorded as given
-    to this conversation where it may (I-7-B1.1, I-7-B1.2, I-7-B2.2). Analyses, notes
-    and prepared actions are given only by `context`, which holds them itself."""
-    from relay.ingest import understanding
+    by the record each field is of, never by its words (I-7-B2.2, I-7-B3.4):
 
+    - a feature's `problem`, by that feature's own record, named beside it (`feature`,
+      `feature_id`, or an event's subject);
+    - what a confirmation carried (`said`, beside its `request_id`), by the record of the
+      action the Interpreter prepared and the Product Owner confirmed (I-7-B3.1). One
+      prepared before such records were kept is withheld (I-7-B3.2).
+
+    Each is withheld where what it drew on may no longer be given, and recorded as given
+    to this conversation where it may (I-7-B1.1, I-7-B1.2). Analyses, notes and actions
+    still waiting are given only by `context`, which holds each by its own record."""
+    from relay.ingest import understanding
+    from relay.session.server import THE_INTERPRETER
+
+    unknown = ["(not recorded)"]
     async with pool.connection() as connection, connection.transaction():
-        rows = await (
-            await connection.execute(
-                "SELECT problem, drew_on FROM features WHERE project_id = %s "
-                "AND drew_on IS NOT NULL",
-                (project_id,),
-            )
-        ).fetchall()
-        if not rows:
+        features = {
+            each["feature_id"]: (each["problem"], each["drew_on"]["supplies"])
+            for each in await (
+                await connection.execute(
+                    "SELECT feature_id, problem, drew_on FROM features WHERE project_id = %s "
+                    "AND drew_on IS NOT NULL",
+                    (project_id,),
+                )
+            ).fetchall()
+        }
+        confirmed = {
+            each["consumed_by"]: unknown if each["drew_on"] is None else each["drew_on"]["supplies"]
+            for each in await (
+                await connection.execute(
+                    "SELECT consumed_by, drew_on FROM prepared_actions WHERE project_id = %s "
+                    "AND prepared_by = %s AND consumed_by IS NOT NULL",
+                    (project_id, THE_INTERPRETER),
+                )
+            ).fetchall()
+        }
+        if not features and not confirmed:
             return value
         rules: dict[Any, Any] = {}
-        problems: dict[str, list[list[str]]] = {}
-        for row in rows:
-            problems.setdefault(row["problem"], []).append(row["drew_on"]["supplies"])
-        withheld: set[str] = set()
-        given: list[list[str]] = []
+        verdicts: dict[str, bool] = {}
 
-        def found(each: Any) -> None:
-            if isinstance(each, dict):
-                for name, inner in each.items():
-                    if name == "problem" and isinstance(inner, str) and inner in problems:
-                        given.extend(problems[inner])
-                    found(inner)
-            elif isinstance(each, list | tuple):
-                for inner in each:
-                    found(inner)
+        async def may(supplies: list[str]) -> bool:
+            key = ",".join(supplies)
+            if key not in verdicts:
+                verdicts[key] = supplies != unknown and await understanding.may_be_given(
+                    connection, supplies, rules=rules
+                )
+                if verdicts[key]:
+                    await understanding.inherit(connection, conversation, supplies)
+            return verdicts[key]
 
-        found(value)
-        for supplies in given:
-            if not await understanding.may_be_given(connection, supplies, rules=rules):
-                withheld |= {text for text, every in problems.items() if supplies in every}
-            else:
-                await understanding.inherit(connection, conversation, supplies)
+        async def walk(each: Any, feature: Any) -> Any:
+            if isinstance(each, list | tuple):
+                return [await walk(inner, feature) for inner in each]
+            if not isinstance(each, dict):
+                return each
+            if isinstance(each.get("event"), str) and each["event"].startswith("feature."):
+                feature = each.get("subject")
+            feature = each.get("feature", each.get("feature_id", feature))
+            out: dict[str, Any] = {}
+            for name, inner in each.items():
+                if name == "problem" and isinstance(inner, str):
+                    if feature is not None:
+                        # Named beside it: that feature's record governs it, and only that
+                        # (I-7-B3.4). One with no record of theory is the person's own.
+                        governing = (
+                            [features[feature][1]]
+                            if feature in features and features[feature][0] == inner
+                            else []
+                        )
+                    else:
+                        # Not named: every feature with these words governs it.
+                        governing = [
+                            supplies for problem, supplies in features.values() if problem == inner
+                        ]
+                    allowed = True
+                    for supplies in governing:
+                        allowed = await may(supplies) and allowed
+                    out[name] = inner if allowed else understanding.WITHHELD
+                elif name == "said" and each.get("request_id") in confirmed:
+                    allowed = await may(confirmed[each["request_id"]])
+                    out[name] = inner if allowed else understanding.WITHHELD
+                else:
+                    out[name] = await walk(inner, feature)
+            return out
 
-    def scrub(each: Any) -> Any:
-        if isinstance(each, dict):
-            return {
-                name: understanding.WITHHELD
-                if name == "problem" and isinstance(inner, str) and inner in withheld
-                else scrub(inner)
-                for name, inner in each.items()
-            }
-        if isinstance(each, list | tuple):
-            return [scrub(inner) for inner in each]
-        return each
-
-    return scrub(value) if withheld else value
+        return await walk(value, None)
 
 
 async def withheld_from(pool: Pool, conversation: uuid.UUID) -> int | None:
@@ -629,8 +663,18 @@ async def context(
         )
         note_texts = {each["note_id"]: await given(each["text"], each["drew_on"]) for each in notes}
         # What the Interpreter prepared is its words too (I-7-B2.1).
+        from relay.session.server import THE_INTERPRETER
+
+        # One the Interpreter prepared before what it drew on was recorded: not known,
+        # and so withheld (I-7-B3.2).
         prepared_words = {
-            each["code"]: {name: await given(each[name], each["drew_on"]) for name in ("said", "reason", "why")}
+            each["code"]: {
+                name: understanding.WITHHELD
+                if each["prepared_by"] == THE_INTERPRETER and each["drew_on"] is None
+                and each[name] is not None
+                else await given(each[name], each["drew_on"])
+                for name in ("said", "reason", "why")
+            }
             for each in prepared
         }  # fmt: skip
     understood = (

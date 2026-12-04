@@ -198,7 +198,13 @@ def assess(
     # A question blocks while the decision in force does not clear it. A failing
     # baseline is cleared only by an explicit acceptance of it as a limitation.
     blocking = []
+    withdrawn = {
+        each["command"] for each in commands
+        if (each.get("grant") or {}).get("standing") == "withdrawn"
+    }  # fmt: skip
     for question in questions_shown:
+        if question["about"] == "baseline" and question["subject"].get("command") in withdrawn:
+            continue  # a withdrawn command holds nothing up (I-7-B3.7)
         decision = question["decision"]
         cleared = decision is not None and (
             decision.get("accepts_limitation")

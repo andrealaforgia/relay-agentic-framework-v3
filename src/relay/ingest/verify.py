@@ -350,6 +350,11 @@ async def propose_in(
     """Record a proposal, once: the same command in the same directory of the same run
     is the same proposal, whoever proposes it again. The row, and whether it is new."""
     argv, directory = checked(argv, directory, export)
+    # Under the lock a publication's acceptance holds: a proposal is either among what a
+    # theory was built from, or after it (I-7-B3.5).
+    from relay.ingest import runs
+
+    await runs._lock(connection, run["project_id"])
     digest = _digest(argv, directory)
     before = await (
         await connection.execute(
