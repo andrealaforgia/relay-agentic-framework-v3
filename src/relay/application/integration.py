@@ -1275,21 +1275,6 @@ class Integration:
                 "UPDATE review_cycles SET state = 'integrated' WHERE cycle_id = %s",
                 (intent["cycle_id"],),
             )
-            await append_event(
-                connection,
-                intent["project_id"],
-                "behaviour.integrated",
-                subject_id=intent["behaviour_id"],
-                payload={
-                    "intent_id": str(intent_id),
-                    "revision": intent["candidate_revision"],
-                    "trunk": intent["trunk"],
-                    # Whether the remote acknowledged this push, or the revision was
-                    # only found on the trunk afterwards: the second shows no permission.
-                    "push_acknowledged": acknowledged,
-                },
-                correlation_id=row["correlation_id"],
-            )
             if acknowledged:
                 # The trunk moved under whatever theory of the project is accepted: said
                 # in the same transaction as the integration, so it exists exactly when
@@ -1314,6 +1299,21 @@ class Integration:
                     },
                     correlation_id=row["correlation_id"],
                 )  # fmt: skip
+            await append_event(
+                connection,
+                intent["project_id"],
+                "behaviour.integrated",
+                subject_id=intent["behaviour_id"],
+                payload={
+                    "intent_id": str(intent_id),
+                    "revision": intent["candidate_revision"],
+                    "trunk": intent["trunk"],
+                    # Whether the remote acknowledged this push, or the revision was
+                    # only found on the trunk afterwards: the second shows no permission.
+                    "push_acknowledged": acknowledged,
+                },
+                correlation_id=row["correlation_id"],
+            )
             # The last behaviour of a sealed list reaching trunk is what opens its
             # story's gate, here, in the transaction that records it.
             await evaluate_story_gate(connection, intent["project_id"], row["story_id"])

@@ -65,9 +65,9 @@ async def test_a_reviewed_candidate_that_passes_every_check_becomes_trunk(
     assert (await world.events())[-4:] == [
         "integration.checks_started",
         "integration.authorised",
-        "behaviour.integrated",
         # The trunk moved under whatever Relay understands of the project (I-8-R2.8).
         "ingest.knowledge_delta",
+        "behaviour.integrated",
     ]
     assert await world.column("SELECT state FROM integration_intents") == ["integrated"]
     assert await world.column("SELECT state FROM review_cycles") == ["integrated"]

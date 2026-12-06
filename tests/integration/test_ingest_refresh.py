@@ -766,3 +766,203 @@ async def test_a_turn_compares_against_the_trunk_it_observed(
         handing.database, "shop", talk, component="billing", secrets=()
     )
     assert second["since_accepted"]["observed_head"] == moved  # the turn's own observation
+
+
+# What the first breakage pass found no test reaching.
+
+
+async def test_a_changed_whole_file_a_manifest_and_relays_own_files(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-R1.2, I-8-R1.4: a whole-file citation of a file that changed is stale; a root
+    manifest makes every claim's impact unknown; a committed `.relay` file is no change."""
+    by_key = await understood(handing)
+    whole = handing.claim("whole", TEST, scope="billing")
+    whole["evidence"] = [{k: v for k, v in whole["evidence"][0].items() if k != "lines"}]
+    assert (await handing.hand_in([whole], []))["refused"] == []
+    await accepted_after(handing)
+    (shop / "billing" / "tests" / "test_vat.py").write_text("def test_vat():\n    assert True\n")
+    (shop / "pyproject.toml").write_text("[project]\nname = 'shop'\nversion = '2'\n")
+    (shop / ".relay" / "notes.txt").parent.mkdir(exist_ok=True)
+    (shop / ".relay" / "notes.txt").write_text("Relay's own\n")
+    git(shop, "add", "-f", ".relay/notes.txt")
+    commit(shop)
+    head = git(shop, "rev-parse", "HEAD")
+    async with handing.database.connection() as connection:
+        moved = await refresh.live(connection, (await accepted(handing)) or {}, head)
+    assert ".relay/notes.txt" not in moved["changed"] and "pyproject.toml" in moved["changed"]
+    done = await refreshed(handing, shop)
+    assert ".relay/notes.txt" not in done["changed"]
+    shown = await shown_of(handing, done["run"])
+    # Cited whole, and no longer the same bytes: stale, though its first line is unchanged.
+    assert shown["whole"]["lifecycle"] == "stale"
+    assert shown["whole"]["citations"][0]["stale"] == refresh.LINES
+    assert shown["tested"]["lifecycle"] == "current"  # line 1 of it is still line 1
+    # The root's manifest: every claim still current is of unknown impact, and says why.
+    assert shown["app"]["lifecycle"] == "current" and shown["app"]["impact"]["state"] == "unknown"
+    assert any("configuration, manifest" in cause for cause in shown["app"]["impact"]["causes"])
+    assert done["wide"] == ["."] and by_key
+
+
+async def test_a_claim_whose_author_was_supplied_a_changed_file_is_of_unknown_impact(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-8-R1.4: supplied, not read; carried, and doubtful until reanalysed."""
+    await standing.allowed(handing.database, handing.identity)
+    made = await calls.discover(
+        handing.database,
+        standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
+        means, project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert made["state"] == "applied"
+    await accepted_after(handing)
+    # A file the call was given, and its claim did not cite, changes.
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    shown = await shown_of(handing, (await refreshed(handing, shop))["run"])
+    assert shown["adds"]["lifecycle"] == "current" and shown["adds"]["impact"]["state"] == "unknown"
+    assert any(
+        "supplied files that changed: billing/vat.py" in c
+        for c in shown["adds"]["impact"]["causes"]
+    )
+
+
+async def test_an_operation_is_bound_once_whoever_binds_it(handing: Handing, shop: Path) -> None:
+    """I-8-R2.6: a second resumer's admission is refused before anything is spent."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        await refresh_flow.make_plan(connection, found)
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    bind = refresh_flow._binder(first["operation_id"], "call_id")
+    async with handing.database.connection() as connection, connection.transaction():
+        await bind(connection, uuid.uuid7())
+    with pytest.raises(runs.Refused, match="taken by another command"):
+        async with handing.database.connection() as connection, connection.transaction():
+            await bind(connection, uuid.uuid7())
+
+
+async def test_a_revision_reopens_the_parts_question_with_its_decision_kept(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-R2.4: the owner's decision stays on its rule; the question is open again."""
+    from relay.ingest import behaviours as behaviour_rules
+
+    receipt = await handing.hand_in(
+        [
+            handing.claim("rate", CODE, [2, 2], scope="billing", statement="VAT is 20 per cent."),
+            handing.claim("doc", DOC, [3, 3], scope="billing", statement="VAT is 25 per cent.",
+                          relations=[{"type": "contradicts", "key": "rate"}]),
+        ],
+        [behaviour("vat", [part("VAT is added at the rate.", "rate", "doc")])],
+    )  # fmt: skip
+    by_key = {each["key"]: each["claim"] for each in receipt["recorded"]}
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await claims._read(connection, uuid.UUID(handing.identity))
+        [(question, _)] = await questions.derive(
+            connection, found, behaviour_rules.shown(found, claims.shown(found))
+        )
+        await questions.answer(
+            connection, found, str(question["question_id"]), kind="answered", text="The document.",
+            intended=by_key["doc"], held_to="no decision", by="product-owner",
+        )  # fmt: skip
+    await accepted_after(handing)
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")  # changes nothing of the part
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        shown = {
+            each["key"]: each
+            for each in claims.shown(await claims._read(connection, uuid.UUID(run)))
+        }
+        [vat] = behaviour_rules.shown(
+            await claims._read(connection, uuid.UUID(run)), list(shown.values())
+        )
+        outcome = next(each for each in vat["parts"] if each["kind"] == "outcome")
+        await connection.execute(
+            "INSERT INTO ingest_resolutions (resolution_id, run_id, call_id, stage, kind, subject, "
+            "subject_key, action, text, claims) VALUES (%s, %s, %s, 'behaviour', 'part', %s, %s, "
+            "'revise', 'VAT is added at 25 per cent.', %s)",
+            (uuid.uuid7(), uuid.UUID(run), uuid.uuid7(),
+             json.dumps({"behaviour": vat["behaviour"], "kind": "outcome", "position": outcome["position"]}),
+             resolutions.target_key(vat["behaviour"], "outcome", outcome["position"]),
+             json.dumps([shown["doc"]["claim"]])),
+        )  # fmt: skip
+        assert await resolutions.end_stage(connection, found, "behaviour") == {
+            "applied": 1,
+            "contested": 0,
+        }
+    [carried] = questions.shown(await claims.read(handing.database, run))
+    assert (
+        carried["state"] == "reopened"
+        and carried["decision"]["intended_claim"] == shown["doc"]["claim"]
+    )
+    assert "revised by reanalysis" in carried["reopened"]["why"]
+
+
+async def test_where_a_component_was_verified_is_shown_and_earns_nothing(
+    handing: Handing, shop: Path
+) -> None:
+    """D-37: verification is of the commit it ran against."""
+    from tests.integration.test_ingest_theory import of, ran, said
+    from tests.integration.test_ingest_theory import understood as understood_billing
+
+    await understood_billing(handing)
+    for _ in range(2):
+        await ran(handing, report=said(2))
+    before = await accepted_after(handing)
+    assert of(before["content"], "billing")["verified"]["holds"] is True
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    made = await theory.publish(handing.database, "shop", run)
+    assert made["state"] == "accepted", made
+    billing = of((await accepted(handing))["content"], "billing")  # type: ignore[index]
+    assert billing["verified"]["holds"] is False
+    assert billing["verified_at"]["snapshot"]["commit"] == handing.commit
+    assert billing["verified_at"]["executions"] and billing["verified_at"]["earns"].startswith(
+        "nothing at this snapshot"
+    )
+
+
+async def test_a_resolution_rests_on_claims_its_reply_recorded(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-R2.4: one that rests on nothing recorded is rejected, with why."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    call = {
+        "call_id": uuid.uuid7(),
+        "stage": "behaviour",
+        "scopes": ["billing"],
+        "targets": {
+            "given": [{"target": "b:outcome:1", "behaviour": "b", "kind": "outcome", "position": 1}]
+        },
+    }
+    reply = {"claims": [], "resolutions": [
+        {"target": "b:outcome:1", "action": "confirm", "rests_on": ["never-recorded"]},
+        {"target": "elsewhere:outcome:1", "action": "confirm", "rests_on": []},
+    ]}  # fmt: skip
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        assert await resolutions.record(connection, found, call, reply, {}) == {
+            "staged": 0,
+            "rejected": 2,
+        }
+        reasons = {
+            each["subject_key"]: each["reason"]
+            for each in await (
+                await connection.execute("SELECT subject_key, reason FROM ingest_resolutions WHERE call_id = %s",
+                                         (call["call_id"],))
+            ).fetchall()
+        }  # fmt: skip
+    assert reasons["b:outcome:1"] == "it rests on no claim of this reply that was recorded"
+    assert reasons["elsewhere:outcome:1"] == "it is not one of the parts this call was given"
