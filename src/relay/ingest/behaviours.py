@@ -365,6 +365,19 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
                 and str(each["claim_id"]) in by_claim
             ]
             made = _part(part, under, by_claim, contradicts)
+            # Changed by a refresh's reanalysis: a reviewer judged the claims it rests on,
+            # never the change to the part (I-8-R3.6).
+            key = f"{identity}:{part['kind']}:{made['position']}"
+            changed = [
+                each for each in found.get("resolutions", [])
+                if each["kind"] == "part" and each["subject_key"] == key and each["state"] == "applied"
+            ]  # fmt: skip
+            if changed:
+                made["resolution"] = {
+                    "action": changed[-1]["action"], "call": str(changed[-1]["call_id"]),
+                    "before": changed[-1]["before"],
+                    "reviewed": "unreviewed: a reviewer judged the claims it rests on, not the change to the part",
+                }  # fmt: skip
             made["intent"] = _intent(found, str(identity), made, by_claim)
             # From the conflicting pair and the owner's choice: the rule that is meant is
             # one a claim inferred from the code contradicts; or it is no claim the part

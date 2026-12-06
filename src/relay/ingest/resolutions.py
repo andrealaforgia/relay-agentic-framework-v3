@@ -1,0 +1,361 @@
+"""Reanalysis that resolves (slice I-8, step 3): what a reply on a refresh run says should
+become of what the refresh could not show still stands.
+
+A claim is replaced by a new claim that `addresses` it. A part of a behaviour is
+confirmed, revised or retired by a behaviour reply that was given it as a target. Nothing
+is moved by itself: a part rests on a replacement only once a reply says what became of
+that part. Every resolution is staged when its reply is applied, and takes effect when
+its stage has ended; two replies about one record contest it, and the Product Owner
+chooses between them (I-8-R2.4, I-8-R3.1, I-8-R3.4)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+from relay.ingest import behaviours, claims, questions, understanding
+from relay.persistence.database import Connection
+
+MOST_TARGETS = 40
+ACTIONS = ("confirm", "revise", "retire")
+
+
+def target_key(behaviour: str, kind: str, position: int) -> str:
+    return f"{behaviour}:{kind}:{position}"
+
+
+def _inside(scope: str, scopes: tuple[str, ...]) -> bool:
+    return not scopes or any(scope == s or scope.startswith(s + "/") or s == "." for s in scopes)
+
+
+async def _origins_of(connection: Connection, calls: set[str]) -> list[str]:
+    """Calls whose supplied files a text rests on, with the calls their targets rested
+    on, through every refresh (I-8-R3.2)."""
+    seen: set[str] = set()
+    todo = {each for each in calls if each}
+    while todo:
+        seen |= todo
+        rows = await (
+            await connection.execute(
+                "SELECT targets FROM ingest_calls WHERE call_id::text = ANY(%s) AND targets IS NOT NULL",
+                (sorted(todo),),
+            )
+        ).fetchall()
+        todo = {
+            origin for row in rows for target in row["targets"]["given"]
+            for origin in target["origins"] if origin not in seen
+        }  # fmt: skip
+    return sorted(seen)
+
+
+async def targets_for(
+    connection: Connection, run: dict[str, Any], scopes: tuple[str, ...], provider: str,
+    secrets: tuple[str, ...],
+) -> dict[str, Any]:  # fmt: skip
+    """The parts a behaviour call on a refresh run is given to resolve: those in its
+    scope resting on a claim that is stale or of unknown impact, and not yet resolved;
+    each with its words only where everything they rest on may be given to this provider;
+    at most `MOST_TARGETS`, the rest deferred (I-8-R2.4, I-8-R3.1)."""
+    found = await claims._read(connection, run["run_id"])
+    shown = claims.shown(found)
+    doubtful = {each["claim"] for each in shown if each["lifecycle"] == "stale" or each["impact"]}
+    resolved = {
+        each["subject_key"]
+        for each in await (
+            await connection.execute(
+                "SELECT subject_key FROM ingest_resolutions WHERE run_id = %s AND kind = 'part' "
+                "AND state IN ('applied', 'staged')",
+                (run["run_id"],),
+            )
+        ).fetchall()
+    }
+    rule = await understanding.rule_of(connection, run, secrets, provider)
+    origins = {each["claim"]: each for each in shown}
+    candidates, withheld = [], 0
+    for behaviour in behaviours.shown(found, shown):
+        if not _inside(behaviour["component"], scopes):
+            continue
+        for part in behaviour["parts"]:
+            under = [each["claim"] for each in part["claims"]]
+            key = target_key(behaviour["behaviour"], part["kind"], part["position"])
+            if key in resolved or not any(each in doubtful for each in under):
+                continue
+            # Its words go only where the call that wrote them, and every claim under the
+            # part, may be given to this provider now.
+            files = rule.drawn_on(
+                None if behaviour["call"] is None else uuid.UUID(behaviour["call"]), []
+            )
+            given_claims = [rule.claim(origins[each])[0] for each in under if each in origins]
+            if isinstance(files, str) or any("withheld" in each for each in given_claims):
+                withheld += 1
+                continue
+            calls = {behaviour["call"]} | {
+                str(each["origin_call"]) for each in found["claims"]
+                if str(each["claim_id"]) in under and each.get("origin_call")
+            }  # fmt: skip
+            candidates.append({
+                "target": key, "behaviour": behaviour["behaviour"], "kind": part["kind"],
+                "position": part["position"], "words": part["text"],
+                "digest": hashlib.sha256(part["text"].encode()).hexdigest(),
+                "claims": under, "origins": await _origins_of(connection, {c for c in calls if c}),
+            })  # fmt: skip
+    return {
+        "given": candidates[:MOST_TARGETS],
+        "deferred": [each["target"] for each in candidates[MOST_TARGETS:]],
+        "withheld": withheld,
+    }
+
+
+def briefing_section(targets: list[dict[str, Any]]) -> str:
+    """What a behaviour call is told of the parts it is asked to resolve."""
+    if not targets:
+        return ""
+    lines = [
+        "",
+        (
+            "Relay holds these parts of behaviours, from an earlier analysis of this project, "
+            "and can no longer show that they still hold. For each, say in `resolutions` "
+            "whether it is confirmed (it holds as written), revised (say what holds now, in "
+            "`text`), or retired (the behaviour no longer has it), and name in `rests_on` the "
+            "keys of your claims that show it. Say nothing of one you cannot tell from the "
+            "files: it stays unresolved."
+        ),
+    ]
+    for each in targets:
+        lines.append(f"- target `{each['target']}` ({each['kind']}): {json.dumps(each['words'])}")
+    return "\n".join(lines)
+
+
+async def record(
+    connection: Connection, run: dict[str, Any], call: dict[str, Any], reply: dict[str, Any],
+    recorded: dict[str, str],
+) -> dict[str, int]:  # fmt: skip
+    """Stage what a reply says should become of stale or doubtful records, in the
+    transaction that applies the reply. A claim it `addresses` must be one of this run
+    that is stale or of unknown impact, in the call's scope; a part, one of the call's
+    targets; and what either rests on, claims of this reply that were recorded. What does
+    not hold is recorded as rejected, with why."""
+    shown = {
+        each["claim"]: each for each in claims.shown(await claims._read(connection, run["run_id"]))
+    }
+    scopes = tuple(call["scopes"] or ())
+    targets = {each["target"]: each for each in ((call.get("targets") or {}).get("given") or [])}
+    staged = rejected = 0
+
+    async def stage(kind: str, subject: dict[str, Any], key: str, action: str, text: str | None,
+                    resting: list[str], why: str | None) -> None:  # fmt: skip
+        nonlocal staged, rejected
+        made = await connection.execute(
+            "INSERT INTO ingest_resolutions (resolution_id, run_id, call_id, stage, kind, subject, "
+            "subject_key, action, text, claims, state, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s) ON CONFLICT (call_id, subject_key) DO NOTHING",
+            (uuid.uuid7(), run["run_id"], call["call_id"], call["stage"], kind, Jsonb(subject), key,
+             action, text, Jsonb(resting), "rejected" if why else "staged", why),
+        )  # fmt: skip
+        if made.rowcount and not why:
+            staged += 1
+        elif made.rowcount:
+            rejected += 1
+
+    for claim in reply.get("claims", []):
+        old = claim.get("addresses")
+        if not old:
+            continue
+        new = recorded.get(claim.get("key", ""))
+        target = shown.get(old)
+        why = (
+            "the claim it addresses is not one of this run" if target is None
+            else "the claim it addresses is current: there is nothing to resolve"
+            if target["lifecycle"] != "stale" and not target["impact"]
+            else "the claim it addresses is outside the call's scope" if not _inside(target["scope"], scopes)
+            else "it was not recorded" if new is None else None
+        )  # fmt: skip
+        await stage(
+            "claim", {"claim": old}, f"claim:{old}", "replace", None, [new] if new else [], why
+        )
+    for resolution in reply.get("resolutions", []):
+        key = resolution.get("target", "")
+        target = targets.get(key)
+        resting = [recorded[k] for k in resolution.get("rests_on", []) if k in recorded]
+        action = resolution.get("action")
+        why = (
+            "it is not one of the parts this call was given" if target is None
+            else f"its action is one of {', '.join(ACTIONS)}" if action not in ACTIONS
+            else "a revision says what holds now, in `text`" if action == "revise" and not resolution.get("text")
+            else "it rests on no claim of this reply that was recorded" if not resting
+            else None
+        )  # fmt: skip
+        subject = {} if target is None else {
+            "behaviour": target["behaviour"], "kind": target["kind"], "position": target["position"],
+        }  # fmt: skip
+        await stage("part", subject, key, action or "", resolution.get("text"), resting, why)
+    return {"staged": staged, "rejected": rejected}
+
+
+async def _apply_one(
+    connection: Connection, run: dict[str, Any], resolution: dict[str, Any]
+) -> None:
+    subject = resolution["subject"]
+    if resolution["kind"] == "claim":
+        old, new = uuid.UUID(subject["claim"]), uuid.UUID(resolution["claims"][0])
+        before = await (
+            await connection.execute(
+                "SELECT lifecycle, impact FROM ingest_claims WHERE claim_id = %s", (old,)
+            )
+        ).fetchone()
+        await connection.execute(
+            "UPDATE ingest_claims SET lifecycle = 'stale', impact = %s WHERE claim_id = %s",
+            (
+                Jsonb(
+                    {"state": "superseded", "by": str(new), "causes": ["replaced by reanalysis"]}
+                ),
+                old,
+            ),
+        )
+        await connection.execute(
+            "INSERT INTO ingest_claim_relations (source_claim, target_claim, type) VALUES (%s, %s, "
+            "'supersedes') ON CONFLICT DO NOTHING",
+            (new, old),
+        )
+        recorded_before = None if before is None else dict(before)
+    else:
+        behaviour = uuid.UUID(subject["behaviour"])
+        # A target is named as parts are shown, from one; they are stored from nought.
+        kind, position = subject["kind"], subject["position"] - 1
+        part = await (
+            await connection.execute(
+                "SELECT text FROM ingest_behaviour_parts WHERE behaviour_id = %s AND kind = %s AND position = %s",
+                (behaviour, kind, position),
+            )
+        ).fetchone()
+        under = await (
+            await connection.execute(
+                "SELECT claim_id FROM ingest_behaviour_part_claims WHERE behaviour_id = %s AND kind = %s "
+                "AND position = %s",
+                (behaviour, kind, position),
+            )
+        ).fetchall()
+        recorded_before = {"text": None if part is None else part["text"],
+                           "claims": [str(each["claim_id"]) for each in under]}  # fmt: skip
+        await connection.execute(
+            "DELETE FROM ingest_behaviour_part_claims WHERE behaviour_id = %s AND kind = %s AND position = %s",
+            (behaviour, kind, position),
+        )
+        if resolution["action"] == "retire":
+            await connection.execute(
+                "DELETE FROM ingest_behaviour_parts WHERE behaviour_id = %s AND kind = %s AND position = %s",
+                (behaviour, kind, position),
+            )
+        else:
+            if resolution["action"] == "revise":
+                await connection.execute(
+                    "UPDATE ingest_behaviour_parts SET text = %s WHERE behaviour_id = %s AND kind = %s "
+                    "AND position = %s",
+                    (resolution["text"], behaviour, kind, position),
+                )
+            for claim in resolution["claims"]:
+                await connection.execute(
+                    "INSERT INTO ingest_behaviour_part_claims (behaviour_id, kind, position, claim_id) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (behaviour, kind, position, uuid.UUID(claim)),
+                )
+        if resolution["action"] in ("revise", "retire"):
+            # The owner's decision stays on its rule; the question is open again (I-8-R2.4).
+            await connection.execute(
+                "UPDATE ingest_questions SET reopened = %s WHERE run_id = %s AND subject_kind = 'part' "
+                "AND subject_key = %s",
+                (Jsonb({"why": f"the part was {resolution['action']}d by reanalysis",
+                        "resolution": str(resolution["resolution_id"])}),
+                 run["run_id"], questions.part_key(subject["behaviour"], kind, subject["position"])),
+            )  # fmt: skip
+    await connection.execute(
+        "UPDATE ingest_resolutions SET state = 'applied', before = %s WHERE resolution_id = %s",
+        (Jsonb(json.loads(json.dumps(recorded_before, default=str))), resolution["resolution_id"]),
+    )
+
+
+async def end_stage(connection: Connection, run: dict[str, Any], stage: str) -> dict[str, int]:
+    """Apply what a stage staged, once the stage has ended: each record one reply spoke
+    of is resolved; a record two replies spoke of is contested, and becomes a question
+    (I-8-R3.4). In the caller's transaction."""
+    rows = [
+        dict(each)
+        for each in await (
+            await connection.execute(
+                "SELECT * FROM ingest_resolutions WHERE run_id = %s AND stage = %s AND state = 'staged' "
+                "ORDER BY recorded_at",
+                (run["run_id"], stage),
+            )
+        ).fetchall()
+    ]
+    by_subject: dict[str, list[dict[str, Any]]] = {}
+    for each in rows:
+        by_subject.setdefault(each["subject_key"], []).append(each)
+    applied = contested = 0
+    found = await claims._read(connection, run["run_id"])
+    for key, these in by_subject.items():
+        if len(these) == 1:
+            await _apply_one(connection, run, these[0])
+            applied += 1
+            continue
+        for each in these:
+            await connection.execute(
+                "UPDATE ingest_resolutions SET state = 'contested' WHERE resolution_id = %s",
+                (each["resolution_id"],),
+            )
+        between = sorted({claim for each in these for claim in each["claims"]})
+        await questions._make(
+            connection, found, kind="contest", key=f"contest:{key}",
+            subject={"record": key, "resolutions": [str(each["resolution_id"]) for each in these],
+                     "claims": between},
+            prompt=f"Two replies of a refresh disagree about {key}. Which is right?",
+            reason="each reply rests on its own claims, and Relay cannot choose between them",
+            consequence="the record stays unresolved until one is chosen",
+            scopes=sorted({json.dumps(each["subject"]) for each in these}), priority=questions.CONFLICT,
+            by="relay",
+        )  # fmt: skip
+        contested += 1
+    if rows:
+        await claims._revise(connection, run["run_id"], found["claims_revision"] + 1, "refresh", None,
+                             (await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone())["at"])  # type: ignore[index]  # fmt: skip
+    return {"applied": applied, "contested": contested}
+
+
+async def settle_contests(connection: Connection, run: dict[str, Any]) -> int:
+    """Apply what the Product Owner chose of a contest: the resolution resting on the
+    claim named, the others rejected; `--not-applicable` or `--unknown` rejects them all;
+    a deferral leaves it. How many were settled."""
+    found = await claims._read(connection, run["run_id"])
+    settled = 0
+    for question in questions.shown(found):
+        if question["about"] != "contest" or question["decision"] is None:
+            continue
+        decision = question["decision"]
+        if decision["kind"] == "deferred":
+            continue
+        rows = [
+            dict(each)
+            for each in await (
+                await connection.execute(
+                    "SELECT * FROM ingest_resolutions WHERE resolution_id::text = ANY(%s) AND state = 'contested'",
+                    (question["subject"]["resolutions"],),
+                )
+            ).fetchall()
+        ]
+        if not rows:
+            continue
+        chosen = decision.get("intended_claim")
+        for each in rows:
+            if decision["kind"] == "answered" and chosen in each["claims"]:
+                await _apply_one(connection, run, each)
+            else:
+                await connection.execute(
+                    "UPDATE ingest_resolutions SET state = 'rejected', reason = %s WHERE resolution_id = %s",
+                    ("the Product Owner did not choose it", each["resolution_id"]),
+                )
+        settled += 1
+    return settled

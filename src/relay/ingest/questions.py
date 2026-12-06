@@ -252,10 +252,11 @@ async def answer(
         raise Refused(f"an answer's text is at most {LONGEST} characters that can be stored")
     chosen = None
     if intended is not None:
-        if row["subject_kind"] != "part" or kind != "answered":
+        if row["subject_kind"] not in ("part", "contest") or kind != "answered":
             raise Refused(
                 "--intended names the claim that states the intended rule: it is for an "
-                "answer to a question about a part of a behaviour"
+                "answer to a question about a part of a behaviour, or that chooses between "
+                "two replies of a refresh"
             )
         try:
             chosen = uuid.UUID(intended)

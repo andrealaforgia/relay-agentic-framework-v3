@@ -174,6 +174,8 @@ _CLAIM = {
                 "additionalProperties": False,
             },
         },
+        # On a refresh run: the identity of a stale or doubtful claim this one replaces.
+        "addresses": {"type": "string"},
     },
     "required": ["key", "kind", "statement", "scope", "status", "confidence",
                  "confidence_rationale", "basis"],
@@ -213,6 +215,21 @@ BEHAVIOUR_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "claims": {"type": "array", "items": _CLAIM},
+        # On a refresh run: what became of each part the call was given (I-8-R2.4).
+        "resolutions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "action": {"type": "string", "enum": ["confirm", "revise", "retire"]},
+                    "text": {"type": "string"},
+                    "rests_on": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["target", "action", "rests_on"],
+                "additionalProperties": False,
+            },
+        },
         "behaviours": {
             "type": "array",
             "items": {
@@ -231,6 +248,7 @@ BEHAVIOUR_SCHEMA: dict[str, Any] = {
             },
         },
     },
+    # On a refresh run: what became of each part the call was given to resolve (I-8).
     "required": ["claims", "behaviours"],
     "additionalProperties": False,
 }
@@ -480,7 +498,14 @@ def _reply_to_keep(reply: dict[str, Any]) -> dict[str, Any]:
         if isinstance(component, str) and claims._can_store(component):
             mark["component"] = component
         described.append(mark)
-    return {"claims": kept, "behaviours": described}
+    # On a refresh run: what the reply says became of each part it was given, where it
+    # can be stored; one that cannot is not kept, and its target stays unresolved (I-8).
+    resolved = [each for each in reply.get("resolutions", []) if claims._can_store(each)]
+    return {
+        "claims": kept,
+        "behaviours": described,
+        **({"resolutions": resolved} if resolved else {}),
+    }
 
 
 def _key(call: uuid.UUID) -> str:
@@ -914,12 +939,23 @@ async def discover(
             + (f" in {', '.join(asked)}" if asked else "")
             + ": " + "; ".join(f"{count} {why}" for why, count in made.counts().items())
         )  # fmt: skip
+    targets: dict[str, Any] | None = None
     if prepared is not None:
         briefing = prepared.briefing
         if len(as_written(means.definition, briefing)) > REVIEW_LIMIT:
             raise Refused(f"the review's request would be larger than {REVIEW_LIMIT} bytes")
     else:
         briefing = briefing_of(found, made, means.stage)
+        if found["refreshes"] is not None and means.stage == BEHAVIOUR:
+            # A refresh asks a behaviour call what became of the parts it could not show
+            # still hold, with their words only where they may be given (I-8-R2.4).
+            from relay.ingest import resolutions
+
+            async with pool.connection() as connection:
+                targets = await resolutions.targets_for(
+                    connection, found, asked, means.provider, means.secrets
+                )
+            briefing += resolutions.briefing_section(targets["given"])
         if len(briefing.encode()) > package.BRIEFING:
             raise Refused("the briefing would be larger than Relay sends")
     plan = {
@@ -950,7 +986,7 @@ async def discover(
             # it to: a review's attempt is there if and only if its call is (I-6-B1.5).
             await _admit(
                 pool, means, found, approval, made, briefing, asked, bounds, boundary, call,
-                token, admitted,
+                token, _with_targets(targets, admitted),
             )  # fmt: skip
             outcome = await _carry_out(
                 pool, provider, means, found,
@@ -972,6 +1008,26 @@ async def discover(
     return {**plan, **outcome, "stage": means.stage, "call": str(call), "recovered": recovered,
             "launched": launched,
             "files_supplied": supplied(plan["files_given"], launched), "resumed": False}  # fmt: skip
+
+
+def _with_targets(
+    targets: dict[str, Any] | None,
+    admitted: Callable[[Connection, uuid.UUID], Awaitable[None]] | None,
+) -> Callable[[Connection, uuid.UUID], Awaitable[None]] | None:
+    """Record the targets a call is given in the transaction that admits it, before its
+    caller's own binding (I-8-R3.2)."""
+    if targets is None:
+        return admitted
+
+    async def within(connection: Connection, call: uuid.UUID) -> None:
+        await connection.execute(
+            "UPDATE ingest_calls SET targets = %s WHERE call_id = %s",
+            (Jsonb(json.loads(json.dumps(targets, default=str))), call),
+        )
+        if admitted is not None:
+            await admitted(connection, call)
+
+    return within
 
 
 async def _admit(
@@ -1413,6 +1469,15 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                         if each.get(UNSTORABLE)
                     },
                 )  # fmt: skip
+                if found.get("refreshes") is not None:
+                    # What it says should become of stale or doubtful records: staged,
+                    # with the receipt, to take effect when its stage ends (I-8-R3.4).
+                    from relay.ingest import resolutions
+
+                    recorded = {each["key"]: each["claim"] for each in receipt.get("recorded", [])}
+                    receipt["resolutions"] = await resolutions.record(
+                        connection, found, dict(row), row["reply"], recorded
+                    )
         except Refused as whole:
             # Not a proposal at all, and never will be: said once, and not tried again.
             why = f"its reply cannot be a proposal: {whole}"

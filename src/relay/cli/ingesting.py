@@ -796,10 +796,18 @@ class _CommandDoer:
     async def reanalyse(
         self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
     ) -> dict[str, Any]:
-        from relay.ingest import calls
+        from relay.ingest import approvals, calls
         from relay.providers.claude import ClaudeAdapter
         from relay.runtime import assemble
 
+        # The Product Owner's approval first: without it nothing else on this host matters.
+        async with self.pool.connection() as connection:
+            approval = await approvals.latest(connection, self.project, "claude")
+        if approval is None or not approval["in_force"]:
+            raise calls.NeedsDecision(
+                f"the source of {self.project} is not approved to be given to claude: "
+                "`relay ingest allow claude` is the Product Owner's to give"
+            )
         relay = await assemble(self.pool, self.broker)
         made = await _means_for(
             relay, self.pool, Path(relay.settings["workspaces"]) / "ingest-packages", stage

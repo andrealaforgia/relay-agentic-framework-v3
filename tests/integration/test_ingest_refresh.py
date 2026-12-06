@@ -505,3 +505,191 @@ async def test_a_displaced_refresh_is_reconciled_from_the_version_accepted_now(
             )
         ).fetchone()
     assert row is not None and str(row["reconciles"]) == displaced
+
+
+# Step 3: reanalysis that resolves.
+
+from dataclasses import replace
+
+from relay.ingest import calls, resolutions
+from relay.providers.claude import Outcome, ProviderResult
+from relay.providers.stream import Terminal
+from tests.integration import test_ingest_calls as standing
+from tests.integration.test_ingest_behaviours import answering, cited, means  # noqa: F401
+
+
+def saying(said: dict[str, Any]) -> ProviderResult:
+    return ProviderResult(
+        Outcome.RETURNED,
+        Terminal({
+            "type": "result", "subtype": "success", "is_error": False, "structured_output": said,
+            "total_cost_usd": 0.01, "usage": {"input_tokens": 10, "output_tokens": 2},
+            "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 10, "outputTokens": 2, "costUSD": 0.01}},
+        }),
+    )  # fmt: skip
+
+
+class Reanalysing(StandIn):
+    """Makes the calls through `discover` itself, with a stand-in provider: an
+    architecture reply with one claim, and a behaviour reply confirming every target."""
+
+    def __init__(self, database: Any, means: calls.Means) -> None:
+        super().__init__(database)
+        self.means, self.briefings = means, []  # type: ignore[var-annotated]
+
+    async def reanalyse(
+        self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
+    ) -> dict[str, Any]:
+        if stage == calls.STAGE:
+            provider = standing.StandIn(answering([cited("again", CODE)], None))
+            done = await calls.discover(
+                self.database, provider, replace(self.means, stage=calls.STAGE), project="shop",
+                run=run, scopes=scopes, admitted=admitted,
+            )  # fmt: skip
+        else:
+            found = await runs.read(self.database, run)
+            async with self.database.connection() as connection:
+                targets = await resolutions.targets_for(connection, found, scopes, "claude", ())
+            said = {
+                "claims": [cited("adds-now", TEST)], "behaviours": [],
+                "resolutions": [{"target": each["target"], "action": "confirm", "rests_on": ["adds-now"]}
+                                for each in targets["given"]],
+            }  # fmt: skip
+            provider = standing.StandIn(saying(said))
+            done = await calls.discover(
+                self.database, provider, self.means, project="shop", run=run, scopes=scopes,
+                admitted=admitted,
+            )  # fmt: skip
+            self.briefings.append(provider.requests[0].briefing)
+        self.calls.append((stage, scopes))
+        return done
+
+
+async def test_a_stale_part_is_confirmed_by_a_reply_and_takes_effect_when_its_stage_ends(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """AC-08 whole: changed evidence, the part it held up, reanalysed, published.
+    I-8-R2.4, I-8-R3.1, I-8-R3.2, I-8-R3.4, I-8-R3.6."""
+    await standing.allowed(handing.database, handing.identity)
+    first = await calls.discover(
+        handing.database,
+        standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
+        means, project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert first["state"] == "applied", first
+    await accepted_after(handing)
+
+    (shop / "billing" / "tests" / "test_vat.py").write_text("def test_vat_is_added():\n    pass\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    await standing.allowed(handing.database, run)
+    async with handing.database.connection() as connection:
+        found = await runs.read_in(connection, run)
+        before = await resolutions.targets_for(connection, found, ("billing",), "claude", ())
+    [target] = before["given"]
+    assert target["words"] == "VAT is added." and target["origins"] == [first["call"]]
+    # Carried where the baseline had them: parts keep their positions.
+    baseline_view = await calls.behaviours_of(handing.database, handing.identity)
+    carried_view = await calls.behaviours_of(handing.database, run)
+    assert [
+        (p["kind"], p["position"], p["text"])
+        for b in carried_view["view"]["behaviours"]
+        for p in b["parts"]
+    ] == [
+        (p["kind"], p["position"], p["text"])
+        for b in baseline_view["view"]["behaviours"]
+        for p in b["parts"]
+    ]
+
+    doer = Reanalysing(handing.database, means)
+    walked = await refresh_flow.advance(handing.database, run, doer)
+    assert walked["state"] == "published", walked
+    assert "target `" in doer.briefings[0] and "VAT is added." in doer.briefings[0]
+    # The part rests on the new claim, and says it was changed by a refresh, unreviewed.
+    view = await calls.behaviours_of(handing.database, run)
+    [vat] = [each for each in view["view"]["behaviours"] if each["key"] == "vat"]
+    outcome = next(each for each in vat["parts"] if each["kind"] == "outcome")
+    keys = {
+        each["claim"]: each["key"]
+        for each in claims.shown(await claims.read(handing.database, run))
+    }
+    assert [keys[c["claim"]] for c in outcome["claims"]] == ["adds-now"]
+    assert outcome["resolution"]["action"] == "confirm" and outcome["resolution"][
+        "reviewed"
+    ].startswith("unreviewed")
+    # The call that resolved it holds, in its record, what it was given and where from.
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT targets FROM ingest_calls WHERE run_id = %s AND stage = 'behaviour'",
+                (uuid.UUID(run),),
+            )
+        ).fetchone()
+    assert row is not None and row["targets"]["given"][0]["origins"] == [first["call"]]
+    # What the resolving call returns drew on what its target's author was supplied: both
+    # disclosure rules count those files as its own (I-8-R3.2).
+    async with handing.database.connection() as connection:
+        resolving = await (
+            await connection.execute(
+                "SELECT call_id FROM ingest_calls WHERE run_id = %s AND stage = 'behaviour'",
+                (uuid.UUID(run),),
+            )
+        ).fetchone()
+        supplied_first = {
+            each["path"] for each in await (
+                await connection.execute(
+                    "SELECT path FROM ingest_call_files WHERE call_id = %s AND given", (uuid.UUID(first["call"]),)
+                )
+            ).fetchall()
+        }  # fmt: skip
+        from relay.ingest import understanding
+
+        rule = await understanding.rule_of(connection, await runs.read_in(connection, run), ())
+    assert resolving is not None and supplied_first
+    assert supplied_first <= {path for path, _ in rule._scopes[resolving["call_id"]]}
+    stored = await accepted(handing)
+    assert stored is not None and stored["version"] == 2
+
+
+async def test_two_replies_about_one_record_contest_it_until_the_owner_chooses(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-R3.4: neither is applied; a question; the answer applies the one chosen."""
+    by_key = await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        shown = {
+            each["key"]: each
+            for each in claims.shown(await claims._read(connection, uuid.UUID(run)))
+        }
+        rate = shown["rate"]["claim"]
+        for call, new in (
+            (uuid.uuid7(), shown["entry"]["claim"]),
+            (uuid.uuid7(), shown["tested"]["claim"]),
+        ):
+            await connection.execute(
+                "INSERT INTO ingest_resolutions (resolution_id, run_id, call_id, stage, kind, subject, "
+                "subject_key, action, claims) VALUES (%s, %s, %s, 'architecture', 'claim', %s, %s, "
+                "'replace', %s)",
+                (uuid.uuid7(), uuid.UUID(run), call, json.dumps({"claim": rate}), f"claim:{rate}",
+                 json.dumps([new])),
+            )  # fmt: skip
+        ended = await resolutions.end_stage(connection, found, "architecture")
+    assert ended == {"applied": 0, "contested": 1}
+    found = await claims.read(handing.database, run)
+    [contest] = [each for each in questions.shown(found) if each["about"] == "contest"]
+    async with handing.database.connection() as connection, connection.transaction():
+        await questions.answer(
+            connection, await claims._read(connection, uuid.UUID(run)), contest["question"],
+            kind="answered", text=None, intended=shown["tested"]["claim"], held_to="no decision",
+            by="product-owner",
+        )  # fmt: skip
+        settled = await resolutions.settle_contests(connection, await runs.read_in(connection, run))
+    assert settled == 1
+    after = {each["key"]: each for each in claims.shown(await claims.read(handing.database, run))}
+    assert after["rate"]["impact"]["by"] == shown["tested"]["claim"]
+    assert by_key

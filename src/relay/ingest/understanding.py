@@ -133,8 +133,9 @@ class Rule:
 
 
 async def rule_of(
-    connection: Connection, accepted: dict[str, Any], secrets: tuple[str, ...]
-) -> Rule:
+    connection: Connection, accepted: dict[str, Any], secrets: tuple[str, ...],
+    provider: str = PROVIDER,
+) -> Rule:  # fmt: skip
     run = accepted["run_id"]
     rows = await (
         await connection.execute("SELECT * FROM ingest_inventory WHERE run_id = %s", (run,))
@@ -163,7 +164,28 @@ async def rule_of(
         )
     ).fetchall():
         scopes.setdefault(each["call_id"], []).append([each["path"], each["version"]])
-    approval = await approvals.latest(connection, accepted["project_id"], PROVIDER)
+    # A call that resolved a refresh's targets drew on what those targets rested on: the
+    # files their authors were supplied are its too (I-8-R3.2).
+    from relay.ingest import resolutions
+
+    for call in list(scopes) + [uuid.UUID(each) for each in calls if uuid.UUID(each) not in scopes]:
+        inherited = [
+            each
+            for each in await resolutions._origins_of(connection, {str(call)})
+            if each != str(call)
+        ]
+        if not inherited:
+            continue
+        for each in await (
+            await connection.execute(
+                "SELECT f.path, coalesce(i.version, '') AS version FROM ingest_call_files f "
+                "JOIN ingest_calls c USING (call_id) LEFT JOIN ingest_inventory i "
+                "ON i.run_id = c.run_id AND i.path = f.path WHERE f.given AND f.call_id::text = ANY(%s)",
+                (inherited,),
+            )
+        ).fetchall():
+            scopes.setdefault(call, []).append([each["path"], each["version"]])
+    approval = await approvals.latest(connection, accepted["project_id"], provider)
     return Rule(approval, [dict(each) for each in rows], origins, scopes, secrets)
 
 

@@ -207,13 +207,17 @@ async def material(
         ).fetchall()
     }
     scopes: dict[Any, list[dict[str, Any]]] = {}
+    from relay.ingest import resolutions
+
     for call in {each for each in origin.values() if each is not None}:
+        # And what the targets it resolved rested on, through every refresh (I-8-R3.2).
+        drawn_from = await resolutions._origins_of(connection, {str(call)})
         scopes[call] = [
             dict(each)
             for each in await (
                 await connection.execute(
-                    "SELECT path, identity FROM ingest_call_files WHERE call_id = %s AND given",
-                    (call,),
+                    "SELECT path, identity FROM ingest_call_files WHERE call_id::text = ANY(%s) AND given",
+                    (drawn_from,),
                 )
             ).fetchall()
         ]

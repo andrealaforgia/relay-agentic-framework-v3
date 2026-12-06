@@ -301,6 +301,8 @@ async def advance(
                 if state != "applied":
                     return await advance(pool, run, doer)
                 done.append({"operation": str(identity), "call": str(each["call_id"])})
+                if await _after_stage(pool, run, each, str(each["call_id"])):
+                    return await advance(pool, run, doer)
                 continue
             try:
                 made = await doer.reanalyse(run, each["target"]["stage"], tuple(each["target"]["scopes"]),
@@ -315,6 +317,8 @@ async def advance(
             if state != "applied":
                 return await advance(pool, run, doer)
             done.append({"operation": str(identity), "call": made.get("call")})
+            if await _after_stage(pool, run, each, made.get("call")):
+                return await advance(pool, run, doer)
         elif each["kind"] == "review":
             async with pool.connection() as connection:
                 found = await claims._read(connection, uuid.UUID(run))
@@ -369,12 +373,70 @@ async def advance(
                 ))  # fmt: skip
             await _set(pool, identity, "done", ran)
         elif each["kind"] == "publish":
-            async with pool.connection() as connection:
-                project = (await runs.read_in(connection, run) or {}).get("project_id")
+            from relay.ingest import resolutions
+
+            async with pool.connection() as connection, connection.transaction():
+                found = await runs.read_in(connection, run)
+                assert found is not None
+                await runs._lock(connection, found["project_id"])
+                # What the Product Owner chose of a contest takes effect before publication.
+                await resolutions.settle_contests(connection, found)
+                project = found["project_id"]
             made = await theory.publish(pool, str(project), run)
             await _set(pool, identity, "done", made)
             return {"run": run, "state": "published", "theory": made, "done": done}
     return {"run": run, "state": "published", "done": done}
+
+
+async def _after_stage(pool: Pool, run: str, operation: dict[str, Any], call: str | None) -> bool:
+    """When an operation's call has been applied: plan another call for the targets its
+    bound deferred; and when no call of its stage is left, end the stage, applying what
+    it staged (I-8-R3.1, I-8-R3.4)."""
+    from relay.ingest import resolutions
+
+    stage = operation["target"]["stage"]
+    async with pool.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        assert found is not None
+        await runs._lock(connection, found["project_id"])
+        deferred: list[str] = []
+        if call is not None:
+            row = await (
+                await connection.execute(
+                    "SELECT targets FROM ingest_calls WHERE call_id::text = %s", (call,)
+                )
+            ).fetchone()
+            deferred = list(((row or {}).get("targets") or {}).get("deferred") or [])
+        if deferred:
+            # Another call of the stage, after this one: everything after it moves down.
+            await connection.execute(
+                "UPDATE ingest_refresh_operations SET position = position + 1000 WHERE plan_id = %s "
+                "AND position > %s",
+                (operation["plan_id"], operation["position"]),
+            )
+            await connection.execute(
+                "UPDATE ingest_refresh_operations SET position = position - 999 WHERE plan_id = %s "
+                "AND position > %s",
+                (operation["plan_id"], operation["position"] + 999),
+            )
+            await connection.execute(
+                "INSERT INTO ingest_refresh_operations (operation_id, run_id, plan_id, position, kind, "
+                "target, input_digest) VALUES (%s, %s, %s, %s, 'reanalyse', %s, %s)",
+                (uuid.uuid7(), found["run_id"], operation["plan_id"], operation["position"] + 1,
+                 Jsonb({**operation["target"], "deferred_from": str(operation["operation_id"])}),
+                 _digest({"deferred": deferred, "after": str(operation["operation_id"])})),
+            )  # fmt: skip
+            return True
+        left = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM ingest_refresh_operations WHERE plan_id = %s AND kind = "
+                "'reanalyse' AND target->>'stage' = %s AND state <> 'done' AND state <> 'skipped'",
+                (operation["plan_id"], stage),
+            )
+        ).fetchone()
+        if left is not None and left["n"] == 0:
+            await resolutions.end_stage(connection, found, stage)
+    return False
 
 
 def _stopped(run: str, planned: list[dict[str, Any]], done: list[dict[str, Any]], stop: Stopped) -> dict[str, Any]:  # fmt: skip

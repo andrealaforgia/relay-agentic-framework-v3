@@ -790,6 +790,11 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
         "JOIN ingest_evidence e USING (evidence_id) WHERE e.run_id = %s "
         'ORDER BY s.claim_id, e.path COLLATE "C", e.first_line NULLS FIRST, e.last_line, s.relationship'
     )
+    # What reanalysis of a refresh resolved, and how: shown beside what it changed (I-8).
+    found["resolutions"] = await rows(
+        "SELECT resolution_id, call_id, kind, subject, subject_key, action, text, claims, state, "
+        "before FROM ingest_resolutions WHERE run_id = %s ORDER BY recorded_at"
+    )
     found["relations"] = await rows(
         "SELECT r.source_claim, r.target_claim, r.type FROM ingest_claim_relations r "
         "JOIN ingest_claims c ON c.claim_id = r.source_claim WHERE c.run_id = %s "

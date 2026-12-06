@@ -436,10 +436,11 @@ async def carry(
             await connection.execute(
                 "INSERT INTO ingest_behaviour_parts (behaviour_id, kind, position, text) "
                 "VALUES (%s, %s, %s, %s)",
+                # Stored from nought; a theory shows them from one.
                 (
                     behaviour_ids[behaviour["behaviour"]],
                     part["kind"],
-                    part["position"],
+                    part["position"] - 1,
                     part["text"],
                 ),
             )
@@ -447,7 +448,7 @@ async def carry(
                 await connection.execute(
                     "INSERT INTO ingest_behaviour_part_claims (behaviour_id, kind, position, claim_id) "
                     "VALUES (%s, %s, %s, %s)",
-                    (behaviour_ids[behaviour["behaviour"]], part["kind"], part["position"],
+                    (behaviour_ids[behaviour["behaviour"]], part["kind"], part["position"] - 1,
                      claim_ids[under["claim"]]),
                 )  # fmt: skip
     renamed = {**{old: str(new_id) for old, new_id in claim_ids.items()},

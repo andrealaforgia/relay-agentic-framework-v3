@@ -117,6 +117,7 @@ SHIPPED = {
     "0069_prepared_drew_on.sql": "cfc5ec05d66d0029c613d1e8666eeeb51822944418da6b230d9f830a828ef3b3",
     "0070_ingest_refresh.sql": "150981488d35a412fb63bc17df3f99adf17e96f5b7a5588264136b08991b536b",
     "0071_ingest_refresh_plan.sql": "3b061d7ee792d4947e2d694c3ac9bc235bf10aa9fc552af5d29b1955dd128f72",
+    "0072_ingest_resolutions.sql": "12b9f31d7428597da41ad44508f2ff32f1d21cc81d1a13a083ec05b8df266d78",
 }
 
 
