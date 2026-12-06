@@ -62,10 +62,12 @@ async def test_a_reviewed_candidate_that_passes_every_check_becomes_trunk(
     assert receipt.outcome is Outcome.INTEGRATED
     assert world.trunk() == candidate
     assert await world.state() is BehaviourState.INTEGRATED
-    assert (await world.events())[-3:] == [
+    assert (await world.events())[-4:] == [
         "integration.checks_started",
         "integration.authorised",
         "behaviour.integrated",
+        # The trunk moved under whatever Relay understands of the project (I-8-R2.8).
+        "ingest.knowledge_delta",
     ]
     assert await world.column("SELECT state FROM integration_intents") == ["integrated"]
     assert await world.column("SELECT state FROM review_cycles") == ["integrated"]
@@ -165,6 +167,13 @@ async def test_a_second_behaviour_integrates_on_top_of_the_first(world: TrunkWor
     assert receipt.outcome is Outcome.INTEGRATED
     assert world.trunk() == candidate
     assert await world.column("SELECT count(*) FROM executions WHERE purpose = 'check'") == [1]
+    # Each acknowledged push records the trunk's move, with the integration (I-8-R2.8).
+    deltas = await world.column(
+        "SELECT payload FROM events WHERE event_type = 'ingest.knowledge_delta' ORDER BY sequence"
+    )
+    assert len(deltas) == 2
+    assert deltas[1]["before"] == trunk and deltas[1]["after"] == candidate  # type: ignore[index]
+    assert deltas[1]["accepted_theory"] is None  # type: ignore[index]
 
 
 async def test_a_check_cannot_be_registered_twice_under_one_name(world: TrunkWorld) -> None:

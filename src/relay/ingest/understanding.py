@@ -342,6 +342,37 @@ async def _bound(connection: Connection, project: str, conversation: uuid.UUID) 
     return (None if turn is None else turn["turn_id"]), accepted
 
 
+async def _observed(connection: Connection, turn: uuid.UUID | None, accepted: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
+    """Where the trunk is, as this turn observed it at its first read, and stored: every
+    later page of the turn compares against that, whatever the trunk does meanwhile."""
+    if turn is not None:
+        row = await (
+            await connection.execute(
+                "SELECT observed FROM conversation_turns WHERE turn_id = %s", (turn,)
+            )
+        ).fetchone()
+        if row is not None and row["observed"] is not None:
+            return dict(row["observed"])
+    project = await (
+        await connection.execute(
+            "SELECT * FROM projects WHERE project_id = %s", (accepted["project_id"],)
+        )
+    ).fetchone()
+    run = await (
+        await connection.execute(
+            "SELECT root FROM ingestion_runs WHERE run_id = %s", (accepted["run_id"],)
+        )
+    ).fetchone()
+    assert project is not None and run is not None
+    observed = await theory.observe_trunk(dict(project), str(run["root"]))
+    if turn is not None:
+        await connection.execute(
+            "UPDATE conversation_turns SET observed = %s WHERE turn_id = %s",
+            (Jsonb(observed), turn),
+        )
+    return observed
+
+
 async def supply(
     pool: Pool, project: str, conversation: uuid.UUID, *, component: str | None = None,
     section: str = "readiness", after: int = 0, version: int | None = None,
@@ -363,6 +394,7 @@ async def supply(
             )
         rule = await rule_of(connection, accepted, secrets)
         content = accepted["content"]
+        observed = await _observed(connection, turn, accepted)
         # As assessed, and whether that still applies: what can be told without asking the
         # remote or the installation is told; the rest is said to be not known here.
         now = await theory.applies_now(
@@ -389,6 +421,18 @@ async def supply(
             return {"theory_version": accepted["version"],
                     "withheld": "everything: no approval to give this project's source "
                                 f"to {PROVIDER} is in force (`relay ingest allow {PROVIDER}`)"}  # fmt: skip
+        # Since the theory: from its snapshot to the trunk this turn observed, with a
+        # changed path named only where it may be given (I-8-R1.8, I-8-R2.7).
+        from relay.ingest import refresh
+
+        live = await refresh.live(connection, accepted, observed.get("commit"), observed.get("why"))
+        changed = list((live.get("changed") or {}).items())
+        head["since_accepted"] = {
+            "observed_head": live["observed_head"], "state": live["state"], "why": live.get("why"),
+            "claims_stale": len(live.get("stale", [])), "claims_of_unknown_impact": len(live.get("unknown", [])),
+            "changed": {path: how for path, how in changed if rule.file(path)},
+            "changed_not_named": sum(1 for path, _ in changed if not rule.file(path)),
+        }  # fmt: skip
         every = content["readiness"]["components"]
         named = [each for each in every if rule.component(each["component"])]
         files: list[list[str]] = []
@@ -447,10 +491,10 @@ async def supply(
         components = sorted({component} if component else {each["component"] for each in page})
         await connection.execute(
             "INSERT INTO conversation_theory_supplies (supply_id, conversation_id, turn_id, "
-            "project_id, theory_id, version, components, files, approval_revision) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "project_id, theory_id, version, components, files, approval_revision, observed) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (uuid.uuid7(), conversation, turn, project, accepted["theory_id"], accepted["version"],
-             Jsonb(components), Jsonb([list(each) for each in unique]), rule.approval["revision"]),
+             Jsonb(components), Jsonb([list(each) for each in unique]), rule.approval["revision"], Jsonb(observed)),
         )  # fmt: skip
     return whole
 

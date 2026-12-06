@@ -50,7 +50,7 @@ async def understood(handing: Handing) -> dict[str, str]:
 
 
 def commit(root: Path, message: str = "a change") -> str:
-    git(root, "add", "-A")
+    git(root, "add", "-A", "--", ".", ":!.relay")
     git(root, "commit", "-q", "-m", message)
     return git(root, "rev-parse", "HEAD")
 
@@ -693,3 +693,68 @@ async def test_two_replies_about_one_record_contest_it_until_the_owner_chooses(
     after = {each["key"]: each for each in claims.shown(await claims.read(handing.database, run))}
     assert after["rate"]["impact"]["by"] == shown["tested"]["claim"]
     assert by_key
+
+
+# Step 4: what the trunk's move makes stale, before any refresh.
+
+
+async def test_a_change_on_the_trunk_is_stale_before_any_refresh(
+    handing: Handing, shop: Path
+) -> None:
+    """Failure condition 13, I-8-R1.8: two pushes are one comparison; a revert is none."""
+    by_key = await understood(handing)
+    stored = await accepted_after(handing)
+    async with handing.database.connection() as connection:
+        assert (await refresh.live(connection, stored, handing.commit))["state"] == "current"
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    first = commit(shop)
+    (shop / "web" / "app.ts").write_text("export const app = 2;\n")
+    second = commit(shop)
+    async with handing.database.connection() as connection:
+        moved = await refresh.live(connection, stored, second)
+    assert moved["state"] == "stale" and by_key["rate"] in moved["stale"]
+    assert set(moved["changed"]) == {"billing/vat.py", WEB}
+    assert by_key["app"] in moved["stale"]  # its cited line changed too
+    assert first
+    # Put back as it was: the same content as the theory's snapshot, so nothing changed.
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.2\n")
+    (shop / "web" / "app.ts").write_text("export const app = 1;\n")
+    reverted = commit(shop)
+    async with handing.database.connection() as connection:
+        back = await refresh.live(connection, stored, reverted)
+        unknown = await refresh.live(connection, stored, "f" * 40)
+        unread = await refresh.live(connection, stored, None, "the remote could not be reached")
+    assert back["state"] == "current" and back["changed"] == {}
+    assert unknown["state"] == "unknown" and "not available here" in unknown["why"]
+    assert unread["state"] == "unknown" and unread["why"] == "the remote could not be reached"
+
+
+async def test_a_turn_compares_against_the_trunk_it_observed(
+    handing: Handing, shop: Path, broker: Any, runner_image: str
+) -> None:
+    """I-8-R2.7: the trunk moves between two pages of one turn; the turn keeps its
+    observation. A path the theory does not know is counted, not named."""
+    from relay.application import conversations
+    from relay.ingest import approvals, understanding
+
+    await understood(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    (shop / "billing" / "new.py").write_text("NEW = 1\n")
+    moved = commit(shop)
+    talk = await conversations.open_conversation(handing.database, "shop")
+    await conversations.begin_turn(handing.database, talk, "What changed?", "m")
+    first = await understanding.supply(handing.database, "shop", talk, secrets=())
+    since = first["since_accepted"]
+    assert (
+        since["observed_head"] == moved and since["state"] == "stale" and since["claims_stale"] >= 1
+    )
+    assert since["changed"] == {"billing/vat.py": "modified"} and since["changed_not_named"] == 1
+    (shop / "web" / "app.ts").write_text("export const app = 3;\n")
+    commit(shop)
+    second = await understanding.supply(
+        handing.database, "shop", talk, component="billing", secrets=()
+    )
+    assert second["since_accepted"]["observed_head"] == moved  # the turn's own observation

@@ -999,10 +999,16 @@ async def _theory(
     route = theory.established_by(findings, project)["worker_route"]["established"]
     found = await runs.read(pool, str(accepted["run_id"]))
     assert found is not None
+    from relay.ingest import refresh
+
+    observed = await theory.observe_trunk(dict(the_project), str(found["root"]))
     now = await theory.applies_now(
-        pool, accepted, observed=await theory.observe_trunk(dict(the_project), str(found["root"])),
-        configuration=await settings_of(pool), worker_route_now=route,
+        pool, accepted, observed=observed, configuration=await settings_of(pool), worker_route_now=route,
     )  # fmt: skip
+    # What the theory would hold stale at the trunk as observed, before any refresh
+    # (failure condition 13).
+    async with pool.connection() as connection:
+        since = await refresh.live(connection, accepted, observed["commit"], observed.get("why"))
     assessed = accepted["content"]["readiness"]
     components = [
         each
@@ -1021,11 +1027,19 @@ async def _theory(
             + "; ".join(f"{name.replace('_', ' ')}: {value}" for name, value in now.items()
                         if name not in ("applies", "remote_trunk"))
         )  # fmt: skip
+        print(
+            _line("", f"Since this theory, at the trunk as observed ({str(since['observed_head'])[:12]}): "
+                  + ("unknown: " + str(since.get("why")) if since["state"] == "unknown"
+                     else f"{len(since['changed'])} path(s) changed; {len(since['stale'])} claim(s) would be "
+                          f"stale, {len(since['unknown'])} of unknown impact"
+                          + ("; `relay ingest refresh` brings the theory up to date" if since["changed"] else "")))
+        )  # fmt: skip
         for each in components:
             for line in _readiness_text(each):
                 print(line)
     return ended(0, "shown", None, version=accepted["version"], theory=str(accepted["theory_id"]),
-                 assessed_at=assessed["assessed_at"], applies_now=now, components=components)  # fmt: skip
+                 assessed_at=assessed["assessed_at"], applies_now=now, since_accepted=since,
+                 components=components)  # fmt: skip
 
 
 def _review_text(view: dict[str, Any]) -> str:

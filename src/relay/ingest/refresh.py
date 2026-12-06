@@ -140,6 +140,8 @@ async def compare(
     }
     changed: dict[str, str] = {}
     for path in set(old_rows) | set(new_rows):
+        if path == inventory.OURS or path.startswith(inventory.OURS + "/"):
+            continue  # Relay's own projections are not the project's evidence
         was, now = old_rows.get(path), new_rows.get(path)
         if path in renamed:
             changed[path] = f"renamed to {renamed[path]}"
@@ -714,3 +716,62 @@ async def reconcile(
             (found["run_id"], uuid.UUID(done["run"])),
         )
     return {**done, "reconciles": displaced}
+
+
+async def live(
+    connection: Connection, accepted: dict[str, Any], head: str | None, why_not_read: str | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    """What the accepted theory's snapshot would make stale or doubtful if it were
+    refreshed to the trunk as observed: the same comparison as a refresh, from Git's
+    objects, recording nothing. Unknown, and why, where it cannot be said (I-8-R1.8,
+    I-8-R2.7)."""
+    content = accepted["content"]
+    snapshot = content["snapshot"]["commit"]
+    said = {"theory": str(accepted["theory_id"]), "version": accepted["version"],
+            "snapshot": snapshot, "observed_head": head}  # fmt: skip
+    if head is None:
+        return {**said, "state": "unknown", "why": why_not_read or "the trunk could not be read"}
+    inputs = await _inputs(connection, accepted)
+    base = inputs["base"]
+    if base["include_dirty"]:
+        return {**said, "state": "unknown",
+                "why": "the theory's snapshot holds uncommitted files: what changed since cannot be said from commits"}  # fmt: skip
+    if head == snapshot:
+        return {**said, "state": "current", "changed": {}, "stale": [], "unknown": []}
+    root = Path(base["root"])
+    try:
+        listed = await asyncio.to_thread(git._run, root, "ls-tree", "-r", "-z", "--full-tree", head)
+    except git.GitFailed:
+        return {
+            **said,
+            "state": "unknown",
+            "why": f"the objects of {head[:12]} are not available here",
+        }
+    kinds = {each["path"]: each for each in base["rows"]}
+    rows = []
+    for entry in listed.decode("utf-8", "surrogateescape").split("\0"):
+        if not entry:
+            continue
+        meta, _, path = entry.partition("\t")
+        _, kind, oid = meta.split()
+        before = kinds.get(path, {})
+        rows.append({
+            "path": path, "version": inventory.COMMIT, "content": f"git:{oid}",
+            "state": "classified" if kind == "blob" else "metadata only", "reason": None,
+            "kind": before.get("kind") if kind == "blob" else "submodule", "language": None,
+            "decided_by": None, "size": before.get("size"), "link_target": None,
+        })  # fmt: skip
+    observed = {"run_id": None, "root": str(root), "commit_hash": head, "rows": rows, "gaps": [],
+                "configuration": base["configuration"], "forgotten_at": None, "project_id": base["project_id"]}  # fmt: skip
+    try:
+        compared = await compare(connection, base, observed, content, inputs["given"], inputs["origins"],
+                                 inputs["outstanding"])  # fmt: skip
+    except git.GitFailed:
+        return {
+            **said,
+            "state": "unknown",
+            "why": f"the objects of {head[:12]} are not available here",
+        }
+    summary = _summary(compared)
+    state = "stale" if summary["stale"] else "unknown" if summary["unknown"] else "current"
+    return {**said, "state": state, **summary}

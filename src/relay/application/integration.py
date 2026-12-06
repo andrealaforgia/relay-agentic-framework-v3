@@ -1290,6 +1290,30 @@ class Integration:
                 },
                 correlation_id=row["correlation_id"],
             )
+            if acknowledged:
+                # The trunk moved under whatever theory of the project is accepted: said
+                # in the same transaction as the integration, so it exists exactly when
+                # the acknowledgement does. No impact is stored; readers compute it
+                # from the accepted theory's snapshot to the trunk they observe (I-8-R2.8).
+                accepted = await (
+                    await connection.execute(
+                        "SELECT t.version, t.theory_id FROM ingest_accepted_theory a "
+                        "JOIN ingest_theories t USING (theory_id) WHERE a.project_id = %s",
+                        (intent["project_id"],),
+                    )
+                ).fetchone()
+                await append_event(
+                    connection, intent["project_id"], "ingest.knowledge_delta",
+                    subject_id=str(intent_id),
+                    payload={
+                        "trunk": intent["trunk"], "before": intent["expected_trunk"],
+                        "after": intent["candidate_revision"],
+                        "accepted_theory": None if accepted is None else {
+                            "version": accepted["version"], "theory": str(accepted["theory_id"]),
+                        },
+                    },
+                    correlation_id=row["correlation_id"],
+                )  # fmt: skip
             # The last behaviour of a sealed list reaching trunk is what opens its
             # story's gate, here, in the transaction that records it.
             await evaluate_story_gate(connection, intent["project_id"], row["story_id"])
