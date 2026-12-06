@@ -169,6 +169,17 @@ def add_parser(commands: Any, which: str) -> None:
     ingesting.add_argument(
         "--full", action="store_true", help="for refresh: reanalyse everything, even unchanged"
     )
+    ingesting.add_argument("--retry", help="for refresh --resume: a new attempt of this operation")
+    ingesting.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="for refresh --resume: refresh again from the version accepted now",
+    )
+    ingesting.add_argument(
+        "--publish-partial",
+        action="store_true",
+        help="for refresh --resume: publish what is known, with the rest unresolved",
+    )
     ingesting.add_argument(
         "--accept-limitation",
         action="store_true",
@@ -593,6 +604,52 @@ def exit_for(state: str) -> int:
     return 0 if state in ("planned", "applied") else 4
 
 
+async def _means_for(relay: Any, pool: Pool, packages: Path, stage: str) -> tuple[Any, str] | str:
+    """The means of a discovery call of a stage on this host, and the client it launches;
+    or why there are none. Shared by `discover` and the refresh workflow."""
+    import asyncio
+
+    from relay.application.redaction import known_secrets
+    from relay.ingest import calls
+    from relay.providers.boundary_suite import runtime_now
+    from relay.providers.claude import resolved
+    from relay.providers.confinement import boundary_digest
+    from relay.providers.definitions import DEFAULT_DEFINITIONS, find_definition, search_path
+    from relay.runtime import profile_of, stated_policy
+
+    role = calls.STAGES[stage][0]
+    # One executable, found once: the one whose runtime is asked about, the one a pass
+    # is required for, and the one that is launched (I-3-B1.4).
+    binary = resolved(str(relay.settings.get("cli", "claude")))
+    configured = [Path(each) for each in relay.settings.get("definitions", [])]
+    try:
+        definition = find_definition(
+            DEFAULT_DEFINITIONS[role], search_path(configured, project=None, home=Path.home())
+        )
+    except (LookupError, OSError, ValueError) as missing:
+        who = "Archaeologist" if stage == calls.STAGE else "Behaviour Archaeologist"
+        return f"the {who}'s agent definition was not found: {missing}"
+    async with pool.connection() as connection:
+        policy = await stated_policy(connection)
+    profile = profile_of(relay.settings, role)
+    means = calls.Means(
+        packages=packages,
+        definition=definition,
+        model=profile.model,
+        timeout=profile.timeout,
+        runtime=await asyncio.to_thread(runtime_now, policy, binary),
+        boundaries=relay.boundaries,
+        stated=stated_policy,
+        digest_of=boundary_digest,
+        effort=profile.effort,
+        budget_usd=profile.budget_usd,
+        secrets=known_secrets(os.environ),
+        runtime_now=lambda: runtime_now(policy, binary),
+        stage=stage,
+    )
+    return means, binary
+
+
 async def _discover(
     asked: argparse.Namespace, pool: Pool, broker: Any, project: str, run: str | None,
     ended: Callable[..., int],
@@ -600,15 +657,10 @@ async def _discover(
     """`relay ingest discover`: one call to a model about a run, through the provider's
     client on this host, or what such a call would be given. The first thing in ingest
     that sends source anywhere (D-33, D-34)."""
-    import asyncio
 
-    from relay.application.redaction import known_secrets
     from relay.ingest import calls
-    from relay.providers.boundary_suite import runtime_now
-    from relay.providers.claude import ClaudeAdapter, resolved
-    from relay.providers.confinement import boundary_digest
-    from relay.providers.definitions import DEFAULT_DEFINITIONS, find_definition, search_path
-    from relay.runtime import assemble, profile_of, stated_policy
+    from relay.providers.claude import ClaudeAdapter
+    from relay.runtime import assemble
 
     relay = await assemble(pool, broker)
     packages = Path(relay.settings["workspaces"]) / "ingest-packages"
@@ -652,7 +704,6 @@ async def _discover(
         # that made it (I-3-B3.9).
         return ended(4 if recovered["unusable"] else 0, "finished", None, recovered=finished)
     stage = asked.stage or calls.STAGE
-    role = calls.STAGES[stage][0]
     waiting = None
     if not asked.dry_run:
         # What an earlier command paid for and did not apply is applied first, before
@@ -662,35 +713,10 @@ async def _discover(
         waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
     if waiting is not None:
         return await _discovered(asked, pool, waiting, ended)
-    # One executable, found once: the one whose runtime is asked about, the one a pass
-    # is required for, and the one that is launched (I-3-B1.4).
-    binary = resolved(str(relay.settings.get("cli", "claude")))
-    configured = [Path(each) for each in relay.settings.get("definitions", [])]
-    try:
-        definition = find_definition(
-            DEFAULT_DEFINITIONS[role], search_path(configured, project=None, home=Path.home())
-        )
-    except (LookupError, OSError, ValueError) as missing:
-        who = "Archaeologist" if stage == calls.STAGE else "Behaviour Archaeologist"
-        return ended(2, "refused", f"the {who}'s agent definition was not found: {missing}")
-    async with pool.connection() as connection:
-        policy = await stated_policy(connection)
-    profile = profile_of(relay.settings, role)
-    means = calls.Means(
-        packages=packages,
-        definition=definition,
-        model=profile.model,
-        timeout=profile.timeout,
-        runtime=await asyncio.to_thread(runtime_now, policy, binary),
-        boundaries=relay.boundaries,
-        stated=stated_policy,
-        digest_of=boundary_digest,
-        effort=profile.effort,
-        budget_usd=profile.budget_usd,
-        secrets=known_secrets(os.environ),
-        runtime_now=lambda: runtime_now(policy, binary),
-        stage=stage,
-    )
+    made = await _means_for(relay, pool, packages, stage)
+    if isinstance(made, str):
+        return ended(2, "refused", made)
+    means, binary = made
     done = await calls.discover(
         pool, ClaudeAdapter(binary), means, project=project, run=run,
         scopes=tuple(asked.scope), dry_run=asked.dry_run,
@@ -758,6 +784,96 @@ async def _discovered(
             for note in published:
                 print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
+
+
+class _CommandDoer:
+    """What the refresh workflow asks for, made as `discover`, `review` and `verify run`
+    make it on this host (I-8-R1.7)."""
+
+    def __init__(self, pool: Pool, broker: Any, project: str) -> None:
+        self.pool, self.broker, self.project = pool, broker, project
+
+    async def reanalyse(
+        self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
+    ) -> dict[str, Any]:
+        from relay.ingest import calls
+        from relay.providers.claude import ClaudeAdapter
+        from relay.runtime import assemble
+
+        relay = await assemble(self.pool, self.broker)
+        made = await _means_for(
+            relay, self.pool, Path(relay.settings["workspaces"]) / "ingest-packages", stage
+        )
+        if isinstance(made, str):
+            raise calls.NeedsDecision(made)
+        means, binary = made
+        return await calls.discover(
+            self.pool, ClaudeAdapter(binary), means, project=self.project, run=run,
+            scopes=scopes, admitted=admitted,
+        )  # fmt: skip
+
+    async def review(self, run: str, claims_chosen: list[str]) -> dict[str, Any]:
+        from relay.ingest import reviews
+
+        providers = await _reviewers(self.pool, self.broker, self.project)
+        requires = bool(providers.pop("requires", False))
+        try:
+            view = await reviews.start(
+                self.pool, providers, project=self.project, run=run, named=claims_chosen,
+                installation_requires=requires,
+            )  # fmt: skip
+        except reviews.Blocked as blocked:
+            # Required and not to be had: the refresh waits. Optional: it goes on without.
+            return {"blocked": str(blocked)} if requires else {"skipped": True, "why": str(blocked)}
+        return {"review": view.get("review"), "state": view.get("state")}
+
+    async def verify(self, run: str, proposal: str, reserved: Any) -> dict[str, Any]:
+        import uuid as uuids
+
+        from relay.application.redaction import known_secrets
+        from relay.ingest import sandbox
+        from relay.runtime import assemble
+
+        relay = await assemble(self.pool, self.broker)
+        try:
+            said = await sandbox.execute(
+                self.pool, sandbox.Engine(), project=self.project, proposal=proposal,
+                workspaces=Path(relay.settings["workspaces"]), image=str(relay.settings["image"]),
+                secrets=known_secrets(os.environ), run=uuids.UUID(run), reserved=reserved,
+            )  # fmt: skip
+        except sandbox.NotGranted as not_granted:
+            raise runs.Refused(str(not_granted)) from None
+        return {"execution": said.get("execution"), "outcome": said.get("outcome")}
+
+
+async def _walk(
+    asked: argparse.Namespace, pool: Pool, broker: Any, run: str, ended: Callable[..., int],
+    carried: dict[str, Any],
+) -> int:  # fmt: skip
+    """Walk a carried refresh's plan, and say where it got to: published (0), or stopped
+    for something only a person can give (3)."""
+    from relay.ingest import refresh_flow
+
+    found = await runs.read(pool, run)
+    assert found is not None
+    walked = await refresh_flow.advance(
+        pool, run, _CommandDoer(pool, broker, found["project_id"]), retry=asked.retry,
+        publish_partial=asked.publish_partial, bound=tuple(asked.scope),
+    )  # fmt: skip
+    if not asked.json:
+        print(_flow_text(walked))
+    return ended(0 if walked["state"] == "published" else 3, walked["state"], None,
+                 carried=carried, **walked)  # fmt: skip
+
+
+def _flow_text(walked: dict[str, Any]) -> str:
+    if walked["state"] == "published":
+        made = walked.get("theory") or {}
+        return _line("", f"published: {made.get('state', 'already')}"
+                         + (f", version {made['version']}" if made.get("version") else ""))  # fmt: skip
+    lines = [_line("", f"stopped at operation {walked['operation']}: {walked['why']}")]
+    lines += [_line("  ", each) for each in walked["needs"]]
+    return "\n".join(lines)
 
 
 def _refresh_text(done: dict[str, Any]) -> str:
@@ -1579,6 +1695,8 @@ async def run(
         "--send-to": bool(asked.send_to), "--component": asked.component is not None,
         "--accept-limitation": asked.accept_limitation,
         "--since": asked.since is not None, "--full": asked.full,
+        "--retry": asked.retry is not None, "--publish-partial": asked.publish_partial,
+        "--reconcile": asked.reconcile,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -1613,8 +1731,12 @@ async def run(
             "--finish",
             "--since",
             "--full",
+            "--retry",
+            "--publish-partial",
+            "--reconcile",
         },
         "refresh": {
+            "--scope",
             "--project",
             "--dry-run",
             "--include-dirty",
@@ -1643,7 +1765,7 @@ async def run(
         },
         "ask": {"--run", "--project", "--about"},
         "report": {"--run", "--project"},
-        "resume": set(),
+        "resume": {"--retry", "--publish-partial", "--scope", "--reconcile"},
         "forget": set(),
         "claims": {"--run", "--project", "--status", "--disputed"},
         "proposals": {"--run", "--project"},
@@ -1705,7 +1827,9 @@ async def run(
                 )  # fmt: skip
                 if not asked.json:
                     print(_refresh_text(done))
-                return ended(0, "planned" if asked.dry_run else "carried", None, **done)
+                if asked.dry_run:
+                    return ended(0, "planned", None, **done)
+                return await _walk(asked, pool, broker, done["run"], ended, done)
             if doing == "ingest":
                 if len(words) > 1:
                     return ended(2, "refused", "one PATH is taken")
@@ -1909,23 +2033,22 @@ async def run(
                 from relay.ingest import refresh
 
                 resumed = await runs.read(pool, identity)
-                if (
-                    resumed is not None
-                    and resumed["refresh_state"] == "pinned"
-                    and resumed["state"] == "published"
-                ):
-                    # A refresh whose inventory is published and whose carry is not: carried
-                    # now, once (I-8-R1.7).
-                    done = await refresh.finish_carry(pool, identity)
+                if resumed is not None and resumed["refreshes"] is not None and asked.reconcile:
+                    wanted = runs.Asked(Path("."), project=asked.project)
+                    done = await refresh.reconcile(
+                        pool, identity, wanted, environ_project=os.environ.get("RELAY_PROJECT")
+                    )
                     if not asked.json:
                         print(_refresh_text(done))
-                    return ended(0, "carried", None, **done)
+                    return await _walk(asked, pool, broker, done["run"], ended, done)
+                if resumed is not None and resumed["refreshes"] is not None:
+                    # A refresh: its inventory published if it was not, carried if it was
+                    # not, and its plan walked on from where it stopped (I-8-R1.7).
+                    if resumed["state"] != "published":
+                        await runs.resume(pool, identity, Path.cwd())
+                    done = await refresh.finish_carry(pool, identity)
+                    return await _walk(asked, pool, broker, identity, ended, done)
                 outcome = await runs.resume(pool, identity, Path.cwd())
-                if resumed is not None and resumed["refresh_state"] == "pinned":
-                    done = await refresh.finish_carry(pool, identity)
-                    if not asked.json:
-                        print(_refresh_text(done))
-                    return ended(0, "carried", None, **done)
                 if not asked.json:
                     print(f"run {outcome.run}: published (it was {outcome.summary['was']})")
                     for note in outcome.notes:

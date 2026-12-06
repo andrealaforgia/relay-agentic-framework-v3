@@ -35,7 +35,7 @@ from psycopg.types.json import Jsonb
 from relay.application.redaction import Unclassifiable, redact_text
 from relay.ingest import claims, git, runs, verify
 from relay.ingest.runs import Refused
-from relay.persistence.database import Pool
+from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 from relay.testing.oracle import _TRUSTED_DIRECTORY, _docker_client, _kill
 
@@ -691,8 +691,11 @@ async def execute(
     pool: Pool, engine: Engine, *, project: str, proposal: str, workspaces: Path, image: str,
     secrets: tuple[str, ...] = (), hold: Hold | None = None, owner: Owner | None = None,
     run: uuid.UUID | None = None,
+    reserved: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
-    """Run a granted command once, and record how it went. `hold` is for tests: awaited
+    """Run a granted command once, and record how it went. `reserved` is called in the
+    transaction that reserves the execution, before a grant use is spent: a caller's
+    record of it commits with the reservation, or neither does (I-8-R3.5). `hold` is for tests: awaited
     at named points. An ordinary failure on the way ends the execution and cleans up; a
     caller that dies leaves a row that recovery settles, and nothing is launched again."""
 
@@ -780,6 +783,8 @@ async def execute(
                  subject_name, image, grant["timeout_seconds"], export.identity,
                  Jsonb(found["argv"]), found["directory"]),
             )  # fmt: skip
+            if reserved is not None:
+                await reserved(connection, execution)
         seconds: int = grant["timeout_seconds"]
         row = {"subject_container": subject_name, "timer_container": timer_name,
                "workspace": str(into)}  # fmt: skip

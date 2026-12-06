@@ -287,3 +287,221 @@ async def test_a_refresh_whose_baseline_was_displaced_is_not_accepted(
     historical = await refreshed(handing, shop, since=handing.commit[:12])
     made = await theory.publish(handing.database, "shop", historical["run"])
     assert made["state"] == "not_from_the_accepted_version"
+
+
+# Step 2: the plan and the workflow.
+
+from relay.ingest import refresh_flow
+
+
+class StandIn:
+    """Makes what the workflow asks for, as the command would, without a provider: a
+    call row bound to its operation in the transaction that admits it."""
+
+    def __init__(self, database: Any, *, state: str = "applied", dies: bool = False) -> None:
+        self.database, self.state, self.dies = database, state, dies
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.reviews: list[list[str]] = []
+
+    async def reanalyse(
+        self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
+    ) -> dict[str, Any]:
+        call = uuid.uuid7()
+        async with self.database.connection() as connection, connection.transaction():
+            await admitted(connection, call)
+            await connection.execute(
+                "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, state, scopes, "
+                "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+                "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, ended_at) "
+                "VALUES (%s, %s, 'shop', %s, 'r', %s, %s, 'claude', 'm', '{}', 1, %s, 'd', 'p', 'b', "
+                "'k', 0, clock_timestamp(), clock_timestamp())",
+                (call, uuid.UUID(run), stage, self.state, json.dumps(list(scopes)), uuid.uuid7()),
+            )
+        self.calls.append((stage, scopes))
+        if self.dies:
+            raise RuntimeError("the process died after its call was applied")
+        return {"state": self.state, "call": str(call)}
+
+    async def review(self, run: str, claims_chosen: list[str]) -> dict[str, Any]:
+        self.reviews.append(claims_chosen)
+        return {"skipped": True, "why": "no counterpart in a test"}
+
+    async def verify(self, run: str, proposal: str, reserved: Any) -> dict[str, Any]:
+        raise runs.Refused("not granted for this run")
+
+
+async def test_a_refresh_is_walked_to_publication_and_resumed_without_repeating(
+    handing: Handing, shop: Path
+) -> None:
+    """AC-08 through the workflow; I-8-R1.7, I-8-R2.6, I-8-R3.5, I-8-R3.7."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    done = await refreshed(handing, shop)
+    run = done["run"]
+
+    # A call admitted, applied, and the process lost before the operation said so.
+    dying = StandIn(handing.database, dies=True)
+    with pytest.raises(RuntimeError):
+        await refresh_flow.advance(handing.database, run, dying)
+    async with handing.database.connection() as connection:
+        planned = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert [each["kind"] for each in planned] == ["reanalyse", "reanalyse", "review", "publish"]
+    assert planned[0]["target"] == {"stage": "architecture", "scopes": ["billing"]}
+    assert planned[0]["call_id"] is not None and planned[0]["state"] == "planned"
+
+    # Resumed: the call is found applied and is not made again.
+    steady = StandIn(handing.database)
+    walked = await refresh_flow.advance(handing.database, run, steady)
+    assert walked["state"] == "published", walked
+    assert steady.calls == [("behaviour", ("billing",))]  # architecture was not repeated
+    assert walked["theory"]["state"] == "accepted" and walked["theory"]["version"] == 2
+    again = await refresh_flow.advance(handing.database, run, StandIn(handing.database))
+    assert again["state"] == "published" and again["done"] == []
+
+
+async def test_a_call_that_gave_nothing_stops_the_refresh_until_the_operator_says(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-R3.5: a new attempt, with the charge kept; or partial knowledge published."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    stopped = await refresh_flow.advance(
+        handing.database, run, StandIn(handing.database, state="gave_nothing")
+    )
+    assert stopped["state"] == "stopped" and "gave nothing usable" in stopped["why"]
+    assert any("--retry" in each for each in stopped["needs"])
+    operation = stopped["operation"]
+    retried = await refresh_flow.advance(
+        handing.database, run, StandIn(handing.database), retry=operation
+    )
+    assert retried["state"] == "published"
+    async with handing.database.connection() as connection:
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert (
+        len(first["attempts"]) == 1 and first["attempts"][0]["outcome"]["state"] == "gave_nothing"
+    )
+
+
+async def test_partial_knowledge_is_published_only_when_asked(handing: Handing, shop: Path) -> None:
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    stopped = await refresh_flow.advance(
+        handing.database, run, StandIn(handing.database, state="gave_nothing")
+    )
+    assert stopped["state"] == "stopped"
+    partial = await refresh_flow.advance(
+        handing.database, run, StandIn(handing.database), publish_partial=True
+    )
+    assert partial["state"] == "published"
+    stored = await accepted(handing)
+    assert stored is not None and stored["content"]["not_known"]["stale"]
+
+
+async def test_an_empty_scope_plans_no_call(handing: Handing, shop: Path) -> None:
+    """I-8-R1.7, I-8-R3.7: a change that touches no claim and no component of one."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "web" / "app.ts").write_text("export const app = 1;\n// a comment\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    bounded = StandIn(handing.database)
+    walked = await refresh_flow.advance(handing.database, run, bounded, bound=("billing",))
+    assert walked["state"] == "published" and bounded.calls == []
+
+
+async def test_a_refresh_through_the_command_stops_for_what_only_a_person_can_give(
+    database: Any, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """As an operator runs it: carried, stopped for an approval, published partial."""
+    from tests.ingest_repository import make_repository
+    from tests.integration.person import at_a_terminal, with_no_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    root = make_repository(tmp_path).resolve()
+    git(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
+    git(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    made = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, root).out)
+    found = await runs.read(database, made["run"])
+    assert found is not None
+    mine = Handing(
+        database,
+        made["run"],
+        found["commit_hash"],
+        {e["path"]: e["content"] for e in found["rows"]},
+    )
+    await understood_here(mine)
+    assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
+
+    # D-36: a fresh run says a theory exists, and how to bring it up to date.
+    fresh = with_no_terminal(["ingest", "."], shell, root)
+    assert fresh.code == 0 and "`relay ingest refresh` brings it up to date" in fresh.printed
+
+    (root / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(root)
+    git(root, "push", "-q", "origin", "main")  # the trunk's remote is at the new commit
+    stopped = with_no_terminal(["ingest", "refresh"], shell, root)
+    assert stopped.code == 3, stopped.printed
+    assert (
+        "1 claim(s) stale" in stopped.printed
+        and "not approved to be given to claude" in stopped.printed
+    )
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT run_id FROM ingestion_runs WHERE refreshes IS NOT NULL"
+            )
+        ).fetchone()
+    assert row is not None
+    run = str(row["run_id"])
+    partial = with_no_terminal(
+        ["ingest", "refresh", "--resume", run, "--publish-partial"], shell, root
+    )
+    assert partial.code == 0, partial.printed
+    assert "published: accepted, version 2" in partial.printed
+
+
+async def understood_here(handing: Handing) -> None:
+    receipt = await handing.hand_in(
+        [handing.claim("rate", CODE, [2, 2], kind="dependency", scope="billing")], []
+    )
+    assert receipt["refused"] == []
+
+
+async def test_a_displaced_refresh_is_reconciled_from_the_version_accepted_now(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-8-R2.1, I-8-R3.3: the owner's later word is what is carried; nothing is reused."""
+    from tests.integration.person import with_no_terminal
+
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    displaced = (await refreshed(handing, shop))["run"]
+    other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    assert (await theory.publish(handing.database, "shop", other))["version"] == 2
+    stopped = await refresh_flow.advance(handing.database, displaced, StandIn(handing.database))
+    assert stopped["theory"]["state"] == "baseline_displaced"
+    with pytest.raises(runs.Refused, match="is not a refresh run"):
+        await refresh.reconcile(handing.database, other, runs.Asked(shop))
+    made = await refresh.reconcile(handing.database, displaced, runs.Asked(shop))
+    assert made["reconciles"] == displaced and made["baseline"]["version"] == 2
+    walked = await refresh_flow.advance(handing.database, made["run"], StandIn(handing.database))
+    assert walked["state"] == "published" and walked["theory"]["state"] == "accepted"
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT reconciles FROM ingestion_runs WHERE run_id = %s", (uuid.UUID(made["run"]),)
+            )
+        ).fetchone()
+    assert row is not None and str(row["reconciles"]) == displaced

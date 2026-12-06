@@ -634,12 +634,19 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
                     "run": str(accepted["run_id"]), "commit": inputs["base"]["commit_hash"],
                     # Whether it was the accepted version when the refresh began.
                     "was_accepted": pointer is not None and pointer["theory_id"] == accepted["theory_id"]}  # fmt: skip
+        root_files = {each["path"] for each in new["rows"] if "/" not in each["path"]}
         record = {
-            "baseline": baseline,
-            "compared": compared,
-            "carried": carried,
-            "summary": _summary(compared),
-        }
+            "baseline": baseline, "compared": compared, "carried": carried, "summary": _summary(compared),
+            # What the reanalysis scope is drawn from: each claim's component, and the
+            # recorded relations between claims (I-8-R3.7).
+            "scopes_of_claims": {
+                c["claim"]: scope_component(c["scope"], root_files) for c in inputs["content"]["claims"]
+            },
+            "relations": [
+                [c["claim"], r["claim"], r["type"]]
+                for c in inputs["content"]["claims"] for r in c.get("relations", [])
+            ],
+        }  # fmt: skip
         await connection.execute(
             "UPDATE ingestion_runs SET refresh_state = 'carried', refresh = %s WHERE run_id = %s",
             (Jsonb(json.loads(json.dumps(record, default=str))), new["run_id"]),
@@ -665,3 +672,44 @@ def _summary(compared: dict[str, Any]) -> dict[str, Any]:
         "affected_components": compared["affected_components"],
         "wide": compared["wide"],
     }
+
+
+async def reconcile(
+    pool: Pool, displaced: str, asked: runs.Asked, *, environ_project: str | None = None,
+    by: str = "relay: refresh",
+) -> dict[str, Any]:  # fmt: skip
+    """A refresh whose baseline was displaced, made again from the version accepted now,
+    onto the same snapshot: so the owner's later word is what is carried. Nothing of the
+    displaced run is reused; it, its plan and its charges stay as they were and remain
+    its own (I-8-R2.1, I-8-R3.3)."""
+    found = await runs.read(pool, displaced)
+    if found is None or found["refreshes"] is None:
+        raise Refused(f"{displaced} is not a refresh run")
+    async with pool.connection() as connection:
+        accepted = await theory.accepted_of(connection, found["project_id"])
+        published = await (
+            await connection.execute(
+                "SELECT outcome FROM ingest_refresh_operations WHERE run_id = %s AND kind = 'publish'",
+                (found["run_id"],),
+            )
+        ).fetchone()
+    if accepted is None or accepted["theory_id"] == found["refreshes"]:
+        raise Refused(
+            f"refresh run {displaced} was not displaced: the version it refreshes is accepted"
+        )
+    if published is None or (published["outcome"] or {}).get("state") != "baseline_displaced":
+        raise Refused(f"refresh run {displaced} has not been refused as displaced: resume it first")
+    source = await runs.source_of(pool, asked, environ_project)
+    head, _ = await asyncio.to_thread(runs.pin, asked, source)
+    if head.commit != found["commit_hash"]:
+        raise Refused(
+            f"reconciling is onto the same snapshot: check out {found['commit_hash'][:12]} first"
+        )
+    same = accepted["content"]["snapshot"]["commit"] == head.commit
+    done = await start(pool, asked, full=same, environ_project=environ_project, by=by)
+    async with pool.connection() as connection:
+        await connection.execute(
+            "UPDATE ingestion_runs SET reconciles = %s WHERE run_id = %s",
+            (found["run_id"], uuid.UUID(done["run"])),
+        )
+    return {**done, "reconciles": displaced}
