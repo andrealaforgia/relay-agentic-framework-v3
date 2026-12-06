@@ -46,7 +46,7 @@ class Rule:
 
     def __init__(
         self, approval: dict[str, Any] | None, rows: list[dict[str, Any]],
-        origins: dict[str, Any], scopes: dict[Any, list[str]], secrets: tuple[str, ...],
+        origins: dict[str, Any], scopes: dict[Any, list[Any]], secrets: tuple[str, ...],
     ) -> None:  # fmt: skip
         self.approval = approval if approval and approval["in_force"] else None
         self._rows = {each["path"]: each for each in rows}
@@ -92,10 +92,13 @@ class Rule:
         if origin is None:
             return A_PERSONS
         files = [[each["path"], each["version"]] for each in cited]
-        files += [
-            [path, self._rows[path]["version"] if path in self._rows else ""]
-            for path in self._scopes.get(origin, [])
-        ]
+        for given in self._scopes.get(origin, []):
+            # As supplied: a path with the version that call was given, or (from a run
+            # that recorded only paths) the version this run has.
+            path, version = (given, "") if isinstance(given, str) else given
+            files.append(
+                [path, version or (self._rows[path]["version"] if path in self._rows else "")]
+            )
         if not all(self.file(path, version or None) for path, version in files):
             return NOT_NOW
         return files
@@ -140,21 +143,26 @@ async def rule_of(
         str(each["claim_id"]): each["origin_call"]
         for each in await (
             await connection.execute(
-                "SELECT c.claim_id, p.origin_call FROM ingest_claims c JOIN ingest_proposals p "
-                "USING (proposal_id) WHERE c.run_id = %s",
+                # A carried claim's author is its own origin, through every refresh (I-8-R1.3).
+                "SELECT c.claim_id, coalesce(c.origin_call, p.origin_call) AS origin_call "
+                "FROM ingest_claims c JOIN ingest_proposals p USING (proposal_id) WHERE c.run_id = %s",
                 (run,),
             )
         ).fetchall()
     }
-    scopes: dict[Any, list[str]] = {}
+    # What each authoring call was supplied, at the version of the run it was made on:
+    # a call at an earlier snapshot is checked as what it was given then (I-8-R1.3).
+    scopes: dict[Any, list[list[str]]] = {}
+    calls = sorted({str(each) for each in origins.values() if each is not None})
     for each in await (
         await connection.execute(
-            "SELECT f.call_id, f.path FROM ingest_call_files f JOIN ingest_calls c USING (call_id) "
-            "WHERE c.run_id = %s AND f.given",
-            (run,),
+            "SELECT f.call_id, f.path, coalesce(i.version, '') AS version FROM ingest_call_files f "
+            "JOIN ingest_calls c USING (call_id) LEFT JOIN ingest_inventory i "
+            "ON i.run_id = c.run_id AND i.path = f.path WHERE f.given AND f.call_id::text = ANY(%s)",
+            (calls,),
         )
     ).fetchall():
-        scopes.setdefault(each["call_id"], []).append(each["path"])
+        scopes.setdefault(each["call_id"], []).append([each["path"], each["version"]])
     approval = await approvals.latest(connection, accepted["project_id"], PROVIDER)
     return Rule(approval, [dict(each) for each in rows], origins, scopes, secrets)
 

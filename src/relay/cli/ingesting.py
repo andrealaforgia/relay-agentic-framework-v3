@@ -10,6 +10,8 @@
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
+    relay ingest refresh [--since REVISION] [--dry-run] [--full] [--include-dirty]
+    relay ingest refresh --resume RUN
     relay ingest publish [--run RUN]
     relay ingest readiness [--component C]
     relay ingest handoff-check [--run RUN]
@@ -66,7 +68,7 @@ SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
     "architecture", "behaviours", "verify", "questions", "ask", "review", "reviews",
-    "publish", "readiness", "handoff-check",
+    "publish", "readiness", "handoff-check", "refresh",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -161,6 +163,12 @@ def add_parser(commands: Any, which: str) -> None:
     )
     ingesting.add_argument("--about", help="for ask: the claim the question is about")
     ingesting.add_argument("--component", help="for readiness: one component, by its path")
+    ingesting.add_argument(
+        "--since", help="for refresh: the commit of an accepted theory version to refresh from"
+    )
+    ingesting.add_argument(
+        "--full", action="store_true", help="for refresh: reanalyse everything, even unchanged"
+    )
     ingesting.add_argument(
         "--accept-limitation",
         action="store_true",
@@ -750,6 +758,32 @@ async def _discovered(
             for note in published:
                 print(f"relay: warning: {note}", file=sys.stderr)
     return ended(code, done["state"], None, **done)
+
+
+def _refresh_text(done: dict[str, Any]) -> str:
+    """What a refresh found and carried, for a person."""
+    baseline = done["baseline"]
+    lines = [
+        ("A dry run: nothing was written. " if done.get("dry_run") else f"Refresh run {done.get('run')}: ")
+        + f"from theory version {baseline['version']} at {baseline['commit'][:12]} to {done.get('commit', '')[:12]}".rstrip(),
+        (f"{len(done['changed'])} path(s) changed; {len(done['stale'])} claim(s) stale; "
+        f"{len(done['unknown'])} of unknown impact."),
+        "Components to reanalyse: " + (", ".join(done["affected_components"]) or "none"),
+    ]  # fmt: skip
+    if done["wide"]:
+        lines.append(
+            "A configuration, manifest, lock, build or CI file changed in: "
+            + ", ".join(done["wide"])
+        )
+    if done.get("carried"):
+        carried = done["carried"]
+        lines.append(
+            f"Carried {carried['claims']} claim(s), {carried['behaviours']} behaviour(s); "
+            f"{carried['questions_reopened']} question(s) reopened; commands: "
+            f"{carried['commands']['carried']} carried, {carried['commands']['no_longer_detected']} "
+            "no longer detected. Verification is not carried: it is of the commit it ran against."
+        )
+    return "\n".join(_line("", each) for each in lines)
 
 
 def _readiness_text(component: dict[str, Any]) -> list[str]:
@@ -1544,6 +1578,7 @@ async def run(
         "--send-authored": asked.send_authored, "--informed-by": asked.informed_by is not None,
         "--send-to": bool(asked.send_to), "--component": asked.component is not None,
         "--accept-limitation": asked.accept_limitation,
+        "--since": asked.since is not None, "--full": asked.full,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -1576,6 +1611,18 @@ async def run(
             "--calls",
             "--request-id",
             "--finish",
+            "--since",
+            "--full",
+        },
+        "refresh": {
+            "--project",
+            "--dry-run",
+            "--include-dirty",
+            "--since",
+            "--full",
+            "--max-files",
+            "--max-kept-bytes",
+            "--sensitive",
         },
         "status": {"--run", "--project"},
         "verify": {"--run", "--project", "--in"},
@@ -1639,6 +1686,26 @@ async def run(
     try:
         async with opened() as (pool, broker):
             await pool.wait(timeout=5.0)
+            if doing == "refresh":
+                from relay.ingest import refresh
+
+                if words:
+                    return ended(
+                        2,
+                        "refused",
+                        "`relay ingest refresh` takes no words: run it in the checkout",
+                    )
+                wanted = runs.Asked(
+                    Path("."), (), asked.include_dirty, project=asked.project, limits=_limits(asked),
+                    sensitive=tuple(dict.fromkeys((*SENSITIVE, *asked.sensitive))),
+                )  # fmt: skip
+                done = await refresh.start(
+                    pool, wanted, since=asked.since, dry_run=asked.dry_run, full=asked.full,
+                    environ_project=os.environ.get("RELAY_PROJECT"),
+                )  # fmt: skip
+                if not asked.json:
+                    print(_refresh_text(done))
+                return ended(0, "planned" if asked.dry_run else "carried", None, **done)
             if doing == "ingest":
                 if len(words) > 1:
                     return ended(2, "refused", "one PATH is taken")
@@ -1677,8 +1744,35 @@ async def run(
                     )
                     for note in outcome.notes:
                         print(f"relay: warning: {note}", file=sys.stderr)
+                # A fresh run overwrites nothing; where a theory is accepted, a refresh is
+                # what brings it up to date (D-36).
+                from relay.ingest import theory as theories
+
+                async with pool.connection() as connection:
+                    accepted = await theories.accepted_of(
+                        connection, outcome.summary.get("project") or ""
+                    )
+                    if accepted is None:
+                        row = await (
+                            await connection.execute(
+                                "SELECT project_id FROM ingestion_runs WHERE run_id = %s",
+                                (outcome.run,),
+                            )
+                        ).fetchone()
+                        accepted = (
+                            None
+                            if row is None
+                            else await theories.accepted_of(connection, row["project_id"])
+                        )
+                invitation = None if accepted is None else (
+                    f"A theory of this project is accepted: version {accepted['version']}, of commit "
+                    f"{accepted['content']['snapshot']['commit'][:12]}. This run starts afresh and "
+                    "changes nothing of it; `relay ingest refresh` brings it up to date"
+                )  # fmt: skip
+                if invitation and not asked.json:
+                    print(invitation)
                 return ended(0, "completed", None, run=outcome.run, summary=outcome.summary,
-                             warnings=outcome.notes)  # fmt: skip
+                             warnings=outcome.notes, invitation=invitation)  # fmt: skip
             if doing in ("resume", "forget"):
                 if len(words) != 1:
                     return ended(2, "refused", f"`relay ingest {doing} RUN` takes one run")
@@ -1812,7 +1906,26 @@ async def run(
                     print(text, end="")
                 return ended(0, "reported", None, run=identity, report=text)
             if doing == "resume":
+                from relay.ingest import refresh
+
+                resumed = await runs.read(pool, identity)
+                if (
+                    resumed is not None
+                    and resumed["refresh_state"] == "pinned"
+                    and resumed["state"] == "published"
+                ):
+                    # A refresh whose inventory is published and whose carry is not: carried
+                    # now, once (I-8-R1.7).
+                    done = await refresh.finish_carry(pool, identity)
+                    if not asked.json:
+                        print(_refresh_text(done))
+                    return ended(0, "carried", None, **done)
                 outcome = await runs.resume(pool, identity, Path.cwd())
+                if resumed is not None and resumed["refresh_state"] == "pinned":
+                    done = await refresh.finish_carry(pool, identity)
+                    if not asked.json:
+                        print(_refresh_text(done))
+                    return ended(0, "carried", None, **done)
                 if not asked.json:
                     print(f"run {outcome.run}: published (it was {outcome.summary['was']})")
                     for note in outcome.notes:

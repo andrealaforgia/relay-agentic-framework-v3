@@ -84,7 +84,14 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 "holds_up": question["scopes"],
                 "priority": question["priority"],
                 "asked_by": question["asked_by"],
-                "state": "open" if latest is None else latest["kind"],
+                # Reopened by a refresh, until it is answered again in this run: the
+                # decision it had is kept, and shown, and does not close it (I-8-R3.4).
+                "state": "reopened"
+                if question.get("reopened") and (latest is None or latest.get("carried_from"))
+                else "open"
+                if latest is None
+                else latest["kind"],
+                "reopened": question.get("reopened"),
                 "decision": None if latest is None else _decision(latest),
                 "earlier_decisions": [_decision(each) for each in mine[:-1]],
                 "held_to": as_shown(latest),

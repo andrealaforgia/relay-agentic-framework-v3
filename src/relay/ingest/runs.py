@@ -350,28 +350,33 @@ async def record(
 
 async def read(pool: Pool, run: str) -> dict[str, Any] | None:
     """A run as it is recorded, with its rows."""
+    async with pool.connection() as connection:
+        return await read_in(connection, run)
+
+
+async def read_in(connection: Connection, run: str) -> dict[str, Any] | None:
+    """`read`, on the caller's connection and in its transaction."""
     try:
         identity = uuid.UUID(run)
     except ValueError:
         return None
-    async with pool.connection() as connection:
-        row = await (
-            await connection.execute("SELECT * FROM ingestion_runs WHERE run_id = %s", (identity,))
-        ).fetchone()
-        if row is None:
-            return None
-        found = dict(row)
-        for name, table, order in (
-            ("rows", "ingest_inventory", 'path COLLATE "C"'),
-            ("dirty", "ingest_dirty", 'path COLLATE "C"'),
-            ("gaps", "ingest_gaps", "position"),
-        ):
-            found[name] = await (
-                await connection.execute(
-                    f"SELECT * FROM {table} WHERE run_id = %s ORDER BY {order}",
-                    (identity,),
-                )
-            ).fetchall()
+    row = await (
+        await connection.execute("SELECT * FROM ingestion_runs WHERE run_id = %s", (identity,))
+    ).fetchone()
+    if row is None:
+        return None
+    found = dict(row)
+    for name, table, order in (
+        ("rows", "ingest_inventory", 'path COLLATE "C"'),
+        ("dirty", "ingest_dirty", 'path COLLATE "C"'),
+        ("gaps", "ingest_gaps", "position"),
+    ):
+        found[name] = await (
+            await connection.execute(
+                f"SELECT * FROM {table} WHERE run_id = %s ORDER BY {order}",
+                (identity,),
+            )
+        ).fetchall()
     return found
 
 

@@ -167,8 +167,11 @@ def assess(
     standing: dict[str, list[dict[str, Any]]], commands: list[dict[str, Any]],
     exports: dict[str, dict[str, str] | None], handoff: dict[str, Any] | None,
     acknowledged_integration: dict[str, Any] | None,
+    verified_before: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
-    """The readiness of each component of a run, as it stands in what was read."""
+    """The readiness of each component of a run, as it stands in what was read.
+    `verified_before`: of a refresh, where each component was last verified, which is
+    shown and earns nothing at this snapshot (D-37)."""
     by_claim = {each["claim"]: each for each in claims_shown}
     paths = [each["path"] for each in run["rows"]]
     scopes = list(run["configuration"]["scopes"])
@@ -185,7 +188,9 @@ def assess(
     def gate(
         name: str, holds: bool, rests_on: Any = None, why: str | None = None
     ) -> dict[str, Any]:
+        # Every gate says on which snapshot it was earned (D-37).
         return {"gate": name, "holds": bool(holds), "rests_on": rests_on,
+                "snapshot": {"run": str(run["run_id"]), "commit": run["commit_hash"]},
                 "why_not": None if holds else why}  # fmt: skip
 
     def supported(claim: dict[str, Any]) -> list[dict[str, Any]]:
@@ -193,6 +198,7 @@ def assess(
         return [
             each for each in claim["citations"]
             if each["relationship"] == "supports" and each["file_kind"] in STATIC
+            and not each.get("stale") and claim["lifecycle"] != "stale"
         ]  # fmt: skip
 
     # A question blocks while the decision in force does not clear it. A failing
@@ -206,10 +212,14 @@ def assess(
         if question["about"] == "baseline" and question["subject"].get("command") in withdrawn:
             continue  # a withdrawn command holds nothing up (I-7-B3.7)
         decision = question["decision"]
-        cleared = decision is not None and (
-            decision.get("accepts_limitation")
-            if question["about"] == "baseline"
-            else decision["kind"] in CLEARS
+        cleared = (
+            question["state"] != "reopened"
+            and decision is not None
+            and (
+                decision.get("accepts_limitation")
+                if question["about"] == "baseline"
+                else decision["kind"] in CLEARS
+            )
         )
         if not cleared:
             blocking.append(
@@ -315,6 +325,15 @@ def assess(
             # A challenge that was conceded is still a challenge of that claim (I-7-B1.9).
             if any(about["standing"].startswith(DISPUTED) for about in standing.get(claim["claim"], []))
         })  # fmt: skip
+        rests_on_claims = {
+            claim["claim"] for each in mine for part in each["parts"]
+            if part["kind"] in ("outcome", "failure_mode") for claim in part["claims"]
+        } | {each["claim"] for each in [*interfaces, *dependencies]}  # fmt: skip
+        doubtful = sorted(
+            (claim, "stale" if by_claim[claim]["lifecycle"] == "stale" else "of unknown impact")
+            for claim in rests_on_claims
+            if claim in by_claim and (by_claim[claim]["lifecycle"] == "stale" or by_claim[claim].get("impact"))
+        )  # fmt: skip
         failing_unaccepted = bool(
             baseline and baseline[1]["failing"] and baseline[1]["key"] not in accepted
         )
@@ -345,6 +364,10 @@ def assess(
                  ", ".join(for_investigation)),
             gate("no claim under its outcomes is in dispute", not in_dispute, None,
                  ", ".join(in_dispute)),
+            # What a refresh could not show to be unaffected is not verified, until a
+            # reanalysis settles it (I-8-R1.4, I-8-R2.3).
+            gate("no claim it rests on is stale or of unknown impact", not doubtful, None,
+                 "; ".join(f"{claim}: {state}" for claim, state in doubtful)),
         ]  # fmt: skip
         holding = [
             each for each in blocking if any(affects(scope, component) for scope in each["scopes"])
@@ -387,6 +410,8 @@ def assess(
                     "can_integrate": acknowledged_integration is not None,
                     "requires_human_decision": bool(holding or for_investigation),
                 },
+                # Where it was last verified, of a refresh: shown, and earning nothing here.
+                "verified_at": (verified_before or {}).get(component),
                 "baseline": None if baseline is None else {
                     "command": baseline[0]["command"], "failing": baseline[1]["failing"],
                     "report": baseline[1]["report"], "executions": baseline[1]["qualifying"],

@@ -485,6 +485,11 @@ async def record_in(
     bytes; `shown` is the paths that call was given, and a citation of any other is
     refused before the graph is settled; `asked` is the scope that call was asked for,
     and a claim outside it is refused (I-3.7)."""
+    if found.get("refresh_state") == "pinned":
+        raise Refused(
+            f"refresh run {found['run_id']} has not finished carrying: "
+            f"`relay ingest refresh --resume {found['run_id']}` first"
+        )
     rows = {each["path"]: each for each in found["rows"]}
     decisions = {
         claim["key"]: Decision(claim["key"], position, claim)
@@ -777,8 +782,11 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
         "SELECT s.claim_id, s.relationship, s.rationale, s.checked_at, e.*, "
         # What kind of file a citation is into, as the inventory classified it: what a
         # part of a behaviour is inferred from, or what a document says (I-4.2).
-        "(SELECT i.kind FROM ingest_inventory i WHERE i.run_id = e.run_id AND i.path = e.path) "
-        "AS file_kind FROM ingest_support s "
+        # A stale citation is of the snapshot where it was last checked (I-8-R2.2).
+        "(SELECT i.kind FROM ingest_inventory i WHERE i.run_id = coalesce(e.of_run, e.run_id) "
+        "AND i.path = e.path) AS file_kind, "
+        "(SELECT r.commit_hash FROM ingestion_runs r WHERE r.run_id = e.of_run) AS of_commit "
+        "FROM ingest_support s "
         "JOIN ingest_evidence e USING (evidence_id) WHERE e.run_id = %s "
         'ORDER BY s.claim_id, e.path COLLATE "C", e.first_line NULLS FIRST, e.last_line, s.relationship'
     )
@@ -866,14 +874,27 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 "confidence": claim["confidence"],
                 "confidence_rationale": claim["confidence_rationale"],
                 "lifecycle": claim["lifecycle"],
+                # Carried by a refresh: of which claim, and what is still outstanding on it.
+                "carried_from": None
+                if claim["carried_from"] is None
+                else str(claim["carried_from"]),
+                "impact": claim["impact"],
                 # None where the claim did not say what it is a claim about.
                 "basis": claim["basis"],
                 "disputed": bool(disputes),
                 "disputed_by": disputes,
                 "citations": [
                     {
-                        "citation": citation(found, each),
+                        "citation": citation(
+                            found
+                            if each["stale"] is None
+                            else {**found, "commit_hash": each["of_commit"]},
+                            each,
+                        ),
                         "file_kind": each["file_kind"],
+                        # Stale: history of the snapshot where its bytes were last checked,
+                        # and why it is not carried (I-8-R1.2).
+                        "stale": each["stale"],
                         # The same, as it is stored: nothing has to be read out of text.
                         "path": each["path"],
                         "lines": None
@@ -881,8 +902,8 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                         else [each["first_line"], each["last_line"]],
                         "version": each["version"],
                         "content": each["content"],
-                        "run": str(found["run_id"]),
-                        "commit": found["commit_hash"],
+                        "run": str(each["of_run"] or found["run_id"]),
+                        "commit": each["of_commit"] or found["commit_hash"],
                         "relationship": each["relationship"],
                         "rationale": each["rationale"],
                         "citations_checked_at": _utc(each["checked_at"]),

@@ -118,7 +118,24 @@ async def _inputs(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
             (record["project_id"],),
         )
     ).fetchone()
+    # A refresh is built with the theory it refreshes, which is immutable (I-8).
+    baseline = None
+    if record["refreshes"] is not None:
+        if record["refresh_state"] != "carried":
+            raise Refused(
+                "this refresh run's carry has not finished: `relay ingest refresh --resume "
+                f"{record['run_id']}` finishes it"
+            )
+        row = await (
+            await connection.execute(
+                "SELECT theory_id, version, run_id, content FROM ingest_theories WHERE theory_id = %s",
+                (record["refreshes"],),
+            )
+        ).fetchone()
+        assert row is not None
+        baseline = dict(row)
     return {
+        "baseline": baseline,
         "found": found,
         "run": {**dict(record), "rows": [dict(each) for each in rows], "gaps": [dict(each) for each in gaps]},
         "commands": settled(listed["commands"]),
@@ -157,6 +174,8 @@ def identity_of(inputs: dict[str, Any]) -> str:
         "exports": sorted(inputs["exports"]),
         "handoff": None if inputs["handoff"] is None else inputs["handoff"]["check"],
         "acknowledged": inputs["acknowledged"],
+        "refreshes": None if inputs["run"]["refreshes"] is None
+        else [str(inputs["run"]["refreshes"]), inputs["run"]["refreshes_identity"]],
     }  # fmt: skip
     return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -168,6 +187,31 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
     shown_behaviours = behaviours.shown(found, everything)
     asked = questions.shown(found)
     standing = reviews.standing(found)
+    baseline = inputs.get("baseline")
+    verified_before: dict[str, dict[str, Any]] = {}
+    if baseline is not None:
+        before = baseline["content"]
+        # A carried claim's review standing is history: of what that review was given,
+        # at the baseline. It is shown, and its disputes count; it reviews nothing here
+        # (I-8-R1.3).
+        old_standing = before.get("review_standing", {})
+        for claim in everything:
+            if claim["carried_from"] and claim["lifecycle"] == "current":
+                for each in old_standing.get(claim["carried_from"], []):
+                    standing.setdefault(claim["claim"], []).append(
+                        {
+                            **each,
+                            "historical": f"of the baseline, at {before['snapshot']['commit']}",
+                        }
+                    )
+        # Where each component was last verified: shown, earning nothing here (D-37).
+        for each in before["readiness"]["components"]:
+            if each["verified"]["holds"] and each.get("baseline"):
+                verified_before[each["component"]] = {
+                    "snapshot": {"run": before["run"], "commit": before["snapshot"]["commit"]},
+                    "executions": each["baseline"]["executions"],
+                    "earns": "nothing at this snapshot: verification is of the commit it ran against",
+                }
     handoff = inputs["handoff"]
     if handoff is not None:
         handoff = {**handoff, "in_time": datetime.fromisoformat(handoff["valid_until"]) >= at
@@ -180,6 +224,7 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
         exports=inputs["exports"],
         handoff=handoff if handoff and handoff["in_time"] else None,
         acknowledged_integration=inputs["acknowledged"],
+        verified_before=verified_before,
     )  # fmt: skip
     nothing_inferred = [
         each["behaviour"] for each in shown_behaviours
@@ -195,6 +240,14 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
                      "scopes": run["configuration"]["scopes"] or ["the whole checkout"]},
         "claims_revision": found["claims_revision"],
         "generated_at": at.isoformat(),
+        # What it refreshes, and what changed since (I-8).
+        "refreshed_from": None if baseline is None else {
+            "theory": str(baseline["theory_id"]), "version": baseline["version"],
+            "run": str(baseline["run_id"]), "commit": baseline["content"]["snapshot"]["commit"],
+            "changed": run["refresh"]["summary"]["changed"],
+            "affected_components": run["refresh"]["summary"]["affected_components"],
+            "wide": run["refresh"]["summary"]["wide"],
+        },
         "claims": everything,
         "behaviours": shown_behaviours,
         "questions": asked,
@@ -219,6 +272,12 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
                 if part["state"] == behaviours.NOTHING
             ],
             "observed": "nothing: no execution is related to a behaviour",
+            **({} if baseline is None else {
+                "stale": sorted(c["claim"] for c in everything if c["lifecycle"] == "stale"),
+                "impact_unknown": sorted(c["claim"] for c in everything if c.get("impact") and c["lifecycle"] != "stale"),
+                "neighbours": "downstream impact beyond recorded relations is not known",
+                "generated_interfaces": "not recognised: a generated file is whatever kind it is classified as",
+            }),
         },
     }  # fmt: skip
 
@@ -243,6 +302,8 @@ async def validated(
     rows = {each["path"]: each for each in run["rows"]}
     for claim in content["claims"]:
         for cited in claim["citations"]:
+            if cited.get("stale"):
+                continue  # history, of the snapshot where it was checked (I-8-R1.2)
             row = rows.get(cited["path"])
             if row is None or row["content"] != cited["content"]:
                 why.append(("a citation is not of what the run has",
@@ -458,6 +519,30 @@ async def publish(
                 None if based_on is None else based_on["theory_id"]
             ):
                 state, why = "superseded", ["another theory was accepted while this was built"]
+            elif run_now["refreshes"] is not None and not run_now["refresh"]["baseline"].get(
+                "was_accepted"
+            ):
+                # From a version that was not the accepted one: a theory of comparison,
+                # never the project's (I-8-R2.1).
+                state, why = (
+                    "not_from_the_accepted_version",
+                    ["it refreshes a version that was not the accepted one when it began"],
+                )
+            elif (
+                run_now["refreshes"] is not None
+                and (None if current is None else current["theory_id"]) != run_now["refreshes"]
+            ):
+                # The version it refreshes is no longer the accepted one: what displaced it
+                # may hold the owner's later word, which this does not (I-8-R2.1).
+                state, why = (
+                    "baseline_displaced",
+                    [
+                        (
+                            "the version it refreshes is no longer the accepted one: reconcile it "
+                            f"with `relay ingest refresh --resume {run} --reconcile`"
+                        )
+                    ],
+                )
             elif not run_now["on_trunk"]:
                 state, why = (
                     "not_of_the_trunk",

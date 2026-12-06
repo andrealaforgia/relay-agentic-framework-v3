@@ -199,8 +199,9 @@ async def material(
         str(each["claim_id"]): each["origin_call"]
         for each in await (
             await connection.execute(
-                "SELECT c.claim_id, p.origin_call FROM ingest_claims c JOIN ingest_proposals p "
-                "USING (proposal_id) WHERE c.run_id = %s",
+                # A carried claim's author is its own origin (I-8-R1.3).
+                "SELECT c.claim_id, coalesce(c.origin_call, p.origin_call) AS origin_call "
+                "FROM ingest_claims c JOIN ingest_proposals p USING (proposal_id) WHERE c.run_id = %s",
                 (run["run_id"],),
             )
         ).fetchall()

@@ -754,6 +754,12 @@ async def _eligible_run(pool: Pool, project: str, run: str | None) -> dict[str, 
         raise Refused(
             f"run {found['run_id']} is not published: `relay ingest resume {found['run_id']}` first"
         )
+    if found["refresh_state"] == "pinned":
+        # Read as whole only once its carry has committed (I-8-R1.7).
+        raise Refused(
+            f"refresh run {found['run_id']} has not finished carrying: "
+            f"`relay ingest refresh --resume {found['run_id']}` first"
+        )
     if not found["on_trunk"]:
         raise Refused(
             f"run {found['run_id']} is not of the project's trunk, and nothing is discovered from it"

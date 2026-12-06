@@ -304,7 +304,9 @@ async def read(connection: Connection, run: uuid.UUID) -> dict[str, list[dict[st
 
     return {
         "behaviours": await rows(
-            "SELECT b.*, p.revision AS proposal_revision, p.handed_in_by, p.origin_call "
+            # A carried behaviour's author is its own origin (I-8-R1.3).
+            "SELECT b.*, p.revision AS proposal_revision, p.handed_in_by, "
+            "coalesce(b.origin_call, p.origin_call) AS origin_call "
             "FROM ingest_behaviours b JOIN ingest_proposals p USING (proposal_id) "
             "WHERE b.run_id = %s ORDER BY p.revision, b.position"
         ),
@@ -330,7 +332,10 @@ def _earned(claim: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The citations by which a claim earns `inferred`, and those by which a document
     says it: a checked citation that supports it, into source or a test, or into
     documentation. What its author asserted earns nothing either way (I-4.2)."""
-    supports = [each for each in claim["citations"] if each["relationship"] == "supports"]
+    supports = [
+        each for each in claim["citations"]
+        if each["relationship"] == "supports" and not each.get("stale")
+    ]  # fmt: skip
     return (
         [each["citation"] for each in supports if each["file_kind"] in STATIC],
         [each["citation"] for each in supports if each["file_kind"] == DOCUMENT],
