@@ -892,3 +892,35 @@ async def applies_now(
         **facts,
         "remote_trunk": observed,
     }  # fmt: skip
+
+
+async def history(pool: Pool, project: str, limit: int = 20) -> list[dict[str, Any]]:
+    """The project's theory versions and the candidates that were not accepted, newest
+    first: each with its state, run, commit, when, what it refreshed, and how much of it
+    was stale or reanalysed (I-8.7)."""
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT t.theory_id, t.version, t.state, t.run_id, t.made_at, t.reasons, t.content, "
+                "(SELECT a.theory_id FROM ingest_accepted_theory a WHERE a.project_id = t.project_id) "
+                "AS accepted_now FROM ingest_theories t WHERE t.project_id = %s "
+                "ORDER BY t.made_at DESC LIMIT %s",
+                (project, limit),
+            )
+        ).fetchall()
+    said = []
+    for row in rows:
+        content = row["content"]
+        not_known = content.get("not_known") or {}
+        said.append({
+            "theory": str(row["theory_id"]), "version": row["version"], "state": row["state"],
+            "accepted_now": row["accepted_now"] == row["theory_id"],
+            "run": str(row["run_id"]), "commit": (content.get("snapshot") or {}).get("commit"),
+            "made_at": row["made_at"].isoformat(), "reasons": row["reasons"],
+            "refreshed_from": None if not content.get("refreshed_from") else {
+                "version": content["refreshed_from"]["version"], "commit": content["refreshed_from"]["commit"],
+                "changed": len(content["refreshed_from"]["changed"]),
+            },
+            "stale": len(not_known.get("stale", [])), "impact_unknown": len(not_known.get("impact_unknown", [])),
+        })  # fmt: skip
+    return said

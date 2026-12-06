@@ -646,6 +646,29 @@ In `relay session`, the Interpreter is given the accepted theory: a summary when
 - **An analysis, a note or an action the Interpreter prepares records what its conversation had been given,** including what it was given of another conversation's writing. A feature started with `--analysis N` keeps that record, and says which version its problem was written from and whether a newer one is accepted.
 - **If the approval is narrowed afterwards,** the provider's session is not continued. A new one is briefed from Relay's record, and an analysis, a note, a prepared action, a feature's problem, what you confirmed of such an action, or an earlier reply that drew on what may no longer be given appears as its identity, marked withheld. A feature you started with your own words is yours, whatever they say. The feature's own work is untouched: its workers are given the problem you approved. What a provider was already given stays with that provider.
 
+### Keeping the theory up to date
+
+```console
+relay ingest refresh                       # from the accepted theory to what is checked out now
+relay ingest refresh --dry-run             # what it would find, and nothing written
+relay ingest refresh --since COMMIT        # from an earlier accepted version: for comparison only
+relay ingest refresh --scope billing       # reanalyse no more than this
+relay ingest refresh --resume RUN          # go on from where it stopped
+relay ingest refresh --resume RUN --retry OPERATION
+relay ingest refresh --resume RUN --publish-partial
+relay ingest refresh --resume RUN --reconcile
+relay ingest refresh --full                # reanalyse everything, even with nothing changed
+```
+
+- **A refresh is a new run of the checkout that knows which theory version it refreshes.** It compares the two snapshots from Git's objects, with renames, down to the lines a claim cites. A citation is carried where the same lines are there, at their new place; otherwise it is stale, and kept as history of the snapshot where it was last checked.
+- **Stale and doubtful knowledge is marked before anything is reanalysed, and never without a reason.** A claim is stale where evidence it rests on changed or went; of unknown impact where a configuration, manifest, lock, build or CI file of its component changed (at the root: every component), or its author was supplied a file that changed. Both travel along `depends_on` and `refines`. What is outside the change is carried as it was.
+- **What a component keeps:** its current claims, behaviours and your decisions. Not its verification or its handoff check: those are of the commit they ran against, and the theory shows where the component was last verified. Every gate says on which snapshot it was earned.
+- **The refresh then walks a plan:** reanalysis of architecture and of behaviour over what it affected and its recorded neighbours, a review, the project's commands that apply, and publication. A behaviour call is given, as targets, the parts that can no longer be shown to hold, and says of each whether it is confirmed, revised or retired. Nothing is moved by itself. Two replies about one thing are a question for you.
+- **It stops, with exit `3`, for what only you can give:** an approval, the allowance, a grant, a decision. `--resume` goes on from there and never makes a call or spends a grant twice. A call that gave nothing usable keeps its charge; `--retry` makes a new attempt, and `--publish-partial` publishes what is known, with the rest listed as not known.
+- **If another version was accepted while the refresh ran,** its theory is not accepted (`baseline displaced`). `--reconcile` refreshes the same snapshot again from the version accepted now, so that your later word is what is carried. A refresh `--since` an older version is a theory for comparison and is never accepted.
+- **When the trunk moves,** `relay ingest readiness` and the Interpreter say what the accepted theory would hold stale at the trunk as observed, before any refresh. A turn in `relay session` keeps the trunk it observed first. A changed path is named only where it may be given.
+- **`relay ingest .` on a project with an accepted theory** makes a fresh run, changes nothing of the theory, and says that `relay ingest refresh` brings it up to date (D-36).
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
@@ -667,6 +690,9 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest publish [--run RUN]` | Build a theory from a run, and accept it if it may be |
 | `relay ingest readiness [--component C]` | Readiness by component, as assessed, and whether that still applies |
 | `relay ingest handoff-check [--run RUN]` | What maintenance work needs, looked at and recorded. Changes nothing |
+| `relay ingest refresh [--since COMMIT] [--scope C] [--dry-run] [--full]` | Bring the accepted theory up to date with what is checked out |
+| `relay ingest refresh --resume RUN [--retry OPERATION \| --publish-partial \| --reconcile]` | Go on with a refresh from where it stopped |
+| `relay ingest history [--limit N]` | The theory's versions, newest first, and what each refreshed |
 
 Exit codes: `0` the inventory was completed; `2` the command was wrong, or refused; `4` PostgreSQL or the disk failed; `5` `.relay` is not a real directory inside the checkout; `7` the checkout is not at the run's commit; `8` a theory was built and not accepted.
 

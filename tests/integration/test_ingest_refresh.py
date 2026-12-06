@@ -468,6 +468,14 @@ async def test_a_refresh_through_the_command_stops_for_what_only_a_person_can_gi
     )
     assert partial.code == 0, partial.printed
     assert "published: accepted, version 2" in partial.printed
+    # History, newest first: what each version refreshed, and which is accepted now.
+    told = with_no_terminal(["ingest", "history"], shell, root)
+    assert told.code == 0 and "* version 2 (accepted)" in told.printed
+    assert "refreshed version 1: 1 path(s) changed, 1 stale" in told.printed
+    listed = json.loads(
+        with_no_terminal(["ingest", "history", "--limit", "1", "--json"], shell, root).out
+    )
+    assert [each["version"] for each in listed["history"]] == [2]
 
 
 async def understood_here(handing: Handing) -> None:

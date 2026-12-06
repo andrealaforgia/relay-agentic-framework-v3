@@ -12,6 +12,7 @@
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
     relay ingest refresh [--since REVISION] [--dry-run] [--full] [--include-dirty]
     relay ingest refresh --resume RUN
+    relay ingest history [--limit N]
     relay ingest publish [--run RUN]
     relay ingest readiness [--component C]
     relay ingest handoff-check [--run RUN]
@@ -68,7 +69,7 @@ SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
     "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
     "architecture", "behaviours", "verify", "questions", "ask", "review", "reviews",
-    "publish", "readiness", "handoff-check", "refresh",
+    "publish", "readiness", "handoff-check", "refresh", "history",
 )  # fmt: skip
 KEEPING = (
     "read the working versions of changed and untracked files, and copy the bytes read "
@@ -170,6 +171,7 @@ def add_parser(commands: Any, which: str) -> None:
         "--full", action="store_true", help="for refresh: reanalyse everything, even unchanged"
     )
     ingesting.add_argument("--retry", help="for refresh --resume: a new attempt of this operation")
+    ingesting.add_argument("--limit", type=int, help="for history: how many versions")
     ingesting.add_argument(
         "--reconcile",
         action="store_true",
@@ -1718,7 +1720,7 @@ async def run(
         "--accept-limitation": asked.accept_limitation,
         "--since": asked.since is not None, "--full": asked.full,
         "--retry": asked.retry is not None, "--publish-partial": asked.publish_partial,
-        "--reconcile": asked.reconcile,
+        "--reconcile": asked.reconcile, "--limit": asked.limit is not None,
     }  # fmt: skip
     taken = {
         "ingest": set(given)
@@ -1756,7 +1758,9 @@ async def run(
             "--retry",
             "--publish-partial",
             "--reconcile",
+            "--limit",
         },
+        "history": {"--project", "--limit"},
         "refresh": {
             "--scope",
             "--project",
@@ -1810,7 +1814,7 @@ async def run(
     unread = (
         words
         if doing in ("discover", "architecture", "behaviours", "allowed", "proposals", "status",
-                     "report", "publish", "readiness", "handoff-check")
+                     "report", "publish", "readiness", "handoff-check", "history")
         else words[1:]
         if doing == "claims" and words[:1] == ["publish"]
         else []
@@ -2025,6 +2029,26 @@ async def run(
                 whose = await runs.read(pool, identity)
                 if whose is None or whose["project_id"] != project:
                     return ended(2, "refused", f"{project} has no ingestion run {identity}")
+            if doing == "history":
+                from relay.ingest import theory as theories
+
+                if project is None:
+                    return ended(2, "refused", "which project is meant could not be told")
+                listed = await theories.history(pool, project, asked.limit or 20)
+                if not asked.json:
+                    if not listed:
+                        print(f"no theory of {project} has been published: `relay ingest publish`")
+                    for each in listed:
+                        print(_line("", (
+                            f"{'*' if each['accepted_now'] else ' '} "
+                            f"{('version ' + str(each['version'])) if each['version'] else 'not accepted'} "
+                            f"({each['state'].replace('_', ' ')}) at {str(each['commit'])[:12]}, run {each['run'][:8]}, "
+                            f"{each['made_at'][:19]}"
+                            + (f"; refreshed version {each['refreshed_from']['version']}: "
+                               f"{each['refreshed_from']['changed']} path(s) changed, {each['stale']} stale, "
+                               f"{each['impact_unknown']} of unknown impact" if each["refreshed_from"] else "")
+                        )))  # fmt: skip
+                return ended(0, "shown", None, history=listed)
             if doing in ("publish", "readiness", "handoff-check"):
                 if project is None or (identity is None and doing != "readiness"):
                     return ended(2, "refused", "which run is meant could not be told")
