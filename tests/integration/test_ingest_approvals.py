@@ -304,7 +304,7 @@ async def test_a_call_whose_host_is_gone_is_released_by_the_product_owner(
     run_id = json.loads(made.out)["run"]
     await allowed(database, run_id)
     first = await calls.discover(
-        database, StandIn(replying(claim("adds"))), means, project="shop", run=run_id
+        database, StandIn(replying(claim("adds"))), means, project="shop", run=run_id, again=True
     )
     # As a call made on another host, whose caller died there, is found here.
     async with database.connection() as connection:
@@ -314,7 +314,7 @@ async def test_a_call_whose_host_is_gone_is_released_by_the_product_owner(
         )
     provider = StandIn(replying(claim("rate")))
     with pytest.raises(calls.Refused, match=f"relay ingest release {first['call']}"):
-        await calls.discover(database, provider, means, project="shop", run=run_id)
+        await calls.discover(database, provider, means, project="shop", run=run_id, again=True)
     assert provider.requests == []
 
     released = decide(["ingest", "release", first["call"]], [PASSPHRASE], shell, shop)
@@ -336,8 +336,8 @@ async def test_a_call_whose_host_is_gone_is_released_by_the_product_owner(
     assert row["provider_ended_at"] is None and row["release"]["request"] == request
     assert (await events(database)).count("ingest.call_released") == 1
     # The run admits its next call.
-    assert (await calls.discover(database, provider, means, project="shop", run=run_id))[
-        "state"
-    ] == "applied"
+    assert (
+        await calls.discover(database, provider, means, project="shop", run=run_id, again=True)
+    )["state"] == "applied"
     # Only an uncertain call past its deadline is released.
     assert decide(["ingest", "release", str(uuid.uuid4())], [PASSPHRASE], shell, shop).code != 0

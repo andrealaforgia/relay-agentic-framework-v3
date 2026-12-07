@@ -202,7 +202,7 @@ async def test_a_call_gives_only_the_package_and_its_reply_is_judged_as_a_propos
     ))  # fmt: skip
 
     done = await calls.discover(
-        database, provider, means, project="shop", run=identity, scopes=("billing",)
+        database, provider, means, project="shop", run=identity, scopes=("billing",), again=True
     )
 
     assert done["state"] == "applied", done
@@ -268,7 +268,9 @@ async def test_nothing_is_sent_without_everything_that_authorises_it(
 
     async def refused(kind: type[Exception], said: str, **more: Any) -> None:
         with pytest.raises(kind, match=said) as raised:
-            await calls.discover(database, provider, means, project="shop", run=identity, **more)
+            await calls.discover(
+                database, provider, means, project="shop", run=identity, **more, again=True
+            )
         assert type(raised.value) is kind
 
     await refused(calls.NeedsDecision, "not approved to be given to claude")
@@ -320,7 +322,7 @@ async def test_nothing_is_sent_without_everything_that_authorises_it(
     assert [SECRET_NAME in path for path, _ in plan["left_out_paths"]].count(True) == 1
     assert provider.requests == [] and await count(database, "ingest_calls") == 0
     # And the excluded file's name is in nothing that would be sent.
-    done = await calls.discover(database, provider, means, project="shop", run=identity)
+    done = await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     [request], [saw] = provider.requests, provider.saw
     assert done["state"] == "applied"
     assert SECRET_NAME not in request.briefing and SECRET_NAME not in " ".join(saw)
@@ -354,7 +356,13 @@ async def test_what_authorised_a_package_is_asked_again_where_the_call_is_admitt
     for how, kind in (("narrowed", calls.NeedsDecision), ("withdrawn", calls.NeedsDecision)):
         with pytest.raises(kind, match="changed or ended while the package was assembled"):
             await calls.discover(
-                database, provider, means, project="shop", run=identity, hold=await changing(how)
+                database,
+                provider,
+                means,
+                project="shop",
+                run=identity,
+                hold=await changing(how),
+                again=True,
             )
         async with database.connection() as connection, connection.transaction():
             await approvals.allow(connection, "shop", "claude", 30, True, "product-owner")
@@ -366,6 +374,7 @@ async def test_what_authorised_a_package_is_asked_again_where_the_call_is_admitt
             project="shop",
             run=identity,
             hold=await changing("forgotten"),
+            again=True,
         )
 
     # Nothing was sent, nothing written, and no call used.
@@ -410,7 +419,9 @@ async def test_how_a_call_can_end_and_what_each_ending_costs(
 
     states = []
     for _ in range(5):
-        done = await calls.discover(database, provider, means, project="shop", run=identity)
+        done = await calls.discover(
+            database, provider, means, project="shop", run=identity, again=True
+        )
         states.append((done["state"], (done["reason"] or "")[:40]))
     assert [each[0] for each in states] == [
         "gave_nothing",
@@ -426,7 +437,7 @@ async def test_how_a_call_can_end_and_what_each_ending_costs(
     # A package that could not be written as it was meant: admitted, and never launched.
     monkeypatch.setattr(package, "unfaithful", lambda made, directory: "two names became one")
     asked_before = len(provider.requests)
-    last = await calls.discover(database, provider, means, project="shop", run=identity)
+    last = await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     monkeypatch.undo()
     assert last["state"] == "not_started" and len(provider.requests) == asked_before
     rows = await call_rows(database)
@@ -446,7 +457,7 @@ async def test_how_a_call_can_end_and_what_each_ending_costs(
         ).fetchone()
     assert admitted is not None and (admitted["calls_admitted"], admitted["call_limit"]) == (6, 6)
     with pytest.raises(calls.NoAllowance):
-        await calls.discover(database, provider, means, project="shop", run=identity)
+        await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     # The unusable reply is not offered again, and the all-refused one has a receipt.
     assert (await calls.recover(database, "shop", means.packages))["applied"] == []
     assert rows[4]["proposal_id"] is not None and rows[3]["proposal_id"] is None
@@ -464,13 +475,13 @@ async def test_a_call_has_one_owner_and_a_recorded_reply_is_applied_once(
     provider = StandIn(replying(claim("one")))
     provider.hold = asyncio.Event()
     first = asyncio.ensure_future(
-        calls.discover(database, provider, means, project="shop", run=identity)
+        calls.discover(database, provider, means, project="shop", run=identity, again=True)
     )
     await asyncio.wait_for(provider.waiting.wait(), 20)
 
     other = StandIn(replying(claim("other")))
     with pytest.raises(runs.Refused, match="a call is under way"):
-        await calls.discover(database, other, means, project="shop", run=identity)
+        await calls.discover(database, other, means, project="shop", run=identity, again=True)
     assert other.requests == [] and await count(database, "ingest_calls") == 1
     assert len(list(means.packages.iterdir())) == 2  # the first caller's package is left alone
 
@@ -487,7 +498,13 @@ async def test_a_call_has_one_owner_and_a_recorded_reply_is_applied_once(
     second = StandIn(replying(claim("two")))
     with pytest.raises(Killed):
         await calls.discover(
-            database, second, means, project="shop", run=identity, hold=dies_after_the_reply
+            database,
+            second,
+            means,
+            project="shop",
+            run=identity,
+            hold=dies_after_the_reply,
+            again=True,
         )
     rows = await call_rows(database)
     assert [each["state"] for each in rows] == ["applied", "returned"]
@@ -511,8 +528,8 @@ async def test_a_call_has_one_owner_and_a_recorded_reply_is_applied_once(
     # what an operator handed in first (I-3.7).
     same = replying(claim("same"))
     third = StandIn(same, same)
-    a = await calls.discover(database, third, means, project="shop", run=identity)
-    b = await calls.discover(database, third, means, project="shop", run=identity)
+    a = await calls.discover(database, third, means, project="shop", run=identity, again=True)
+    b = await calls.discover(database, third, means, project="shop", run=identity, again=True)
     assert a["receipt"]["proposal"] != b["receipt"]["proposal"]
     assert not a["receipt"]["replayed"] and not b["receipt"]["replayed"]
     assert await count(database, "ingest_proposals") == 4
@@ -574,7 +591,7 @@ async def test_a_caller_that_is_gone_or_has_lost_its_call_cannot_act_for_it(
     provider = StandIn(replying(claim("late")))
     provider.hold, provider.spawn = asyncio.Event(), True
     calling = asyncio.ensure_future(
-        calls.discover(database, provider, means, project="shop", run=identity)
+        calls.discover(database, provider, means, project="shop", run=identity, again=True)
     )
     await asyncio.wait_for(provider.waiting.wait(), 20)
     async with database.connection() as connection:
@@ -594,7 +611,7 @@ async def test_a_caller_that_is_gone_or_has_lost_its_call_cannot_act_for_it(
     assert list(means.packages.iterdir()) == []
     # Nothing was launched in its place, and the next command starts afresh.
     again = await calls.discover(
-        database, StandIn(replying(claim("fresh"))), means, project="shop", run=identity
+        database, StandIn(replying(claim("fresh"))), means, project="shop", run=identity, again=True
     )
     assert again["state"] == "applied" and again["recovered"]["uncertain"] == []
     _ = os
@@ -617,7 +634,12 @@ async def test_a_call_is_counted_once_in_every_account_and_draws_on_the_projects
         )
 
     done = await calls.discover(
-        database, StandIn(replying(claim("priced"))), means, project="shop", run=identity
+        database,
+        StandIn(replying(claim("priced"))),
+        means,
+        project="shop",
+        run=identity,
+        again=True,
     )
 
     assert done["state"] == "applied"
@@ -650,7 +672,9 @@ async def test_a_call_is_counted_once_in_every_account_and_draws_on_the_projects
 
     async def discovery() -> str:
         try:
-            await calls.discover(database, provider, means, project="shop", run=identity)
+            await calls.discover(
+                database, provider, means, project="shop", run=identity, again=True
+            )
         except calls.NoAllowance:
             return "refused"
         return "admitted"
@@ -662,7 +686,7 @@ async def test_a_call_is_counted_once_in_every_account_and_draws_on_the_projects
         ).fetchone()
     assert budget is not None and budget["calls_used"] == 2
     with pytest.raises(calls.NoAllowance, match="no ingestion call is made until it is raised"):
-        await calls.discover(database, provider, means, project="shop", run=identity)
+        await calls.discover(database, provider, means, project="shop", run=identity, again=True)
 
 
 async def test_the_discover_command_refuses_before_it_reaches_a_provider(
@@ -739,7 +763,9 @@ async def test_the_discover_command_refuses_before_it_reaches_a_provider(
 
     twice = StandIn(replying(claim("same"), claim("same")))
     with pytest.raises(Killed):
-        await calls.discover(database, twice, means, project="shop", run=identity, hold=dies)
+        await calls.discover(
+            database, twice, means, project="shop", run=identity, hold=dies, again=True
+        )
     finished = with_no_terminal(["ingest", "discover", "--finish"], shell, root)
     assert finished.code == 4, finished.printed
     assert "1 that could not be applied" in finished.printed
@@ -795,7 +821,13 @@ async def test_what_is_asked_again_at_admission_besides_the_approvals_revision(
                       ("spent", calls.NoAllowance), ("expired", calls.NeedsDecision)):  # fmt: skip
         with pytest.raises(kind) as refused:
             await calls.discover(
-                database, provider, means, project="shop", run=identity, hold=changing(how)
+                database,
+                provider,
+                means,
+                project="shop",
+                run=identity,
+                hold=changing(how),
+                again=True,
             )
         assert type(refused.value) is kind, how
         means.boundaries.holding, said["policy"] = True, POLICY  # type: ignore[attr-defined]
@@ -806,7 +838,7 @@ async def test_what_is_asked_again_at_admission_besides_the_approvals_revision(
         await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
 
     # Uncommitted source the run kept is not given under an approval that does not say so.
-    done = await calls.discover(database, provider, means, project="shop", run=identity)
+    done = await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     assert done["state"] == "applied" and done["uncommitted_source"] is False
     assert (
         "billing/vat.py" not in provider.saw[0] and "billing/tests/test_vat.py" in provider.saw[0]
@@ -823,7 +855,9 @@ async def test_what_is_asked_again_at_admission_besides_the_approvals_revision(
             raise Killed
 
     with pytest.raises(Killed):
-        await calls.discover(database, provider, means, project="shop", run=identity, hold=dies)
+        await calls.discover(
+            database, provider, means, project="shop", run=identity, hold=dies, again=True
+        )
     plan = await calls.discover(
         database, provider, means, project="shop", run=identity, dry_run=True
     )
@@ -864,7 +898,9 @@ async def test_a_call_that_never_started_is_known_to_have_cost_nothing(
     monkeypatch.setattr(budgets, "settle", watching)
     monkeypatch.setattr(package, "unfaithful", lambda made, directory: "two names became one")
 
-    done = await calls.discover(database, StandIn(), means, project="shop", run=identity)
+    done = await calls.discover(
+        database, StandIn(), means, project="shop", run=identity, again=True
+    )
 
     assert done["state"] == "not_started"
     assert [(each.cost_usd, each.tokens) for each in settled] == [(Decimal(0), 0)]
@@ -935,10 +971,12 @@ async def test_what_the_code_does_is_told_apart_from_what_a_document_intends(
         ),
     )  # fmt: skip
     # The Archaeologist must say which: a reply that does not is not the reply asked for.
-    without = await calls.discover(database, provider, means, project="shop", run=identity)
+    without = await calls.discover(
+        database, provider, means, project="shop", run=identity, again=True
+    )
     assert without["state"] == "gave_nothing" and "basis" in without["reason"]
     assert "Do not report an intention as what is implemented" in provider.requests[0].briefing
-    done = await calls.discover(database, provider, means, project="shop", run=identity)
+    done = await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     assert done["state"] == "applied" and len(done["receipt"]["recorded"]) == 3
 
     view = claims.architecture(
@@ -1041,7 +1079,7 @@ async def main():
         boundaries=Passes(), stated=stated, digest_of=boundary_digest,
     )
     async with open_pool(url, schema=schema) as pool:
-        await calls.discover(pool, DiesAtLaunch(), means, project="shop", run=run)
+        await calls.discover(pool, DiesAtLaunch(), means, project="shop", run=run, again=True)
 
 asyncio.run(main())
 """
@@ -1062,7 +1100,13 @@ async def test_what_the_first_review_of_the_built_slice_found(
     provider = StandIn(*(replying(claim(f"c{n}")) for n in range(3)))
     excluded = f"deploy/{SECRET_NAME}.pem"
     done = await calls.discover(
-        database, provider, means, project="shop", run=identity, scopes=("billing", excluded)
+        database,
+        provider,
+        means,
+        project="shop",
+        run=identity,
+        scopes=("billing", excluded),
+        again=True,
     )
     assert done["state"] == "applied" and SECRET_NAME not in provider.requests[0].briefing
     assert "billing" not in provider.requests[0].briefing and SECRET_NAME not in " ".join(
@@ -1073,7 +1117,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
     shutil.rmtree(shop / "billing")
     os.symlink(shop / "web", shop / "billing")
     moved = await calls.discover(
-        database, provider, means, project="shop", run=identity, scopes=("./billing/",)
+        database, provider, means, project="shop", run=identity, scopes=("./billing/",), again=True
     )
     assert moved["state"] == "applied" and moved["scopes"] == ["billing"]
     assert sorted(provider.saw[1]) == ["billing/tests/test_vat.py", "billing/vat.py"]
@@ -1081,13 +1125,15 @@ async def test_what_the_first_review_of_the_built_slice_found(
     for wrong in ("../elsewhere", "/etc"):
         with pytest.raises(runs.Refused, match="scope"):
             await calls.discover(
-                database, provider, means, project="shop", run=identity, scopes=(wrong,)
+                database, provider, means, project="shop", run=identity, scopes=(wrong,), again=True
             )
 
     # B1.4: the client changed between admission and launch: nothing is given.
     changed = calls.Means(**{**means.__dict__, "runtime_now": lambda: {**RUNTIME, "cli": "10.0.0"}})
     asked_before = len(provider.requests)
-    upgraded = await calls.discover(database, provider, changed, project="shop", run=identity)
+    upgraded = await calls.discover(
+        database, provider, changed, project="shop", run=identity, again=True
+    )
     assert (upgraded["state"], upgraded["launched"], upgraded["files_supplied"]) == (
         "not_started",
         False,
@@ -1103,7 +1149,9 @@ async def test_what_the_first_review_of_the_built_slice_found(
 
     # B1.6: a reply with a claim that cannot be stored: kept, charged once, and judged.
     nul = replying(claim("fine"), claim("nul", statement="a NUL: \x00 in it"))
-    kept = await calls.discover(database, StandIn(nul), means, project="shop", run=identity)
+    kept = await calls.discover(
+        database, StandIn(nul), means, project="shop", run=identity, again=True
+    )
     assert kept["state"] == "applied"
     assert [each["key"] for each in kept["receipt"]["recorded"]] == ["fine"]
     assert [(each["key"], each["check"]) for each in kept["receipt"]["refused"]] == [
@@ -1167,6 +1215,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
                 project="shop",
                 run=which,
                 hold=dies,
+                again=True,
             )
     one = await calls.recover(database, "shop", means.packages, uuid.UUID(identity))
     assert len(one["applied"]) == 1
@@ -1204,7 +1253,9 @@ async def test_a_runs_cost_is_counted_by_the_rule_the_projects_budget_uses(
     envelope |= {"total_cost_usd": -1.0, "structured_output": {"claims": [claim("c")]}}
     negative = ProviderResult(Outcome.RETURNED, Terminal(envelope))
 
-    first = await calls.discover(database, StandIn(negative), means, project="shop", run=identity)
+    first = await calls.discover(
+        database, StandIn(negative), means, project="shop", run=identity, again=True
+    )
 
     assert first["state"] == "applied"
     row = (await call_rows(database))[-1]
@@ -1214,7 +1265,9 @@ async def test_a_runs_cost_is_counted_by_the_rule_the_projects_budget_uses(
         dashboard = await reads.usage(connection, "shop")
     assert spent == row["estimated_cost_usd"] and unknown == 0
     with pytest.raises(calls.NoAllowance, match="it was allowed at API prices"):
-        await calls.discover(database, StandIn(negative), means, project="shop", run=identity)
+        await calls.discover(
+            database, StandIn(negative), means, project="shop", run=identity, again=True
+        )
     # The same one call, in each view, under its own heading.
     status = await runs.status(database, identity)
     assert status["spent_usd"] == str(spent) and status["calls_of_unknown_cost"] == 0
@@ -1379,18 +1432,20 @@ async def test_a_recovered_reply_is_the_commands_result_and_is_published(
 
     paid = StandIn(replying(claim("paid")))
     with pytest.raises(Killed):
-        await calls.discover(database, paid, means, project="shop", run=identity, hold=dies)
+        await calls.discover(
+            database, paid, means, project="shop", run=identity, hold=dies, again=True
+        )
 
     # The last slot is used. The ordinary command reports the call that was made.
     again = StandIn(replying(claim("never asked")))
-    done = await calls.discover(database, again, means, project="shop", run=identity)
+    done = await calls.discover(database, again, means, project="shop", run=identity, again=True)
     assert (done["state"], done["resumed"], done["launched"]) == ("applied", True, True)
     assert [each["key"] for each in done["receipt"]["recorded"]] == ["paid"]
     assert (
         again.requests == [] and done["files_given"] == len(paid.saw[0]) == done["files_supplied"]
     )
     with pytest.raises(calls.NoAllowance):
-        await calls.discover(database, again, means, project="shop", run=identity)
+        await calls.discover(database, again, means, project="shop", run=identity, again=True)
     # With headroom, the same: one launch, one charge, and nothing more is launched.
     async with database.connection() as connection, connection.transaction():
         await approvals.set_limit(connection, "shop", identity, "6", "keep", "product-owner")
@@ -1402,8 +1457,9 @@ async def test_a_recovered_reply_is_the_commands_result_and_is_published(
             project="shop",
             run=identity,
             hold=dies,
+            again=True,
         )
-    resumed = await calls.discover(database, again, means, project="shop", run=identity)
+    resumed = await calls.discover(database, again, means, project="shop", run=identity, again=True)
     assert resumed["resumed"] and again.requests == []
     async with database.connection() as connection:
         admitted = await (
@@ -1420,7 +1476,7 @@ async def test_a_recovered_reply_is_the_commands_result_and_is_published(
     )
     file.write_text("mine\n")
     await calls.discover(
-        database, StandIn(replying(claim("third"))), means, project="shop", run=identity
+        database, StandIn(replying(claim("third"))), means, project="shop", run=identity, again=True
     )
     [note] = await ingesting._publish_claims(database, [identity])
     assert "claims.md is not as Relay wrote it" in note and file.read_text() == "mine\n"
@@ -1441,7 +1497,9 @@ async def test_a_recovered_reply_is_the_commands_result_and_is_published(
         reason="it failed: \x00\ud800",
     )
     for result, state in ((odd_model, "applied"), (failed, "gave_nothing")):
-        ended = await calls.discover(database, StandIn(result), means, project="shop", run=identity)
+        ended = await calls.discover(
+            database, StandIn(result), means, project="shop", run=identity, again=True
+        )
         assert ended["state"] == state, ended
     rows = await call_rows(database)
     assert str(rows[-1]["provider_cost_usd"]) == "0.25" and "\\0" in rows[-1]["reason"]
@@ -1493,7 +1551,7 @@ async def main():
         boundaries=Passes(), stated=stated, digest_of=boundary_digest,
     )
     async with open_pool(url, schema=schema) as pool:
-        await calls.discover(pool, DiesBeforeItSaysAnything(), means, project="shop", run=run)
+        await calls.discover(pool, DiesBeforeItSaysAnything(), means, project="shop", run=run, again=True)
 
 asyncio.run(main())
 """
@@ -1531,7 +1589,7 @@ async def test_what_the_last_review_of_the_built_slice_found(
     # B3.10: `.` with another scope is the whole run; and working versions are said.
     provider = StandIn(*(replying(claim(f"c{n}")) for n in range(4)))
     whole = await calls.discover(
-        database, provider, means, project="shop", run=identity, scopes=(".", "billing")
+        database, provider, means, project="shop", run=identity, scopes=(".", "billing"), again=True
     )
     assert whole["state"] == "applied" and whole["scopes"] == []
     assert "late_nul.txt" not in provider.saw[0] and "web/app.ts" in provider.saw[0]
@@ -1558,7 +1616,7 @@ async def test_what_the_last_review_of_the_built_slice_found(
     # B3.3: while Relay cannot look, the provider's end is owed and the run makes no call.
     monkeypatch.setattr(calls, "_processes", lambda: None)
     with pytest.raises(runs.Refused, match="may still be running"):
-        await calls.discover(database, provider, means, project="shop", run=identity)
+        await calls.discover(database, provider, means, project="shop", run=identity, again=True)
     monkeypatch.undo()
     assert len(provider.requests) == 1 and running(unrecorded)
     row = (await call_rows(database))[-1]
@@ -1567,7 +1625,9 @@ async def test_what_the_last_review_of_the_built_slice_found(
     found = await calls.recover(database, "shop", means.packages)
     assert found["still_running"] == [] and await until_gone(unrecorded)
     assert (await call_rows(database))[-1]["provider_ended_at"] is not None
-    again = await calls.discover(database, provider, means, project="shop", run=identity)
+    again = await calls.discover(
+        database, provider, means, project="shop", run=identity, again=True
+    )
     assert again["state"] == "applied" and len(provider.requests) == 2
 
     # B3.2: a group whose leader has gone and whose child runs on is still there.
@@ -1607,7 +1667,7 @@ async def test_what_the_last_review_of_the_built_slice_found(
     early = StandIn(replying(claim("never")))
     early.hold, early.before_launch = asyncio.Event(), True
     calling = asyncio.ensure_future(
-        calls.discover(database, early, means, project="shop", run=identity)
+        calls.discover(database, early, means, project="shop", run=identity, again=True)
     )
     await asyncio.wait_for(early.waiting.wait(), 20)
     async with database.connection() as connection:
@@ -1633,6 +1693,7 @@ async def test_what_the_last_review_of_the_built_slice_found(
         means,
         project="shop",
         run=identity,
+        again=True,
     )
     assert (
         kept["state"] == "applied"

@@ -14,6 +14,7 @@ import pytest
 from psycopg_pool import AsyncConnectionPool
 
 from relay.ingest import calls, runs, theory
+from relay.persistence.ledger import read_events
 from tests.integration.test_ingest_calls import (  # noqa: F401 - fixtures
     StandIn,
     a_run,
@@ -47,7 +48,13 @@ async def returned_and_waiting(
 
     with pytest.raises(Killed):
         await calls.discover(
-            database, StandIn(replying(*given)), means, project="shop", run=identity, hold=dies
+            database,
+            StandIn(replying(*given)),
+            means,
+            project="shop",
+            run=identity,
+            hold=dies,
+            again=True,
         )
     [waiting] = [each for each in await call_rows(database) if each["state"] == "returned"]
     return waiting
@@ -56,8 +63,9 @@ async def returned_and_waiting(
 async def test_the_same_request_sent_again_is_the_same_call(
     database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
 ) -> None:
-    """I-10, C-1, C-2: duplicate submission. A request sent again, after its call was
-    applied, makes no call and gives its receipt; a fresh request is a deliberate repeat."""
+    """I-10, C-1, C-2, I-10-B1.1: duplicate submission. A request sent again, after its
+    call was applied, makes no call and gives its receipt; so does a fresh request of the
+    same discovery; only `--again` is a deliberate repeat."""
     identity = await a_run(database, shell, shop)
     await allowed(database, identity)
     provider = StandIn(replying(claim("adds")), replying(claim("again")))
@@ -72,8 +80,13 @@ async def test_the_same_request_sent_again_is_the_same_call(
     assert len(provider.requests) == 1 and len(await call_rows(database)) == 1
     [operation] = await operations(database)
     assert operation["key"] == "architecture:." and operation["state"] == "done"
-    repeat = await calls.discover(
+    fresh = await calls.discover(
         database, provider, means, project="shop", run=identity, request_id="r-2"
+    )
+    assert fresh["done_before"] is True and fresh["call"] == first["call"]
+    assert len(provider.requests) == 1
+    repeat = await calls.discover(
+        database, provider, means, project="shop", run=identity, request_id="r-3", again=True
     )
     assert repeat["state"] == "applied" and len(provider.requests) == 2
     [operation] = await operations(database)
@@ -249,7 +262,24 @@ async def test_a_reply_waiting_from_before_operations_existed_is_applied_once(
             .read_text()
             .split("-- The upgrade (C-7)")[1]
         )
+        # As the database stood before 0082, which then kept each selection (I-10-B1.3).
+        await connection.execute(
+            "ALTER TABLE ingest_operations ALTER COLUMN selection DROP NOT NULL"
+        )
         await connection.execute(upgrade.split("\n", 3)[3])  # type: ignore[arg-type]
+        kept = (
+            (
+                Path(__file__).resolve().parents[2]
+                / "src/relay/persistence/migrations/0082_ingest_requests.sql"
+            )
+            .read_text()
+            .split("ADD COLUMN selection jsonb;")[1]
+            .split("ALTER TABLE")[0]
+        )
+        await connection.execute(kept)  # type: ignore[arg-type]
+        await connection.execute(
+            "ALTER TABLE ingest_operations ALTER COLUMN selection SET NOT NULL"
+        )
         before = await (
             await connection.execute(
                 "SELECT calls_admitted FROM ingestion_runs WHERE run_id = %s",
@@ -366,7 +396,8 @@ async def test_the_doctor_says_what_ingestion_left_and_what_moves_it(
         )
     found = await doctor._ingest_left(database)
     assert said()["owed discovery"].do == (
-        f"relay ingest discover --retry {first['call']} --project shop"
+        f"relay ingest discover --run {identity} --stage architecture --retry {first['call']} "
+        "--project shop"
     )
     # Released, or ended where it was made, a call holds nothing up.
     async with database.connection() as connection:
@@ -461,11 +492,19 @@ async def test_a_command_killed_once_its_reply_is_durable_is_applied_by_the_next
     held = _discovering(root, shell, RELAY_TEST_PAUSE_AT="returned")
     try:
         said = await asyncio.wait_for(asyncio.to_thread(held.stderr.readline), 120)
+        assert said.startswith(b"request "), said  # said before anything is done
+        said = await asyncio.wait_for(asyncio.to_thread(held.stderr.readline), 120)
         assert said == b"relay: held at returned\n", said
     finally:
         os.kill(held.pid, signal.SIGKILL)
         held.wait(timeout=10)
     assert [each["state"] for each in await call_rows(database)] == ["returned"]
+    # The doctor says what was left, and what applies it (I-10-B1.14).
+    from relay.cli import doctor
+
+    left = {each.what: each for each in await doctor._ingest_left(database)}
+    assert "returned, its reply recorded and not yet applied" in left["ingest calls"].saw
+    assert left["ingest calls"].do == "relay ingest discover --finish --project shop"
 
     following = with_no_terminal(["ingest", "discover", "--finish"], shell, root)
     assert following.code == 0, following.printed
@@ -476,3 +515,154 @@ async def test_a_command_killed_once_its_reply_is_durable_is_applied_by_the_next
             await connection.execute("SELECT count(*) AS n FROM ingest_claims")
         ).fetchone()
     assert recorded is not None and recorded["n"] == 2
+
+
+async def test_a_request_is_held_to_what_it_asked_and_to_what_came_of_it(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-10-B1.2: a request sent again asking for something else is refused, and acts on
+    nothing; one refused for its allowance is, sent again after another command did its
+    work, what that work came to."""
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity, calls_allowed=1)
+    provider = StandIn(replying(claim("adds")), replying(claim("rate")))
+    first = await calls.discover(
+        database, provider, means, project="shop", run=identity, scopes=("billing",),
+        request_id="r-1",
+    )  # fmt: skip
+    assert first["state"] == "applied"
+    with pytest.raises(runs.Refused, match="was made for"):
+        await calls.discover(
+            database, provider, means, project="shop", run=identity, scopes=("web",),
+            request_id="r-1",
+        )  # fmt: skip
+    with pytest.raises(calls.NoAllowance):
+        await calls.discover(
+            database, provider, means, project="shop", run=identity, scopes=("web",),
+            request_id="r-2",
+        )  # fmt: skip
+    await allowed(database, identity, calls_allowed=2)
+    # Done by another command, which did not name it.
+    done = await calls.discover(
+        database, provider, means, project="shop", run=identity, scopes=("web",)
+    )
+    assert done["state"] == "applied" and len(provider.requests) == 2
+    again = await calls.discover(
+        database, provider, means, project="shop", run=identity, scopes=("web",),
+        request_id="r-2",
+    )  # fmt: skip
+    assert again["replayed"] is True and again["call"] == done["call"]
+    assert len(provider.requests) == 2
+
+
+async def test_a_selection_is_kept_as_the_list_it_is(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-10-B1.3: a selector with a comma is one selector, in its key and on resume."""
+    assert calls.operation_key("behaviour", ("a,b",)) != calls.operation_key(
+        "behaviour", ("a", "b")
+    )
+    identity = await a_run(database, shell, shop)
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_operations (operation_id, run_id, project_id, kind, key, state, "
+            "selection) VALUES (%s, %s, 'shop', 'discovery', %s, 'requested', %s)",
+            (uuid.uuid7(), uuid.UUID(identity), calls.operation_key("behaviour", ("a,b",)),
+             '["a,b"]'),
+        )  # fmt: skip
+    owed = await calls.next_owed(database, identity)
+    assert owed is not None and owed["scopes"] == ("a,b",) and owed["stage"] == "behaviour"
+
+
+async def test_a_reply_to_a_refresh_operation_given_up_is_kept(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-10-B1.6: the plan operation that asked for a call was skipped by
+    `--publish-partial` while the call was out: its reply, applied later, is kept."""
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity)
+    waiting = await returned_and_waiting(database, means, identity, claim("adds"))
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_refresh_operations (operation_id, run_id, plan_id, position, kind, "
+            "target, input_digest, state, call_id) VALUES (%s, %s, %s, 0, 'reanalyse', '{}', 'd', "
+            "'skipped', %s)",
+            (uuid.uuid7(), uuid.UUID(identity), uuid.uuid7(), waiting["call_id"]),
+        )
+    kept = await calls.apply(database, waiting["call_id"])
+    assert kept["state"] == "kept" and "--publish-partial" in kept["reason"]
+
+
+async def test_another_host_s_call_is_not_taken_before_its_deadline(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """I-10-B1.10, D-42: a call made on another host whose lock is free here is left
+    alone until its deadline; then it is recovered as uncertain."""
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity)
+
+    async def dies(point: str) -> None:
+        if point == "written":
+            raise Killed
+
+    with pytest.raises(Killed):
+        await calls.discover(
+            database, StandIn(replying(claim("adds"))), means, project="shop", run=identity,
+            hold=dies,
+        )  # fmt: skip
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingest_calls SET process_host = 'another-host'")
+    within = await calls.recover(database, "shop", means.packages)
+    assert within["uncertain"] == []
+    assert [each["state"] for each in await call_rows(database)] == ["intended"]
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET gives_up_at = clock_timestamp() - interval '1 second'"
+        )
+    after = await calls.recover(database, "shop", means.packages)
+    assert len(after["uncertain"]) == 1
+
+
+async def test_a_release_after_an_observed_end_releases_nothing(
+    database: AsyncConnectionPool,
+    shop: Path,
+    shell: dict[str, str],
+    means: calls.Means,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """I-10-B1.11: the provider's end observed by a recovery between the release's read
+    of the call and its record: nothing is released, and no release is said."""
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity)
+    first = await calls.discover(
+        database, StandIn(replying(claim("adds"))), means, project="shop", run=identity
+    )
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET state = 'uncertain', provider_ended_at = NULL, "
+            "process_host = 'gone-host', gives_up_at = clock_timestamp() - interval '1 minute'"
+        )
+        shown = calls.release_as_shown(await calls.releasable(connection, "shop", first["call"]))
+    reading = calls.releasable
+
+    async def then_recovery_sees_it_end(connection: Any, project: str, call: str) -> Any:
+        row = await reading(connection, project, call)
+        # Recovery takes no ingest lock: it writes on its own connection, meanwhile.
+        async with database.connection() as recovering:
+            await recovering.execute(
+                "UPDATE ingest_calls SET provider_ended_at = clock_timestamp()"
+            )
+        return row
+
+    monkeypatch.setattr(calls, "releasable", then_recovery_sees_it_end)
+    async with database.connection() as connection, connection.transaction():
+        released = await calls.release(connection, "shop", first["call"], shown, "po", "r-9")
+    assert released is None
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute("SELECT released_at, provider_ended_at FROM ingest_calls")
+        ).fetchone()
+    assert row is not None and row["released_at"] is None and row["provider_ended_at"]
+    assert "ingest.call_released" not in [
+        each.event_type for each in await read_events(database, "shop")
+    ]

@@ -84,7 +84,12 @@ class World:
     async def authored(self, *given: dict[str, Any]) -> dict[str, str]:
         """Claims from an architecture call by Claude: text a model wrote, of files it was given."""
         done = await calls.discover(
-            self.database, StandIn(replying(*given)), self.means, project="shop", run=self.identity
+            self.database,
+            StandIn(replying(*given)),
+            self.means,
+            project="shop",
+            run=self.identity,
+            again=True,
         )
         assert done["state"] == "applied", done
         return {each["key"]: each["claim"] for each in done["receipt"]["recorded"]}
@@ -533,7 +538,7 @@ async def test_a_paid_reply_is_settled_once_whoever_finishes_it(world: World) ->
     assert waiting["state"] == "returned"
     # The next ordinary command of the run finds it and applies it, and makes no call.
     resumed = await calls.discover(
-        world.database, StandIn(), world.means, project="shop", run=world.identity
+        world.database, StandIn(), world.means, project="shop", run=world.identity, again=True
     )
     assert resumed["resumed"] is True and resumed["receipt"]["settled"] is True
     # Something else of the run changes afterwards: a claims revision of its own.
@@ -620,7 +625,7 @@ async def test_what_a_round_gives_of_a_large_file_and_where_it_stops(
     with pytest.raises(runs.Refused, match="would be larger than"):
         await calls.discover(
             world.database, large.codex, codex.means, project="shop", run=large.identity,
-            prepared=calls.Prepared(made, "x" * (calls.REVIEW_LIMIT + 1)),
+            prepared=calls.Prepared(made, "x" * (calls.REVIEW_LIMIT + 1)), again=True,
         )  # fmt: skip
     assert len(await call_rows(world.database)) == before
 
@@ -898,7 +903,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
     with pytest.raises(calls.NeedsDecision, match="changed while the request was prepared"):
         await calls.discover(
             database, world.codex, codex.means, project="shop", run=world.identity,
-            prepared=calls.Prepared(made, briefing, approval["revision"]),
+            prepared=calls.Prepared(made, briefing, approval["revision"]), again=True,
         )  # fmt: skip
     # And a requirement made since the reviewer was chosen is found at admission.
     await configure(database, counterpart={"ingest": "required"})

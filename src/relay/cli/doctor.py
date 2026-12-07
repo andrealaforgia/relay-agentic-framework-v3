@@ -8,6 +8,7 @@ a request on record (`boundary_runs`).
 from __future__ import annotations
 
 import asyncio
+import shlex
 import shutil
 import subprocess
 import uuid
@@ -62,8 +63,8 @@ async def _ingest_left(pool: Any) -> list[Finding]:
             await connection.execute(
                 "SELECT c.call_id, c.project_id, c.state, c.process_host FROM ingest_calls c "
                 "JOIN ingestion_runs r ON r.run_id = c.run_id WHERE r.abandoned_at IS NULL "
-                "AND c.released_at IS NULL AND (c.state = 'intended' OR c.provider_ended_at "
-                "IS NULL) ORDER BY c.project_id, c.started_at"
+                "AND c.released_at IS NULL AND (c.state IN ('intended', 'returned') OR "
+                "c.provider_ended_at IS NULL) ORDER BY c.project_id, c.started_at"
             )
         ).fetchall()
         late = await (
@@ -81,8 +82,21 @@ async def _ingest_left(pool: Any) -> list[Finding]:
         ).fetchall()
         owed = await (
             await connection.execute(
-                "SELECT o.run_id, o.project_id, o.key, o.state, o.attempt FROM ingest_operations o "
-                "WHERE o.state IN ('requested', 'owed', 'kept') ORDER BY o.project_id, o.made_at"
+                "SELECT o.run_id, o.project_id, o.key, o.state, o.attempt, o.selection "
+                "FROM ingest_operations o WHERE o.state IN ('requested', 'owed', 'kept') "
+                "ORDER BY o.project_id, o.made_at"
+            )
+        ).fetchall()
+        # A refresh's plan, where it stopped: an operation that gave nothing, or one not
+        # yet done, of a refresh run neither published nor abandoned (I-10-B1.14).
+        planned = await (
+            await connection.execute(
+                "SELECT o.run_id, r.project_id, o.operation_id, o.kind, o.state "
+                "FROM ingest_refresh_operations o JOIN ingestion_runs r ON r.run_id = o.run_id "
+                "WHERE r.abandoned_at IS NULL AND o.plan_id = r.refresh_plan "
+                "AND o.state IN ('planned', 'consumed_no_result') AND NOT EXISTS (SELECT 1 FROM "
+                "ingest_refresh_operations p WHERE p.plan_id = o.plan_id AND p.kind = 'publish' "
+                "AND p.state = 'done') ORDER BY r.project_id, o.run_id, o.position"
             )
         ).fetchall()
 
@@ -90,10 +104,25 @@ async def _ingest_left(pool: Any) -> list[Finding]:
         host = call["process_host"]
         return "" if host in (None, HOST) else f", on {host}, which this host cannot look at"
 
+    def standing(call: Mapping[str, Any]) -> str:
+        if call["state"] == "returned":
+            return "returned, its reply recorded and not yet applied"
+        return f"{call['state']}, its provider's end not known{where(call)}"
+
+    def retried(each: Mapping[str, Any]) -> str:
+        # Everything that names the operation, so that the command acts on this row
+        # (I-10-B1.14).
+        stage = each["key"].split(":", 1)[0]
+        scopes = "".join(f" --scope {shlex.quote(scope)}" for scope in each["selection"])
+        return (
+            f"relay ingest discover --run {each['run_id']} --stage {stage}{scopes} "
+            f"--retry {each['attempt']} --project {each['project_id']}"
+        )
+
     def moves(call: Mapping[str, Any]) -> str:
         # D-43: expiry says nothing of a provider on another host. Its own host looks
         # again; if that host is gone for good, only the Product Owner's word releases it.
-        if call["process_host"] in (None, HOST):
+        if call["state"] == "returned" or call["process_host"] in (None, HOST):
             return f"relay ingest discover --finish --project {call['project_id']}"
         return (
             f"on {call['process_host']}, relay ingest discover --finish --project "
@@ -106,11 +135,10 @@ async def _ingest_left(pool: Any) -> list[Finding]:
         Finding(
             "ingest calls",
             not calls,
-            "every call's provider is known to have ended"
+            "every call's provider is known to have ended, and every reply is applied"
             if not calls
             else "; ".join(
-                f"call {each['call_id']} of {each['project_id']}: {each['state']}, its "
-                f"provider's end not known{where(each)}"
+                f"call {each['call_id']} of {each['project_id']}: {standing(each)}"
                 for each in calls
             ),
             "; ".join(moves(each) for each in calls),
@@ -148,10 +176,28 @@ async def _ingest_left(pool: Any) -> list[Finding]:
                 for each in owed
             ),
             "; ".join(
-                f"relay ingest discover --retry {each['attempt']} --project {each['project_id']}"
+                retried(each)
                 if each["state"] == "kept"
                 else f"relay ingest resume {each['run_id']}"
                 for each in owed
+            ),
+        ),
+        Finding(
+            "refresh plans",
+            not planned,
+            "no refresh is stopped with work owed"
+            if not planned
+            else "; ".join(
+                f"{each['kind']} {each['operation_id']} of refresh run {each['run_id']} "
+                f"({each['project_id']}): "
+                + ("gave nothing usable" if each["state"] == "consumed_no_result" else "not done")
+                for each in planned
+            ),
+            "; ".join(
+                f"relay ingest refresh --resume {each['run_id']} --retry {each['operation_id']}"
+                if each["state"] == "consumed_no_result"
+                else f"relay ingest refresh --resume {each['run_id']}"
+                for each in planned
             ),
         ),
     ]

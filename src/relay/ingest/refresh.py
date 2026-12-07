@@ -799,6 +799,23 @@ async def start(
     return await finish_carry(pool, run, by=by)
 
 
+def displaces(components: list[str], full: bool, selection: list[str]) -> bool:
+    """Whether a refresh that reanalyses these components replaces a discovery of this
+    selection: every selector of it lies within one of them. A discovery of the whole
+    run is replaced only by a full refresh (I-10, C-4, I-10-B1.5)."""
+    if not selection:
+        return full
+    return all(
+        any(
+            selector == each
+            or selector.startswith(each + "/")
+            or (each == "." and "/" not in selector)
+            for each in components
+        )
+        for selector in selection
+    )
+
+
 async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> dict[str, Any]:
     """Compare and carry a pinned refresh run, once: under the project's ingest lock, in
     one transaction, and only while it is pinned. A run whose carry committed is
@@ -813,6 +830,10 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
         if new["refresh_state"] == "carried":
             return {"run": run, "carried": new["refresh"]["carried"], **new["refresh"]["summary"],
                     "baseline": new["refresh"]["baseline"], "replayed": True}  # fmt: skip
+        if new.get("abandoned_at") is not None:
+            # Abandoned while pinned: its carry would displace another run's work, a new
+            # effect after its end (C-9, I-10-B1.8).
+            raise Refused(f"refresh run {run} was abandoned: it is not carried")
         accepted = await (
             await connection.execute(
                 "SELECT * FROM ingest_theories WHERE theory_id = %s", (new["refreshes"],)
@@ -852,14 +873,30 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             (Jsonb(json.loads(json.dumps(record, default=str))), new["run_id"]),
         )
         if was_accepted:
-            # What the run of the accepted version still owed is displaced by this carry:
-            # its work is now this run's. A comparison with an older publication, not
-            # the accepted one, displaces nothing (I-10, C-4).
+            # What the run of the accepted version still owed of what this refresh
+            # reanalyses is displaced by this carry: that work is now this run's. Work
+            # outside it stays the accepted run's. A comparison with an older
+            # publication, not the accepted one, displaces nothing (I-10, C-4,
+            # I-10-B1.5).
+            from relay.ingest.refresh_flow import reanalysis_scope
+
+            reanalysed = reanalysis_scope({**new, "refresh": record})
+            outstanding = await (
+                await connection.execute(
+                    "SELECT operation_id, selection FROM ingest_operations WHERE run_id = %s "
+                    "AND state IN ('requested', 'owed', 'bound', 'kept')",
+                    (accepted["run_id"],),
+                )
+            ).fetchall()
+            displaced = [
+                each["operation_id"]
+                for each in outstanding
+                if displaces(reanalysed["components"], reanalysed["full"], each["selection"])
+            ]
             await connection.execute(
                 "UPDATE ingest_operations SET state = 'superseded', superseded_by = %s, why = %s, "
-                "updated_at = clock_timestamp() WHERE run_id = %s "
-                "AND state IN ('requested', 'owed', 'bound', 'kept')",
-                (new["run_id"], f"refresh {run} carried its run", accepted["run_id"]),
+                "updated_at = clock_timestamp() WHERE operation_id = ANY(%s)",
+                (new["run_id"], f"refresh {run} reanalyses what it covers", displaced),
             )
         await append_event(
             connection, new["project_id"], "ingest.refresh.carried", subject_id=run,

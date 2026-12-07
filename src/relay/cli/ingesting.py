@@ -9,7 +9,7 @@
     relay ingest limit RUN [--calls N] [--budget USD]
     relay ingest release CALL
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
-                          [--request-id ID] [--retry CALL]
+                          [--request-id ID] [--retry CALL] [--again]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
     relay ingest refresh [--since REVISION] [--dry-run] [--full] [--include-dirty]
@@ -176,6 +176,11 @@ def add_parser(commands: Any, which: str) -> None:
     )
     ingesting.add_argument(
         "--retry", help="for refresh --resume and discover: a new attempt after this one"
+    )
+    ingesting.add_argument(
+        "--again",
+        action="store_true",
+        help="for discover: another attempt of a discovery already done",
     )
     ingesting.add_argument("--limit", type=int, help="for history: how many versions")
     ingesting.add_argument(
@@ -868,11 +873,11 @@ async def _discover(
     if asked.finish:
         # Bound to the run named, before anything is done; and with nothing of the
         # provider or the Archaeologist, which finishing does not need (I-3-B1.7).
-        if asked.dry_run or asked.scope or asked.retry or asked.request_id:
+        if asked.dry_run or asked.scope or asked.retry or asked.request_id or asked.again:
             return ended(
                 2,
                 "refused",
-                "--finish makes no call, and takes no scope, dry run, retry or request",
+                "--finish makes no call, and takes no scope, dry run, retry, again or request",
             )
         only = None
         if asked.run is not None:
@@ -918,10 +923,23 @@ async def _discover(
         waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
     if waiting is not None:
         return await _discovered(asked, pool, waiting, ended)
-    if asked.request_id is not None and not asked.dry_run:
+    if not asked.dry_run and asked.request_id is None:
+        # Every discovery is a request, said before anything is done: if this command is
+        # lost, the same command with `--request-id` is what it came to (C-2,
+        # I-10-B1.1).
+        asked.request_id = str(uuid.uuid4())
+        print(f"request {asked.request_id}", file=sys.stderr)
+    elif asked.request_id is not None and not asked.dry_run:
         # A request sent again is what it came to the first time, whatever this host
-        # could launch now (C-2).
-        replayed = await calls._replay(pool, project, asked.request_id)
+        # could launch now, and only if it asks what it asked then (C-2, I-10-B1.2).
+        try:
+            replayed = await calls._replay(
+                pool, project, asked.request_id,
+                calls.request_asked(about["run_id"], stage, tuple(asked.scope), asked.retry,
+                                    asked.again),
+            )  # fmt: skip
+        except runs.Refused as refused:
+            return ended(2, "refused", str(refused))
         if replayed is not None:
             return await _discovered(asked, pool, replayed, ended)
     made = await _means_for(relay, pool, packages, stage)
@@ -931,7 +949,7 @@ async def _discover(
     done = await calls.discover(
         pool, ClaudeAdapter(binary), means, project=project, run=run,
         scopes=tuple(asked.scope), dry_run=asked.dry_run,
-        request_id=asked.request_id, retry=asked.retry,
+        request_id=asked.request_id, retry=asked.retry, again=asked.again,
     )  # fmt: skip
     return await _discovered(asked, pool, done, ended)
 
@@ -962,7 +980,12 @@ async def _discovered(
             receipt = done.get("receipt")
             said = f" ({done['reason']})" if done["reason"] else ""
             print(_line("", f"call {done['call']}: {done['state']}{said}"))
-            if done.get("replayed"):
+            if done.get("done_before"):
+                print(
+                    f"Discovery {done['key']} was done before, by call {done['call']}. No call "
+                    "was made now: `--again` makes another attempt."
+                )
+            elif done.get("replayed"):
                 print(
                     f"Request {done['request_id']} was made before, and call {done['call']} is "
                     "its call. No call was made now."
@@ -1040,7 +1063,7 @@ class _CommandDoer:
         means, binary = made
         return await calls.discover(
             self.pool, ClaudeAdapter(binary), means, project=self.project, run=run,
-            scopes=scopes, admitted=admitted,
+            scopes=scopes, admitted=admitted, planned=True,
         )  # fmt: skip
 
     async def review(self, run: str, claims_chosen: list[str], created: Any) -> dict[str, Any]:
@@ -1521,14 +1544,35 @@ async def _review(
     providers = await _reviewers(pool, broker, project)
     requires = bool(providers.pop("requires", False))
     if what == "start":
+        from relay.ingest import requests
+
         try:
             rounds = int(asked.review_rounds or reviews.DEFAULT_ROUNDS)
         except ValueError:
             return ended(2, "refused", "--rounds is a whole number, from 1 to 3")
+        # A review is a request, said before anything is made: the same command with
+        # `--request-id` is what it made, and makes no other (C-2, I-10-B1.4).
+        wanted = {"run": str(found["run_id"]), "claims": sorted(asked.claim), "with": asked.with_,
+                  "rounds": rounds, "send_authored": bool(asked.send_authored),
+                  "informed_by": asked.informed_by}  # fmt: skip
+        request = asked.request_id or str(uuid.uuid4())
+        if asked.request_id is None:
+            print(f"request {request}", file=sys.stderr)
+        before = await requests.made_by(pool, project, request, "review", wanted)
+        if before is not None:
+            view = await reviews.view_of(pool, run, before)
+            if not asked.json:
+                print(
+                    f"Request {request} was made before, and review {before} is what it made. "
+                    "Nothing was made now."
+                )
+                print(_review_text(view))
+            return ended(0, view["state"], None, **view, replayed=True)
         view = await reviews.start(
             pool, providers, project=project, run=run, named=list(asked.claim),
             with_=asked.with_, rounds=rounds, installation_requires=requires,
             send_authored=asked.send_authored, informed_by=asked.informed_by,
+            created=requests.binding(project, request, "review", found["run_id"], wanted),
         )  # fmt: skip
     else:
         view = await reviews.again(
@@ -1824,13 +1868,33 @@ async def _verify(
             f"command {rest[0]} is of run {named['run_id']}, and not of run {run}: nothing "
             "was done",
         )  # fmt: skip
+    from relay.ingest import requests
+
+    # A verification is a request, said before anything is reserved: the same command
+    # with `--request-id` is the execution it made, and takes no other use of the grant
+    # (C-2, I-10-B1.4).
+    wanted = {"run": str(found["run_id"]), "proposal": str(named["proposal_id"])}
+    request = asked.request_id or str(uuid.uuid4())
+    if asked.request_id is None:
+        print(f"request {request}", file=sys.stderr)
+    earlier = await requests.made_by(pool, project, request, "verification", wanted)
+    if earlier is not None:
+        made_before = earlier
+        said = await sandbox.shown(pool, made_before)
+        if not asked.json:
+            print(
+                f"Request {request} was made before, and execution {made_before} is what it "
+                "made. Nothing was run now."
+            )
+            print(_execution_text(said))
+        return ended(0 if said["ended"] == "exited" else 4, said["outcome"], None, **said,
+                     replayed=True)  # fmt: skip
     relay = await assemble(pool, broker)
-    if len(rest) != 1:
-        return ended(2, "refused", f"`relay ingest verify {what}` takes one identity")
     said = await sandbox.execute(
         pool, sandbox.Engine(), project=project, proposal=rest[0],
         workspaces=Path(relay.settings["workspaces"]), image=str(relay.settings["image"]),
         secrets=known_secrets(os.environ), run=found["run_id"],
+        reserved=requests.binding(project, request, "verification", found["run_id"], wanted),
     )  # fmt: skip
     if not asked.json:
         print(_execution_text(said))
@@ -1962,6 +2026,7 @@ async def run(
         "--accept-limitation": asked.accept_limitation,
         "--since": asked.since is not None, "--full": asked.full,
         "--retry": asked.retry is not None, "--publish-partial": asked.publish_partial,
+        "--again": asked.again,
         "--reconcile": asked.reconcile, "--limit": asked.limit is not None,
     }  # fmt: skip
     taken = {
@@ -2015,7 +2080,7 @@ async def run(
             "--sensitive",
         },
         "status": {"--run", "--project"},
-        "verify": {"--run", "--project", "--in"},
+        "verify": {"--run", "--project", "--in", "--request-id"},
         "questions": {"--run", "--project"},
         "reviews": {"--run", "--project"},
         "publish": {"--run", "--project"},
@@ -2030,6 +2095,7 @@ async def run(
             "--send-authored",
             "--informed-by",
             "--send-to",
+            "--request-id",
         },
         "ask": {"--run", "--project", "--about"},
         "report": {"--run", "--project"},
@@ -2048,6 +2114,7 @@ async def run(
             "--stage",
             "--request-id",
             "--retry",
+            "--again",
         },
         "architecture": {"--run", "--project"},
         "behaviours": {"--run", "--project", "--conflicts", "--disputed", "--capability"},
@@ -2371,6 +2438,7 @@ async def run(
                 continuing = argparse.Namespace(**{
                     **vars(asked), "stage": owed["stage"], "scope": list(owed["scopes"]),
                     "finish": False, "dry_run": False, "request_id": None, "retry": None,
+                    "again": False,
                 })  # fmt: skip
                 return await _discover(
                     continuing, pool, broker, resumed["project_id"], outcome.run, ended

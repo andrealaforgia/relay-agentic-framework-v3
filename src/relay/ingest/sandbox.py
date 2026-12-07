@@ -590,6 +590,19 @@ def settled_captures(
 
 # The life of an execution.
 
+
+async def _not_abandoned(connection: Any, run: Any) -> None:
+    """An abandoned run is given nothing new: no execution is reserved for it (C-9,
+    I-10-B1.8)."""
+    row = await (
+        await connection.execute(
+            "SELECT abandoned_at FROM ingestion_runs WHERE run_id = %s", (run,)
+        )
+    ).fetchone()
+    if row is not None and row["abandoned_at"] is not None:
+        raise NotGranted(f"run {run} was abandoned: nothing is run for it")
+
+
 Hold = Callable[[str], Awaitable[None]]
 
 
@@ -745,6 +758,7 @@ async def execute(
         # 1. Reserve: under the project's lock, by the database's clock.
         async with pool.connection() as connection, connection.transaction():
             await runs._lock(connection, project)
+            await _not_abandoned(connection, found["run_id"])
             grant = await verify.grant_of(connection, found["proposal_id"], lock=True)
             if grant is None or not grant["in_force"]:
                 raise NotGranted(
@@ -875,8 +889,16 @@ async def execute(
             async with pool.connection() as connection, connection.transaction():
                 await runs._lock(connection, project)
                 now = await verify.grant_of(connection, found["proposal_id"], lock=True)
+                abandoned = await (
+                    await connection.execute(
+                        "SELECT abandoned_at FROM ingestion_runs WHERE run_id = %s",
+                        (found["run_id"],),
+                    )
+                ).fetchone()
                 admitted = (
                     now is not None
+                    and abandoned is not None
+                    and abandoned["abandoned_at"] is None
                     and now["in_force"]
                     and now["revision"] == grant["revision"]
                     and now["used"] < now["uses"]
@@ -966,7 +988,32 @@ async def execute(
             if (problem := await engine.start(timer_name)) is not None:
                 return await not_launched(f"the timer could not be started: {problem}")
             await at("timer_started")
-            if not await mark("started", ", started_at = clock_timestamp()"):
+            # The subject is started only within the lease, decided where it is recorded:
+            # a pause after the timer started is no authority to start it (I-10-B1.9).
+            async with pool.connection() as connection:
+                started = await (
+                    await connection.execute(
+                        "UPDATE ingest_verifications SET state = 'started', started_at = "
+                        "clock_timestamp() WHERE execution_id = %s AND owner_token = %s AND "
+                        "state = 'created' AND clock_timestamp() <= lease_until "
+                        "RETURNING execution_id",
+                        (execution, token),
+                    )
+                ).fetchone()
+                still = await (
+                    await connection.execute(
+                        "SELECT 1 FROM ingest_verifications WHERE execution_id = %s "
+                        "AND owner_token = %s AND state = 'created'",
+                        (execution, token),
+                    )
+                ).fetchone()
+            if started is None and still is not None:
+                return await not_launched(
+                    "its lease ran out after its timer was started and before the command "
+                    "was: the command was not started, and the use of its grant it was "
+                    "admitted with is kept"
+                )
+            if started is None:
                 return await shown(pool, str(execution))
             may_have_run = True
             attached = await engine.attach(subject_name, seconds + 30.0)

@@ -1199,6 +1199,18 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: Wor
     assert unstarted["outcome"] == "did not start" and "no start was issued" in unstarted["reason"]
     assert starts == [] and await used() == 1
 
+    # Held between its timer's start and its own, past its lease: the command is not
+    # started, whatever the timer does (I-10-B1.9).
+    async def timer_late(point: str) -> None:
+        if point == "timer_started":
+            await past("lease_until")
+
+    between = await world.run(command, hold=timer_late)
+    assert between["outcome"] == "did not start", between
+    assert "the command was not started" in between["reason"], between
+    assert [each.startswith("relay-verify-timer-") for each in starts] == [True]
+    assert await used() == 2
+
     # Started, its owner lost on another host, and its lease over: concluded from the
     # engine, once the command has ended, and not before.
     class DiesAttached(sandbox.Engine):
@@ -1223,5 +1235,42 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: Wor
         await asyncio.sleep(0.5)
     ended = await sandbox.shown(world.database, settled["settled"][0])
     assert (ended["ended"], ended["exit_code"]) == ("exited", 0), ended
-    assert await used() == 2
+    assert await used() == 3
     assert (await world.run(command))["outcome"] == "passed"
+
+
+async def test_an_abandoned_run_is_given_no_execution_and_a_request_runs_once(
+    world: World,
+) -> None:
+    """I-10-B1.4, B1.8: a verification is a request, recorded with what it reserved, so
+    that sent again it is the execution it made; and an abandoned run is reserved
+    nothing, and spends nothing of its grant."""
+    from relay.ingest import requests
+
+    command = await world.proposed(["python", "-c", "print('ran')"])
+    await world.granted(command, uses=3)
+    run = command["run_id"]
+    wanted = {"run": str(run), "proposal": str(command["proposal_id"])}
+    said = await world.run(
+        command, reserved=requests.binding("shop", "v-1", "verification", run, wanted)
+    )
+    assert said["outcome"] == "passed", said
+    made = await requests.made_by(world.database, "shop", "v-1", "verification", wanted)
+    assert made == said["execution"]
+    with pytest.raises(runs.Refused, match="made meanwhile"):
+        await world.run(
+            command, reserved=requests.binding("shop", "v-1", "verification", run, wanted)
+        )
+    with pytest.raises(runs.Refused, match="another verification"):
+        await requests.made_by(
+            world.database, "shop", "v-1", "verification", {**wanted, "proposal": "x"}
+        )
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingestion_runs SET abandoned_at = clock_timestamp() WHERE run_id = %s", (run,)
+        )
+    with pytest.raises(sandbox.NotGranted, match="was abandoned"):
+        await world.run(command)
+    async with world.database.connection() as connection:
+        grant = await verify.grant_of(connection, command["proposal_id"])
+    assert grant is not None and grant["used"] == 1

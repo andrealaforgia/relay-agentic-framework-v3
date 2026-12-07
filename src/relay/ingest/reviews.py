@@ -1588,10 +1588,11 @@ async def recovered(pool: Pool, project: str, run: uuid.UUID | None = None) -> l
                 "SELECT r.* FROM ingest_reviews r WHERE r.project_id = %s AND r.state = 'open' "
                 "AND (%s::uuid IS NULL OR r.run_id = %s) AND (SELECT count(*) FROM "
                 "ingest_review_attempts a JOIN ingest_calls c USING (call_id) WHERE "
-                "a.review_id = r.review_id AND a.round = r.rounds_settled + 1 AND (c.state IN "
-                "('gave_nothing', 'unusable', 'not_started', 'uncertain') OR "
-                "a.receipt ? 'unanswered_challenge')) >= %s FOR UPDATE OF r",
-                (project, run, run, MOST_ATTEMPTS),
+                # An attempt that settled nothing, a reply kept without effect among them,
+                # as the retry's cap and the review's account count it (I-10-B1.12).
+                "a.review_id = r.review_id AND a.round = r.rounds_settled + 1 AND (c.state = "
+                "ANY(%s) OR a.receipt ? 'unanswered_challenge')) >= %s FOR UPDATE OF r",
+                (project, run, run, list(NO_REPLY), MOST_ATTEMPTS),
             )
         ).fetchall()
         for row in rows:

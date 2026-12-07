@@ -492,7 +492,7 @@ async def test_a_behaviour_call_asks_for_behaviour_and_its_reply_is_judged_in_pa
         [behaviour("vat", [part("VAT is added.", "adds", "says")])],
     ))  # fmt: skip
     done = await calls.discover(
-        handing.database, provider, means, project="shop", run=handing.identity
+        handing.database, provider, means, project="shop", run=handing.identity, again=True
     )
 
     assert (done["state"], done["stage"]) == ("applied", "behaviour")
@@ -533,13 +533,13 @@ async def test_a_behaviour_call_asks_for_behaviour_and_its_reply_is_judged_in_pa
         [cited("again", TEST)], [{**behaviour("b", [part("x", "again")]), "observed": True}]
     ))  # fmt: skip
     refused = await calls.discover(
-        handing.database, asserting, means, project="shop", run=handing.identity
+        handing.database, asserting, means, project="shop", run=handing.identity, again=True
     )
     assert refused["state"] == "gave_nothing" and refused.get("receipt") is None
     # And one with no behaviours at all, under this stage's schema, likewise.
     without = standing.StandIn(answering([cited("alone", TEST)], None))
     done = await calls.discover(
-        handing.database, without, means, project="shop", run=handing.identity
+        handing.database, without, means, project="shop", run=handing.identity, again=True
     )
     assert done["state"] == "gave_nothing"
     assert await count(handing.database, "ingest_behaviours") == 1
@@ -557,7 +557,7 @@ async def test_a_paid_reply_refused_whole_when_applied_keeps_its_charge(
     twice = behaviour("same", [part("x", "c")])
     done = await calls.discover(
         handing.database, standing.StandIn(answering([cited("c", TEST)], [twice, twice])), means,
-        project="shop", run=handing.identity,
+        project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert done["state"] == "unusable" and "a behaviour's key is used once" in done["reason"]
     assert await count(handing.database, "ingest_proposals") == 0
@@ -577,7 +577,7 @@ async def test_a_reply_is_applied_as_its_call_recorded_it_whatever_is_asked_next
     with pytest.raises(Killed):
         await calls.discover(
             handing.database, standing.StandIn(standing.replying(standing.claim("structure"))), architecture,
-            project="shop", run=handing.identity, hold=dies_once_returned,
+            project="shop", run=handing.identity, hold=dies_once_returned, again=True,
         )  # fmt: skip
     before = (
         await standing.call_rows(handing.database),
@@ -604,7 +604,7 @@ async def test_a_reply_is_applied_as_its_call_recorded_it_whatever_is_asked_next
 
     # The ordinary behaviour command applies it once, as architecture, and calls nobody.
     done = await calls.discover(
-        handing.database, nobody, means, project="shop", run=handing.identity
+        handing.database, nobody, means, project="shop", run=handing.identity, again=True
     )
     assert (done["state"], done["stage"], done["resumed"]) == ("applied", "architecture", True)
     assert "behaviours" not in done["receipt"] and nobody.requests == []
@@ -613,7 +613,7 @@ async def test_a_reply_is_applied_as_its_call_recorded_it_whatever_is_asked_next
     with pytest.raises(Killed):
         await calls.discover(
             handing.database, standing.StandIn(answering([cited("c", TEST)], [behaviour("late", [part("x", "c")])])),
-            means, project="shop", run=handing.identity, hold=dies_once_returned,
+            means, project="shop", run=handing.identity, hold=dies_once_returned, again=True,
         )  # fmt: skip
     resumed, _ = await calls.resume(
         handing.database, "shop", means.packages, uuid.UUID(handing.identity)
@@ -637,7 +637,14 @@ async def test_the_catalogue_counts_what_a_call_received_apart_from_what_it_prop
 
     async def ask(provider: standing.StandIn, *scopes: str, **more: Any) -> dict[str, Any]:
         return await calls.discover(
-            database, provider, means, project="shop", run=identity, scopes=scopes, **more
+            database,
+            provider,
+            means,
+            project="shop",
+            run=identity,
+            scopes=scopes,
+            **more,
+            again=True,
         )
 
     # Given only a document, it proposes a behaviour for billing; a sibling is refused,
@@ -874,7 +881,7 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
     with pytest.raises(Killed):
         await calls.discover(
             database, standing.StandIn(standing.replying(standing.claim("structure"))),
-            replace(means, stage=calls.STAGE), project="shop", run=identity, hold=dies_once_returned,
+            replace(means, stage=calls.STAGE), project="shop", run=identity, hold=dies_once_returned, again=True,
         )  # fmt: skip
     found = await claims.read(database, identity)
     before = (found["claims_revision"], await count(database, "ingest_proposals"))
@@ -912,6 +919,11 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
     async with database.connection() as connection:
         await connection.execute(
             "UPDATE ingest_calls SET request_id = 'r-1' WHERE stage = 'behaviour'"
+        )
+        await connection.execute(
+            "INSERT INTO ingest_requests (project_id, request_id, kind, run_id, operation_id, made) "
+            "SELECT project_id, 'r-1', 'discovery', run_id, operation_id, "
+            "jsonb_build_object('call', call_id::text) FROM ingest_calls WHERE stage = 'behaviour'"
         )
     replayed = with_no_terminal(
         ["ingest", "discover", "--stage", "behaviour", "--request-id", "r-1"], shell, root
@@ -1024,7 +1036,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
     with pytest.raises(Killed):
         await calls.discover(
             database, standing.StandIn(answering([cited("w", CODE)], [behaviour("waiting", [part("x", "w")])])),
-            means, project="shop", run=handing.identity, hold=dies_once_returned,
+            means, project="shop", run=handing.identity, hold=dies_once_returned, again=True,
         )  # fmt: skip
     before = (await view_of(handing))["claims_revision"]
 
@@ -1048,7 +1060,7 @@ async def test_what_the_first_review_of_the_built_slice_found(
         database, standing.StandIn(answering(
             [cited("c", CODE)],
             [behaviour("unkept", [part("nul\x00 in it", "c")]), behaviour("sibling", [part("fine", "c")])],
-        )), means, project="shop", run=handing.identity,
+        )), means, project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert [each["key"] for each in done["receipt"]["behaviours"]["recorded"]] == ["sibling"]
     [unkept] = done["receipt"]["behaviours"]["refused"]
@@ -1147,6 +1159,7 @@ async def test_what_the_second_review_of_the_built_slice_found(
         project="shop",
         run=made,
         scopes=("settings.yaml",),
+        again=True,
     )
     view = (await calls.behaviours_of(database, made))["view"]
     by_name = {(each["component"], each["what"]): each for each in view["components"]}

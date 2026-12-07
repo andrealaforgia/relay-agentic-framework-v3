@@ -26,9 +26,10 @@ from relay.persistence.database import Connection, Pool
 
 Bind = Callable[[Connection, uuid.UUID], Awaitable[None]]
 SAMPLE = 2
-# A call's settled states: applied, or one that gave nothing usable. `intended` and
-# `returned` are not settled: `relay ingest discover --finish` settles them (I-3).
-TERMINAL_CALLS = ("applied", "unusable", "gave_nothing", "not_started", "uncertain")
+# A call's settled states: applied, or one that gave nothing usable, a reply kept
+# without effect among them (I-10-B1.7). `intended` and `returned` are not settled:
+# `relay ingest discover --finish` settles them (I-3).
+TERMINAL_CALLS = ("applied", "unusable", "gave_nothing", "not_started", "uncertain", "kept")
 
 
 class Doer(Protocol):

@@ -271,6 +271,19 @@ async def test_a_refresh_that_stopped_before_carrying_is_carried_once(
     assert left["refresh runs"].do == f"relay ingest refresh --resume {pinned}"
     with pytest.raises(runs.Refused, match="carry has not finished"):
         await theory.publish(handing.database, "shop", pinned)
+    # Abandoned while pinned, it is not carried: that would displace another run's
+    # work after its end (I-10-B1.8).
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingestion_runs SET abandoned_at = clock_timestamp() WHERE run_id = %s",
+            (uuid.UUID(pinned),),
+        )
+    with pytest.raises(runs.Refused, match="was abandoned"):
+        await refresh.finish_carry(handing.database, pinned)
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingestion_runs SET abandoned_at = NULL WHERE run_id = %s", (uuid.UUID(pinned),)
+        )
     done = await refresh.finish_carry(handing.database, pinned)
     again = await refresh.finish_carry(handing.database, pinned)
     assert done["replayed"] is False and again["replayed"] is True
@@ -409,6 +422,27 @@ async def test_a_refresh_killed_on_either_side_of_binding_its_call_is_resumed_on
     walked = await refresh_flow.advance(handing.database, run, steady)
     assert walked["state"] == "published", walked
     assert steady.calls == [("architecture", ("billing",)), ("behaviour", ("billing",))]
+
+
+async def test_a_refresh_call_kept_without_effect_stops_it_until_a_retry(
+    handing: Handing, shop: Path
+) -> None:
+    """I-10-B1.7: a reanalysis whose reply was kept without effect has settled, and
+    gave nothing: the refresh stops with `--retry`, and the retry makes one successor."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    stopped = await refresh_flow.advance(
+        handing.database, run, StandIn(handing.database, state="kept")
+    )
+    assert stopped["state"] == "stopped" and "gave nothing usable" in stopped["why"], stopped
+    assert any("--retry" in each for each in stopped["needs"])
+    steady = StandIn(handing.database)
+    retried = await refresh_flow.advance(handing.database, run, steady, retry=stopped["operation"])
+    assert retried["state"] == "published", retried
+    assert steady.calls[0] == ("architecture", ("billing",))
 
 
 async def test_a_call_that_gave_nothing_stops_the_refresh_until_the_operator_says(
@@ -620,7 +654,7 @@ class Reanalysing(StandIn):
             provider = standing.StandIn(answering([cited("again", CODE)], None))
             done = await calls.discover(
                 self.database, provider, replace(self.means, stage=calls.STAGE), project="shop",
-                run=run, scopes=scopes, admitted=admitted,
+                run=run, scopes=scopes, admitted=admitted, planned=True,
             )  # fmt: skip
         else:
             found = await runs.read(self.database, run)
@@ -634,7 +668,7 @@ class Reanalysing(StandIn):
             provider = standing.StandIn(saying(said))
             done = await calls.discover(
                 self.database, provider, self.means, project="shop", run=run, scopes=scopes,
-                admitted=admitted,
+                admitted=admitted, planned=True,
             )  # fmt: skip
             self.briefings.append(provider.requests[0].briefing)
         self.calls.append((stage, scopes))
@@ -650,7 +684,7 @@ async def test_a_stale_part_is_confirmed_by_a_reply_and_takes_effect_when_its_st
     first = await calls.discover(
         handing.database,
         standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
-        means, project="shop", run=handing.identity,
+        means, project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert first["state"] == "applied", first
     await accepted_after(handing)
@@ -880,7 +914,7 @@ async def test_a_claim_whose_author_was_supplied_a_changed_file_is_of_unknown_im
     made = await calls.discover(
         handing.database,
         standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
-        means, project="shop", run=handing.identity,
+        means, project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert made["state"] == "applied"
     await accepted_after(handing)
@@ -1151,7 +1185,7 @@ async def discovered_then_refreshed(handing: Handing, shop: Path, means: calls.M
     first = await calls.discover(
         handing.database,
         standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
-        means, project="shop", run=handing.identity,
+        means, project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert first["state"] == "applied", first
     await accepted_after(handing)
@@ -1842,7 +1876,7 @@ async def test_a_claim_the_product_owner_rejected_is_given_to_be_replaced(
     await standing.allowed(handing.database, handing.identity)
     first = await calls.discover(
         handing.database, standing.StandIn(answering([cited("adds", CODE)], [])), means,
-        project="shop", run=handing.identity,
+        project="shop", run=handing.identity, again=True,
     )  # fmt: skip
     assert first["state"] == "applied", first
     [adds] = [each["claim"] for each in first["receipt"]["recorded"]]
@@ -1904,50 +1938,55 @@ async def test_a_claim_the_product_owner_rejected_is_given_to_be_replaced(
 async def test_a_carry_supersedes_only_the_work_it_displaces(
     handing: Handing, shop: Path, shell: dict[str, str]
 ) -> None:
-    """I-10, C-4: a refresh of the accepted version supersedes what that version's run
-    still owed; a comparison with an older publication supersedes nothing."""
+    """I-10, C-4, I-10-B1.5: a refresh of the accepted version supersedes what that
+    version's run still owed of what the refresh reanalyses, and nothing outside it; a
+    comparison with an older publication supersedes nothing."""
     from relay.ingest import calls
     from tests.integration.person import with_no_terminal
 
     await understood(handing)
     await accepted_after(handing)
 
-    async def owed(run: str) -> None:
+    async def owed(run: str, component: str) -> None:
         async with handing.database.connection() as connection:
             await connection.execute(
-                "INSERT INTO ingest_operations (operation_id, run_id, project_id, kind, key, state, why) "
-                "VALUES (%s, %s, 'shop', 'discovery', 'behaviour:web', 'requested', 'no allowance')",
-                (uuid.uuid7(), uuid.UUID(run)),
+                "INSERT INTO ingest_operations (operation_id, run_id, project_id, kind, key, state, "
+                "why, selection) VALUES (%s, %s, 'shop', 'discovery', %s, 'requested', "
+                "'no allowance', %s)",
+                (uuid.uuid7(), uuid.UUID(run), f"behaviour:{component}", json.dumps([component])),
             )
 
-    async def state_of(run: str) -> dict[str, Any]:
+    async def state_of(run: str, component: str = "billing") -> dict[str, Any]:
         async with handing.database.connection() as connection:
             row = await (
                 await connection.execute(
-                    "SELECT * FROM ingest_operations WHERE run_id = %s AND key = 'behaviour:web'",
-                    (uuid.UUID(run),),
+                    "SELECT * FROM ingest_operations WHERE run_id = %s AND key = %s",
+                    (uuid.UUID(run), f"behaviour:{component}"),
                 )
             ).fetchone()
         assert row is not None
         return dict(row)
 
-    await owed(handing.identity)
+    await owed(handing.identity, "billing")
     # Version 2 is of a later commit, so that `--since` can name version 1's alone.
     (shop / "NOTES.txt").write_text("notes\n")
     commit(shop)
     other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
     assert (await theory.publish(handing.database, "shop", other))["version"] == 2
-    await owed(other)
+    await owed(other, "billing")
+    await owed(other, "deploy")
     (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
     commit(shop)
     # From version 1, no longer the accepted one: a comparison, which displaces nothing.
     await refreshed(handing, shop, since=handing.commit[:12])
     assert (await state_of(handing.identity))["state"] == "requested"
     assert (await state_of(other))["state"] == "requested"
-    # From version 2, the accepted one: its run's owed work is this refresh's now.
+    # From version 2, the accepted one: its run's owed work of billing is this
+    # refresh's now; its work of a component the refresh does not reanalyse is not.
     done = await refreshed(handing, shop)
     displaced = await state_of(other)
     assert displaced["state"] == "superseded" and str(displaced["superseded_by"]) == done["run"]
+    assert (await state_of(other, "deploy"))["state"] == "requested"
     assert (await state_of(handing.identity))["state"] == "requested"
     with pytest.raises(runs.Refused, match="superseded"):
         calls._may_attempt(displaced, None)
