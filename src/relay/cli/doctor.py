@@ -50,6 +50,113 @@ class Finding:
     do: str = ""
 
 
+async def _ingest_left(pool: Any) -> list[Finding]:
+    """What ingestion left that a command, or the Product Owner, is owed: calls whose
+    provider's end is not known, the replies written after their call was lost, refresh
+    runs whose carry did not commit, and discoveries asked for and not done. Reported,
+    each with what moves it, and nothing done (C-9)."""
+    from relay.ingest.calls import HOST
+
+    async with pool.connection() as connection:
+        calls = await (
+            await connection.execute(
+                "SELECT c.call_id, c.project_id, c.state, c.process_host FROM ingest_calls c "
+                "JOIN ingestion_runs r ON r.run_id = c.run_id WHERE r.abandoned_at IS NULL "
+                "AND c.released_at IS NULL AND (c.state = 'intended' OR c.provider_ended_at "
+                "IS NULL) ORDER BY c.project_id, c.started_at"
+            )
+        ).fetchall()
+        late = await (
+            await connection.execute(
+                "SELECT c.call_id, c.project_id, count(*) AS n FROM ingest_call_late_results l "
+                "JOIN ingest_calls c ON c.call_id = l.call_id "
+                "GROUP BY c.call_id, c.project_id ORDER BY c.project_id, c.call_id"
+            )
+        ).fetchall()
+        pinned = await (
+            await connection.execute(
+                "SELECT run_id, project_id FROM ingestion_runs WHERE refresh_state = 'pinned' "
+                "AND abandoned_at IS NULL ORDER BY project_id, run_order"
+            )
+        ).fetchall()
+        owed = await (
+            await connection.execute(
+                "SELECT o.run_id, o.project_id, o.key, o.state, o.attempt FROM ingest_operations o "
+                "WHERE o.state IN ('requested', 'owed', 'kept') ORDER BY o.project_id, o.made_at"
+            )
+        ).fetchall()
+
+    def where(call: Mapping[str, Any]) -> str:
+        host = call["process_host"]
+        return "" if host in (None, HOST) else f", on {host}, which this host cannot look at"
+
+    def moves(call: Mapping[str, Any]) -> str:
+        # D-43: expiry says nothing of a provider on another host. Its own host looks
+        # again; if that host is gone for good, only the Product Owner's word releases it.
+        if call["process_host"] in (None, HOST):
+            return f"relay ingest discover --finish --project {call['project_id']}"
+        return (
+            f"on {call['process_host']}, relay ingest discover --finish --project "
+            f"{call['project_id']}; if that host is gone for good, relay ingest release "
+            f"{call['call_id']} --project {call['project_id']}, with the passphrase, records "
+            "that you say its provider has ended (D-43)"
+        )
+
+    return [
+        Finding(
+            "ingest calls",
+            not calls,
+            "every call's provider is known to have ended"
+            if not calls
+            else "; ".join(
+                f"call {each['call_id']} of {each['project_id']}: {each['state']}, its "
+                f"provider's end not known{where(each)}"
+                for each in calls
+            ),
+            "; ".join(moves(each) for each in calls),
+        ),
+        Finding(
+            "late results",
+            True,
+            "none was written"
+            if not late
+            else "; ".join(
+                f"call {each['call_id']} of {each['project_id']}: {each['n']} reply(s) written "
+                "after the call was lost, kept and of no effect"
+                for each in late
+            ),
+        ),
+        Finding(
+            "refresh runs",
+            not pinned,
+            "none is left pinned"
+            if not pinned
+            else "; ".join(
+                f"run {each['run_id']} of {each['project_id']} is pinned and not carried"
+                for each in pinned
+            ),
+            "; ".join(f"relay ingest refresh --resume {each['run_id']}" for each in pinned),
+        ),
+        Finding(
+            "owed discovery",
+            not owed,
+            "nothing asked for is owed"
+            if not owed
+            else "; ".join(
+                f"discovery {each['key']} of run {each['run_id']} ({each['project_id']}): "
+                f"{each['state']}"
+                for each in owed
+            ),
+            "; ".join(
+                f"relay ingest discover --retry {each['attempt']} --project {each['project_id']}"
+                if each["state"] == "kept"
+                else f"relay ingest resume {each['run_id']}"
+                for each in owed
+            ),
+        ),
+    ]
+
+
 def _runs(*command: str, within: float = 20.0) -> tuple[bool, str]:
     """Whether a command ran and succeeded, and the first line of what it said."""
     try:
@@ -174,6 +281,7 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
             ),
         )
     )
+    found.extend(await _ingest_left(pool))
     settings = await settings_of(pool)
     async with pool.connection() as connection:
         installation = await installation_of(connection)

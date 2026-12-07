@@ -314,3 +314,68 @@ async def test_what_no_model_was_given_is_said_by_component_and_why(
     assert "not analysed: discovery architecture:web, requested" in text
     reported = with_no_terminal(["ingest", "report", "--run", identity], shell, shop).printed
     assert "## Not analysed" in reported and "discovery architecture:web" in reported
+
+
+async def test_the_doctor_says_what_ingestion_left_and_what_moves_it(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """C-9: a call whose provider's end is not known, on another host, with D-43's
+    release; a reply written late; a discovery owed. Each is
+    reported with what moves it, and the doctor does nothing."""
+    from relay.cli import doctor
+
+    def said() -> dict[str, Any]:
+        return {each.what: each for each in found}
+
+    identity = await a_run(database, shell, shop)
+    found = await doctor._ingest_left(database)
+    assert all(each.ok for each in found), found
+    assert said()["owed discovery"].saw == "nothing asked for is owed"
+
+    await allowed(database, identity)
+    first = await calls.discover(
+        database, StandIn(replying(claim("adds"))), means, project="shop", run=identity
+    )
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET state = 'uncertain', owner = NULL, provider_ended_at = NULL, "
+            "process_host = 'gone-host', gives_up_at = clock_timestamp() - interval '1 minute'"
+        )
+        await connection.execute(
+            "INSERT INTO ingest_call_late_results (call_id, token, digest, reply) "
+            "VALUES (%s, %s, 'd', NULL)",
+            (uuid.UUID(first["call"]), uuid.uuid4()),
+        )
+        await connection.execute(
+            "UPDATE ingest_operations SET state = 'owed', why = 'it gave nothing usable'"
+        )
+    found = await doctor._ingest_left(database)
+    held = said()["ingest calls"]
+    assert not held.ok and first["call"] in held.saw and "on gone-host" in held.saw
+    assert f"relay ingest release {first['call']} --project shop" in held.do
+    assert "D-43" in held.do
+    late = said()["late results"]
+    assert late.ok and "1 reply(s) written after the call was lost" in late.saw
+    owed = said()["owed discovery"]
+    assert not owed.ok and "owed" in owed.saw and f"relay ingest resume {identity}" == owed.do
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_operations SET state = 'kept', attempt = %s",
+            (uuid.UUID(first["call"]),),
+        )
+    found = await doctor._ingest_left(database)
+    assert said()["owed discovery"].do == (
+        f"relay ingest discover --retry {first['call']} --project shop"
+    )
+    # Released, or ended where it was made, a call holds nothing up.
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingest_calls SET released_at = clock_timestamp()")
+    found = await doctor._ingest_left(database)
+    assert said()["ingest calls"].ok
+    # Abandoned, a run is owed nothing.
+    async with database.connection() as connection:
+        await connection.execute("UPDATE ingestion_runs SET abandoned_at = clock_timestamp()")
+        await connection.execute("UPDATE ingest_operations SET state = 'abandoned'")
+        await connection.execute("UPDATE ingest_calls SET released_at = NULL")
+    found = await doctor._ingest_left(database)
+    assert said()["owed discovery"].ok and said()["ingest calls"].ok

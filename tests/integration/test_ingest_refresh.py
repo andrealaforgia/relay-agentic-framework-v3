@@ -263,6 +263,12 @@ async def test_a_refresh_that_stopped_before_carrying_is_carried_once(
         ).fetchone()
     assert row is not None
     pinned = str(row["run_id"])
+    # The doctor reports it, with what carries it (C-9).
+    from relay.cli import doctor
+
+    left = {each.what: each for each in await doctor._ingest_left(handing.database)}
+    assert not left["refresh runs"].ok and pinned in left["refresh runs"].saw
+    assert left["refresh runs"].do == f"relay ingest refresh --resume {pinned}"
     with pytest.raises(runs.Refused, match="carry has not finished"):
         await theory.publish(handing.database, "shop", pinned)
     done = await refresh.finish_carry(handing.database, pinned)

@@ -715,13 +715,37 @@ relay ingest refresh --full                # reanalyse everything, even with not
 - **When the trunk moves,** `relay ingest readiness` and the Interpreter say what the accepted theory would hold stale at the trunk as observed, before any refresh. The Interpreter is told of each claim whether it is stale or in doubt and since which snapshot, which citations are history, and which review standing is of an earlier snapshot. A turn in `relay session` keeps the trunk it observed first. A changed path is named only where it may be given.
 - **`relay ingest .` on a project with an accepted theory** makes a fresh run, changes nothing of the theory, and says that `relay ingest refresh` brings it up to date (D-36).
 
+### When ingestion is interrupted
+
+```console
+relay ingest discover --stage behaviour --request-id REQUEST   # the same request, sent again
+relay ingest discover --retry CALL                             # one more attempt at what CALL attempted
+relay ingest release CALL                                      # you say a call's provider has ended
+relay ingest abandon RUN                                       # end a run that made no accepted theory
+relay ingest resume RUN                                        # finish publishing, then go on with what is owed
+```
+
+- **Each discovery you ask for is an operation of its run,** known by its stage and what it covers, for as long as the run lasts. Each call is an attempt at it. `discover` prints `request <id>`; sent again with `--request-id <id>`, it gives the same call's answer and makes no call. A plain `discover` that repeats one already done makes a new attempt.
+- **A reply may be kept without effect.** Where its call no longer had the right to record anything (its lease ran out before the reply was made durable, a refresh carried the run past it, or the run was abandoned), the reply is kept as the attempt's evidence and records nothing. Only `--retry CALL` makes another attempt at it, and only of the call that is that operation's current attempt; any other is refused, naming which is. A reply written by a command that had already lost its call is kept apart, once, and does nothing.
+- **A call whose host is gone holds its run up** (D-43). A run has at most one provider at a time, so until a call's provider is known to have ended, the run admits no other call. `relay ingest discover --finish`, on the host the call was made on, looks for it again. If that host is gone for good, `relay ingest release CALL`, with your passphrase, records that you say its provider has ended: it ends nothing and counts no cost as known, and only an uncertain call past its deadline can be released. The record keeps your word apart from an observed end.
+- **`relay ingest abandon RUN`** is an operator's command, refused for a run whose theory is accepted. Every operation of the run is abandoned, and no call is admitted for it, no reply applied to it and no theory of it accepted again. What it cost is still counted, and what it left is still recovered and cleaned up.
+- **`relay ingest resume RUN` goes on with what is owed.** Once the run is published, it continues the first discovery that was asked for and not done: one refused for want of allowance or a budget, or one whose last attempt gave nothing usable. A reply kept without effect is not continued: that is `--retry`'s.
+- **What no model was given is said.** `relay ingest status` and the run's report list, by component, the files left out of what any applied call was given and why (sensitive, too large, a limit), the parts of the checkout the run could not list, and the discoveries still owed.
+- **A command run in the sandbox has deadlines.** A reservation is admitted within ten minutes of being made, or it ends without being launched. Once admitted, its lease covers setting up, the command's own time limit and collecting what it left. A start that would come after the lease is not issued; the run ends as not launched, and cleanup is owed where its container may have been made. `relay ingest verify recover` settles one whose command is gone.
+
+`relay doctor` reports each of these, and does nothing about them: calls whose provider's end is not known, on another host or this one, with what looks for them or releases them; replies written after their call was lost; refresh runs left pinned before their carry, with `relay ingest refresh --resume RUN`; and discoveries owed, with `relay ingest resume RUN` or `relay ingest discover --retry CALL`.
+
+**Events.** In `relay ledger`, `ingest.requested` is a run first recorded, and `ingest.failed` a run abandoned, which is the only thing that emits it. `ingest.inventory_completed` is the inventory completed (section 9 of the specification calls it `ingest.inventory.completed`). `ingest.completed` is the run's files published. `ingest.theory.published` is a theory accepted as the project's, and `ingest.theory.not_accepted` one that was not. `ingest.readiness.assessed`, as a theory is accepted, carries its identity and the digest of its assessment, not the assessment. `ingest.call_released` is your release of a call. `relay ingest forget` emits `ingest.forgotten`, and `ingest.claims_availability_changed` where claims cited what it removed, and nothing more.
+
 Exit codes add `3`, something of yours to decide is missing, and `6`, the allowance or a budget is used up.
 
 | Command | What it does |
 | --- | --- |
 | `relay ingest status [--run RUN]` | How a run stands: its inventory; the theory accepted now and what this run published; readiness by component as assessed, and that it no longer applies where status saw the trunk move or its handoff check is out of time or no longer the latest; what holds it up, of this run; each command's baseline, as the run's executions stand now; publishing, where the run has what no publication of it was built from; spend, observed, estimated and unknown apart; and the one command that comes next, naming the run where it is of one |
 | `relay ingest report [--run RUN]` | A run's report, from Relay's store, wherever the checkout is now |
-| `relay ingest resume RUN` | Finish publishing an interrupted run. Refuses if the checkout has moved to another commit |
+| `relay ingest resume RUN` | Finish publishing an interrupted run, then go on with the first discovery still owed. Refuses if the checkout has moved to another commit |
+| `relay ingest abandon RUN` | End a run that made no accepted theory: nothing more is admitted, applied or accepted of it |
+| `relay ingest release CALL` | Record that you say the provider of a call whose host is gone has ended, so that its run may go on |
 | `relay ingest forget RUN` | Remove the uncommitted file contents a run kept |
 | `relay ingest claims [--run RUN] [--status S] [--disputed]` | The claims of a run |
 | `relay ingest claims show CLAIM` | One claim, with what it is related to |
@@ -729,6 +753,7 @@ Exit codes add `3`, something of yours to decide is missing, and `6`, the allowa
 | `relay ingest proposals [--run RUN]` | Each proposal handed in, and what was refused |
 | `relay ingest architecture [--run RUN]` | The recorded architecture, by directory, and what was not covered |
 | `relay ingest discover --stage behaviour` | One call to a model about behaviour |
+| `relay ingest discover [--request-id REQUEST \| --retry CALL]` | The same request again, making no call; or another attempt at what a kept call attempted |
 | `relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]` | The recorded behaviours, part by part, and what was looked at for each component |
 | `relay ingest verify [propose \| export \| allow \| disallow \| run \| show \| recover]` | Propose, grant, run and read a command of the project's, in the sandbox |
 | `relay ingest review [round \| retry \| respond \| escalate]`, `relay ingest reviews` | A counterpart's review of claims, in rounds |
