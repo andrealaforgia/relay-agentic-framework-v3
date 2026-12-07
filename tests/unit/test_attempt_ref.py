@@ -3,7 +3,15 @@ behaviour and a whole number, so a caller cannot steer it to another ref."""
 
 import pytest
 
+from relay.git import checkout
 from relay.git.checkout import CheckoutFailed, attempt_ref
+
+
+@pytest.fixture(autouse=True)
+def one_installation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process that has not said which installation it serves, whatever an earlier
+    test in this process assembled: the name is the process's, and this is the default."""
+    monkeypatch.setattr(checkout, "_ATTEMPTS_OF", "")
 
 
 def test_an_attempt_has_its_own_ref() -> None:

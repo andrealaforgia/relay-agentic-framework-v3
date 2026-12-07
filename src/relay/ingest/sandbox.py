@@ -593,6 +593,15 @@ def settled_captures(
 Hold = Callable[[str], Awaitable[None]]
 
 
+# The bounds a verification's deadlines are made of, in seconds (I-10, C-6). Staging:
+# from reservation to admission. Setting up: creating both containers, inspecting
+# them and starting the timer. Collecting: inspecting how it ended once the attachment
+# is over, after its 30 seconds' grace.
+STAGING_BOUND = 600
+SETUP_BOUND = 120
+COLLECTING_BOUND = 60
+
+
 def _key(execution: uuid.UUID) -> str:
     return f"relay ingest verification {execution}"
 
@@ -776,12 +785,13 @@ async def execute(
                 "INSERT INTO ingest_verifications (execution_id, run_id, project_id, proposal_id, "
                 "grant_revision, state, owner_token, owner_host, owner_pid, owner_started, "
                 "engine_id, workspace, timer_container, subject_container, image, "
-                "timeout_seconds, export_identity, argv, directory) VALUES "
-                "(%s, %s, %s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "timeout_seconds, export_identity, argv, directory, reserved_until) VALUES "
+                "(%s, %s, %s, %s, %s, 'staging', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "clock_timestamp() + make_interval(secs => %s))",
                 (execution, found["run_id"], project, found["proposal_id"], grant["revision"],
                  token, owner.host, owner.pid, owner.started, engine_id, str(into), timer_name,
                  subject_name, image, grant["timeout_seconds"], export.identity,
-                 Jsonb(found["argv"]), found["directory"]),
+                 Jsonb(found["argv"]), found["directory"], STAGING_BOUND),
             )  # fmt: skip
             if reserved is not None:
                 await reserved(connection, execution)
@@ -871,13 +881,19 @@ async def execute(
                     and now["revision"] == grant["revision"]
                     and now["used"] < now["uses"]
                 )
+                late = False
                 if admitted:
+                    # Past its reservation's deadline it is not admitted, and takes no use
+                    # of the grant: recovery may already have concluded it (C-6).
                     taken = await connection.execute(
-                        "UPDATE ingest_verifications SET state = 'admitted' WHERE execution_id = %s "
-                        "AND owner_token = %s AND state = 'staged'",
-                        (execution, token),
+                        "UPDATE ingest_verifications SET state = 'admitted', lease_until = "
+                        "clock_timestamp() + make_interval(secs => %s) WHERE execution_id = %s "
+                        "AND owner_token = %s AND state = 'staged' "
+                        "AND clock_timestamp() <= reserved_until",
+                        (SETUP_BOUND + seconds + 30 + COLLECTING_BOUND, execution, token),
                     )
                     admitted = bool(taken.rowcount)
+                    late = not admitted
                 if admitted:
                     await connection.execute(
                         "UPDATE ingest_verify_grants SET used = used + 1 WHERE proposal_id = %s "
@@ -893,6 +909,11 @@ async def execute(
                                  "export": export.identity, "timeout_seconds": seconds,
                                  "network": "none"},
                     )  # fmt: skip
+            if late:
+                return await not_launched(
+                    "its reservation ran out before it could be admitted: no use of its grant "
+                    "was taken"
+                )
             if not admitted:
                 return await not_launched(
                     "its grant was withdrawn, ran out or was used before it could be admitted"
@@ -927,7 +948,21 @@ async def execute(
                 return await shown(pool, str(execution))
             await at("created")
             # 6. The timer first: from here the subject has at most `seconds`, and the
-            # engine starts nothing into a timer that has ended.
+            # engine starts nothing into a timer that has ended. An owner whose lease has
+            # ended issues no start (C-6).
+            async with pool.connection() as connection:
+                leased = await (
+                    await connection.execute(
+                        "SELECT clock_timestamp() <= lease_until AS within FROM ingest_verifications "
+                        "WHERE execution_id = %s AND owner_token = %s AND state = 'created'",
+                        (execution, token),
+                    )
+                ).fetchone()
+            if leased is None or not leased["within"]:
+                return await not_launched(
+                    "its lease ran out before it was started: no start was issued, and the use "
+                    "of its grant it was admitted with is kept"
+                )
             if (problem := await engine.start(timer_name)) is not None:
                 return await not_launched(f"the timer could not be started: {problem}")
             await at("timer_started")
@@ -983,7 +1018,12 @@ async def recover(
     async with pool.connection() as connection:
         rows = await (
             await connection.execute(
-                "SELECT * FROM ingest_verifications WHERE project_id = %s AND state <> 'ended' "
+                # Past its deadline: its reservation's, before admission; its owner's
+                # lease, after (C-6).
+                "SELECT *, CASE WHEN state IN ('staging', 'staged') "
+                "THEN clock_timestamp() > reserved_until "
+                "ELSE clock_timestamp() > lease_until END AS expired "
+                "FROM ingest_verifications WHERE project_id = %s AND state <> 'ended' "
                 "AND (%s::uuid IS NULL OR run_id = %s) ORDER BY reserved_at",
                 (project, run, run),
             )
@@ -1004,6 +1044,25 @@ async def recover(
         if row["owner_token"] is None and row["owner_host"] == HOST:
             # Its caller let go of it, having been unable to ask the engine how it
             # ended: there is no owner to wait for (I-5-B2.1).
+            gone = True
+        if row["expired"] and not await _held(pool, identity):
+            if row["state"] in ("staging", "staged"):
+                # Its reservation ran out before it was admitted: fenced, and the run is
+                # free for a new one. No use of its grant was taken. What it staged is
+                # removed here, or owed to its host (C-6).
+                if await _end(
+                    pool, identity, None, ended_as="not launched",
+                    reason="its reservation ran out before it was admitted: no use of its "
+                    "grant was taken", secrets=secrets,
+                ):  # fmt: skip
+                    done["settled"].append(str(identity))
+                    if row["owner_host"] != HOST or not await _tidy(
+                        pool, engine, dict(row), identity
+                    ):
+                        done["owed"].append(str(identity))
+                continue
+            # Its owner's lease ended: whatever it is doing, it can settle nothing now,
+            # and what the engine holds is asked, as of an owner that is gone.
             gone = True
         if await _held(pool, identity) or gone is False:
             # Its owner is there, or may still act though it has lost its session.

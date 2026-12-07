@@ -1120,3 +1120,95 @@ def test_what_the_last_review_found_in_times_and_reports() -> None:
         "differ",
         "inconsistent",
     )
+
+
+async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: World) -> None:
+    """I-10, C-6: a reservation that runs out before admission takes no use of its grant,
+    and recovery frees the run of it whoever owned it; an owner whose lease ran out
+    issues no start, and keeps the use; a start issued, then expiry on another host, is
+    settled from the engine."""
+    command = await world.proposed(["python", "-c", "import time; time.sleep(3); print('ran')"])
+    await world.granted(command, uses=5)
+
+    async def used() -> int:
+        async with world.database.connection() as connection:
+            grant = await verify.grant_of(connection, command["proposal_id"])
+        assert grant is not None
+        return int(grant["used"])
+
+    async def past(column: str) -> None:
+        async with world.database.connection() as connection:
+            await connection.execute(
+                f"UPDATE ingest_verifications SET {column} = clock_timestamp() - interval '1 second' "
+                "WHERE state <> 'ended'"
+            )
+
+    # Its owner is there, and finds its reservation has run out.
+    async def staged_late(point: str) -> None:
+        if point == "staged":
+            await past("reserved_until")
+
+    late = await world.run(command, hold=staged_late)
+    assert late["outcome"] == "did not start" and "reservation ran out" in late["reason"], late
+    assert await used() == 0
+
+    # Its owner was lost, on another host: recovery fences it and frees the run.
+    with pytest.raises(Killed):
+        await world.run(command, hold=dying_at("staging"))
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_verifications SET owner_host = 'another-host' WHERE state <> 'ended'"
+        )
+    before = await sandbox.recover(world.database, world.engine, "shop")
+    assert (before["settled"], len(before["owed"])) == ([], 1)  # within its deadline
+    await past("reserved_until")
+    freed = await sandbox.recover(world.database, world.engine, "shop")
+    assert len(freed["settled"]) == 1 and freed["owed"] == freed["settled"]
+    fenced = await sandbox.shown(world.database, freed["settled"][0])
+    assert fenced["outcome"] == "did not start" and "no use of its grant" in fenced["reason"]
+    assert await used() == 0
+
+    # Admitted, then held past its lease before the start: no start is issued.
+    starts: list[str] = []
+
+    class Counting(sandbox.Engine):
+        async def start(self, name: str) -> str | None:
+            starts.append(name)
+            return await super().start(name)
+
+    world.engine = Counting()
+
+    async def created_late(point: str) -> None:
+        if point == "created":
+            await past("lease_until")
+
+    unstarted = await world.run(command, hold=created_late)
+    assert unstarted["outcome"] == "did not start" and "no start was issued" in unstarted["reason"]
+    assert starts == [] and await used() == 1
+
+    # Started, its owner lost on another host, and its lease over: concluded from the
+    # engine, once the command has ended, and not before.
+    class DiesAttached(sandbox.Engine):
+        async def attach(self, name: str, wait: float) -> sandbox.Attached:
+            assert (await self.start(name)) is None
+            raise Killed
+
+    world.engine = DiesAttached()
+    with pytest.raises(Killed):
+        await world.run(command)
+    world.engine = sandbox.Engine()
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_verifications SET owner_host = 'another-host' WHERE state <> 'ended'"
+        )
+    # Within its lease, from here, nothing is concluded.
+    assert (await sandbox.recover(world.database, world.engine, "shop"))["settled"] == []
+    await past("lease_until")
+    started = asyncio.get_running_loop().time()
+    while not (settled := await sandbox.recover(world.database, world.engine, "shop"))["settled"]:
+        assert asyncio.get_running_loop().time() - started < 30, settled
+        await asyncio.sleep(0.5)
+    ended = await sandbox.shown(world.database, settled["settled"][0])
+    assert (ended["ended"], ended["exit_code"]) == ("exited", 0), ended
+    assert await used() == 2
+    assert (await world.run(command))["outcome"] == "passed"
