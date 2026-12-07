@@ -17,9 +17,50 @@ class Missing(Exception):
     """Something asked for is not there: said with what is."""
 
 
-def mask(facts: Any) -> Any:
-    """Everything shown, masked of what Relay knows to be secret (D-39)."""
-    return redact(facts, known_secrets(os.environ))
+SENSITIVE_NAME = "[a path the sensitive-file rules withhold]"
+
+
+def mask(facts: Any, names: tuple[str, ...] = ()) -> Any:
+    """Everything shown, masked of what Relay knows to be secret (D-39), and of the names
+    of files the sensitive-file rules withhold, wherever they are written (I-9-B1.8)."""
+    masked = redact(facts, known_secrets(os.environ))
+    if not names:
+        return masked
+    longest_first = sorted(set(names), key=len, reverse=True)
+
+    def unnamed(value: Any) -> Any:
+        if isinstance(value, str):
+            for name in longest_first:
+                value = value.replace(name, SENSITIVE_NAME)
+            return value
+        if isinstance(value, dict):
+            return {unnamed(key): unnamed(each) for key, each in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [unnamed(each) for each in value]
+        return value
+
+    return unnamed(masked)
+
+
+async def sensitive_names(connection: Any, project: str) -> tuple[str, ...]:
+    """The paths any run of the project found matching the sensitive-file rules."""
+    rows = await _rows(
+        connection,
+        "SELECT DISTINCT i.path FROM ingest_inventory i JOIN ingestion_runs r USING (run_id) "
+        "WHERE r.project_id = %s AND i.reason LIKE '%%sensitive-file rules%%'",
+        project,
+    )
+    return tuple(each["path"] for each in rows)
+
+
+def component_of(chosen: dict[str, Any], component: str | None) -> None:
+    """A component asked for, on any page: one the publication has (I-9-B1.8)."""
+    content = (chosen["theory"] or {}).get("content") or {}
+    if component is None or "readiness" not in content:
+        return
+    have = [each["component"] for each in content["readiness"]["components"]]
+    if component not in have:
+        raise Missing(f"this version has no component {component}; it has: {', '.join(have)}")
 
 
 def command(*words: str, project: str) -> str:
@@ -233,8 +274,11 @@ async def overview(
         "state": theory["state"], "reasons": theory["reasons"], "made_at": theory["made_at"],
         "is_accepted": chosen["accepted"] == str(theory["theory_id"]),
     }  # fmt: skip
-    if content is None:
-        # A failed candidate keeps why and nothing else.
+    if content is None or "readiness" not in content:
+        # A failed candidate keeps why and nothing else (I-9-B1.7).
+        said["theory"]["withheld"] = (content or {}).get(
+            "withheld", "this candidate's content is not kept"
+        )
         return said
     components = [
         each for each in content["readiness"]["components"]
@@ -304,8 +348,11 @@ async def claim(
     )
     provenance = await _rows(
         connection,
-        "SELECT c.origin_call::text AS call, k.provider, k.model, k.stage, c.run_id::text AS run "
-        "FROM ingest_claims c LEFT JOIN ingest_calls k ON k.call_id = c.origin_call "
+        # A discovered claim's call is on its proposal; a refresh's, on the claim (I-9-B1.12).
+        "SELECT coalesce(c.origin_call, p.origin_call)::text AS call, k.provider, k.model, "
+        "k.stage, c.run_id::text AS run FROM ingest_claims c "
+        "LEFT JOIN ingest_proposals p USING (proposal_id) "
+        "LEFT JOIN ingest_calls k ON k.call_id = coalesce(c.origin_call, p.origin_call) "
         "WHERE c.claim_id::text = %s",
         identity,
     )
@@ -349,9 +396,15 @@ async def claim(
         "verification_note": "this says what the command did; it does not establish which "
         "behaviour it exercised",
         "commands": {
+            # Of the occurrence this page shows: its run, and its version where it has
+            # one, so the receipt names what was selected (I-9-B1.13).
             "challenge": command("relay", "challenge", identity, "--because", "WHY", "--cite",
                                  "PATH:FIRST-LAST", "--investigate", "WHAT",
-                                 "--settled-by", "WHAT", project=project),
+                                 "--settled-by", "WHAT", "--run", str(content["run"]),
+                                 *(("--version", str(chosen["theory"]["version"]))
+                                   if chosen["theory"].get("state") == "accepted"
+                                   and chosen["theory"].get("version") else ()),
+                                 project=project),
             "review": command("relay", "ingest", "review", "--claim", identity, project=project),
         },
     }  # fmt: skip
@@ -371,10 +424,26 @@ def verification_of(chosen: dict[str, Any], component: str | None) -> list[dict[
     content = (chosen["theory"] or {}).get("content")
     if content is None:
         return []
-    return [
-        each for each in content.get("verification", [])
-        if component is None or inside(each.get("directory") or ".", component)
-    ]  # fmt: skip
+    from relay.ingest import readiness
+
+    said = []
+    for each in content.get("verification", []):
+        if component is not None and not inside(each.get("directory") or ".", component):
+            continue
+        # As published: each execution's identity and outcome, and the command's history
+        # as a baseline worked out from them (I-9-B1.12). Captured output is never shown.
+        said.append({
+            "command": each["command"], "argv": shlex.join(each.get("argv") or []),
+            "directory": each.get("directory") or ".",
+            "history": readiness.history_of(each),
+            "across_executions": each.get("across_executions"),
+            "executions": [
+                {"execution": run["execution"], "state": run["state"], "outcome": run["outcome"],
+                 "ended": run["ended"], "exit_code": run["exit_code"]}
+                for run in each.get("executions", [])
+            ],
+        })  # fmt: skip
+    return said
 
 
 def questions_of(chosen: dict[str, Any], project: str) -> list[dict[str, Any]]:

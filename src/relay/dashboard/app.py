@@ -184,23 +184,29 @@ def create(
         read in one transaction, masked whole before it is rendered (D-39)."""
         query = request.query_params
         component = query.get("component") or None
+        names: tuple[str, ...] = ()
         try:
             async with reading() as connection:
+                names = await understanding.sensitive_names(connection, project_id)
                 chosen = await understanding.selected(
                     connection, project_id, query.get("version"), query.get("publication")
                 )
+                understanding.component_of(chosen, component)
                 facts = await build(connection, chosen, component)
         except understanding.Missing as missing_what:
-            text = understanding.mask(f"relay dashboard: {missing_what}\n")
+            text = understanding.mask(f"relay dashboard: {missing_what}\n", names)
             return PlainTextResponse(text, 404)
         selection = {
             name: value for name, value in
             (("version", query.get("version")), ("publication", query.get("publication")),
              ("component", component)) if value
         }  # fmt: skip
+        # The selection is shown too, in the page and in its links: masked like the rest.
         return page(
-            request, name, facts=understanding.mask(facts), chosen=understanding.mask(chosen),
-            component=component, keep=urlencode(selection),
+            request, name, facts=understanding.mask(facts, names),
+            chosen=understanding.mask(chosen, names),
+            component=understanding.mask(component, names),
+            keep=urlencode(understanding.mask(selection, names)),
         )  # fmt: skip
 
     async def understanding_overview(request: Request) -> Response:

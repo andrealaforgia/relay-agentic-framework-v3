@@ -91,9 +91,32 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
         )
     asked = status()
     assert asked["blockers"]["questions_open"] == 1
-    assert asked["next"] == "relay ingest questions --project shop"
+    assert asked["next"] == f"relay ingest questions --run {mine.identity} --project shop"
     async with database.connection() as connection:
         await connection.execute("DELETE FROM ingest_questions WHERE run_id = %s", (mine.identity,))
+
+    # A later publication of the run fails: it keeps only why. Status says so, and the
+    # assessment it shows is the one kept; the page of the failure says what it withheld.
+    failed = uuid.uuid7()
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_theories (theory_id, project_id, run_id, state, input_identity, "
+            "content, reasons) VALUES (%s, 'shop', %s, 'failed', 'x', %s, %s)",
+            (failed, mine.identity,
+             json.dumps({"schema": "relay.theory/3", "project": "shop", "run": mine.identity,
+                         "withheld": "this candidate failed validation, and its content is not kept"}),
+             json.dumps([["VALIDATION", "it did not validate"]])),
+        )  # fmt: skip
+    failing = status()
+    assert failing["theory"]["of_this_run"]["state"] == "failed"
+    assert failing["readiness"]["of_version"] == 1
+    assert failing["readiness"]["latest_publication_failed"] is True
+    async with browser(database) as reader:
+        page = await reader.get(f"/understanding?publication={failed}")
+        assert page.status_code == 200, page.text
+        assert "failed validation, and its content is not kept" in page.text
+    async with database.connection() as connection:
+        await connection.execute("DELETE FROM ingest_theories WHERE theory_id = %s", (failed,))
 
     # The trunk moves on: a refresh is what comes next.
     (root / "NEWS.md").write_text("news\n")
@@ -103,6 +126,9 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
     moved = status()
     assert moved["trunk"]["behind"] is True
     assert moved["next"] == "relay ingest refresh --project shop"
+    assert moved["readiness"]["applies_now"].startswith(
+        f"no: the trunk is at {moved['trunk']['head']}"
+    )
     assert "the trunk has moved to" in with_no_terminal(["ingest", "status"], shell, root).printed
 
 
@@ -172,14 +198,23 @@ async def test_the_understanding_pages_show_a_version_and_where_its_evidence_is(
         assert "net * 1.2" not in page.text and "def vat" not in page.text
         assert "does not establish which behaviour it exercised" in page.text
         assert "relay challenge" in page.text and "--project shop" in page.text
+        # Of the occurrence shown: its run and version (I-9-B1.13).
+        assert f"--run {mine.identity} --version 1" in page.text
         # A version that is not there, or a component the version does not have.
         unknown = await reader.get("/understanding?version=9")
         assert unknown.status_code == 404 and "there are: 1" in unknown.text
         assert (await reader.get("/understanding?component=nowhere")).status_code == 404
+        # Every section, not only the overview, refuses a component the version has not,
+        # and echoes nothing of it into its links (I-9-B1.8).
+        for name in ("claims", "behaviours", "verification"):
+            refused = await reader.get(f"/understanding/{name}?version=1&component=nowhere")
+            assert refused.status_code == 404, name
         assert (await reader.get("/understanding/claim/nothing")).status_code == 404
         for name in ("behaviours", "verification", "questions", "runs"):
             shown = await reader.get(f"/understanding/{name}?version=1")
             assert shown.status_code == 200, name
+        # A behaviour's parts in their published words (I-9-B1.12).
+        assert "VAT is added." in (await reader.get("/understanding/behaviours?version=1")).text
         runs_page = await reader.get("/understanding/runs")
         assert (
             mine.identity in runs_page.text and "never of the codebase understood" in runs_page.text
@@ -191,6 +226,44 @@ async def test_the_understanding_pages_show_a_version_and_where_its_evidence_is(
         echoed = await reader.get("/understanding?version=a-distinctive-secret-0123456789")
         assert echoed.status_code == 404
         assert "a-distinctive-secret-0123456789" not in echoed.text
+
+
+def test_verification_is_shown_by_execution_with_its_outcome() -> None:
+    """I-9-B1.12: each execution's identity and outcome, and the history they make."""
+    from relay.dashboard.understanding import verification_of
+
+    def ran(identity: str) -> dict[str, Any]:
+        return {"execution": identity, "state": "ended", "outcome": "passed", "ended": "exited",
+                "exit_code": 0, "export": "e", "image": "i", "timeout_seconds": 60,
+                "enforced_policy": {"image": "i"}, "runner_report": {"counts": {"passed": 1}},
+                "proposal": "c1",
+                "stdout": {"capture": "complete", "text": "SECRET OUTPUT"},
+                "stderr": {"capture": "complete"}}  # fmt: skip
+
+    content = {"verification": [{
+        "command": "c1", "argv": ["pytest", "-q", "it's"], "directory": "billing",
+        "executions": [ran("x1"), ran("x2")], "across_executions": "consistent",
+    }]}  # fmt: skip
+    [shown] = verification_of({"theory": {"content": content}}, "billing")
+    assert shown["argv"] == "pytest -q 'it'\"'\"'s'"
+    assert [each["execution"] for each in shown["executions"]] == ["x1", "x2"]
+    assert (
+        shown["executions"][0]["outcome"] == "passed" and shown["executions"][0]["exit_code"] == 0
+    )
+    assert shown["history"]["history"] in ("reproducible", "inconsistent")
+    assert "SECRET OUTPUT" not in json.dumps(shown)
+    assert verification_of({"theory": {"content": content}}, "web") == []
+
+
+def test_a_name_the_sensitive_file_rules_withhold_is_masked_wherever_it_is_written() -> None:
+    """I-9-B1.8: in a rationale, a key, a list; the longer name first."""
+    from relay.dashboard.understanding import SENSITIVE_NAME, mask
+
+    names = ("deploy/prod.pem", "deploy/prod.pem.bak")
+    shown = mask({"why": "read deploy/prod.pem.bak and deploy/prod.pem",
+                  "deploy/prod.pem": ["deploy/prod.pem"]}, names)  # fmt: skip
+    assert "prod.pem" not in json.dumps(shown)
+    assert shown["why"] == f"read {SENSITIVE_NAME} and {SENSITIVE_NAME}"
 
 
 def test_a_command_to_paste_quotes_what_it_names() -> None:

@@ -342,7 +342,8 @@ async def record(
             "more than one claim of this reply addresses it" if addressing[old] > 1
             else "the claim it addresses is not one of this run" if target is None
             else "the claim it addresses is current: there is nothing to resolve"
-            if target["lifecycle"] != "stale" and not target["impact"]
+            # A claim the Product Owner rejected is given to be replaced (I-9-B1.9).
+            if target["lifecycle"] != "stale" and not target["impact"] and not target.get("rejected")
             else "the claim it addresses was already superseded"
             if (target["impact"] or {}).get("state") == "superseded"
             else "the claim it addresses is outside the call's scope" if not _inside(target["scope"], scopes, run)

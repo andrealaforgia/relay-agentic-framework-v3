@@ -132,31 +132,57 @@ async def cited(
 
 
 async def occurrence(
-    connection: Connection, project: str, claim: str, run: str | None
-) -> dict[str, Any]:
-    """The claim challenged: of `run`, or of the accepted theory's run, with the version
-    selected where it is the accepted theory's."""
+    connection: Connection, project: str, claim: str, run: str | None,
+    version: int | None = None,
+) -> dict[str, Any]:  # fmt: skip
+    """The claim challenged: of `run`, of the publication `version` (as a page selected
+    it), or of the accepted theory's run, with the version selected where there is one.
+    A version names its own run, and must show the claim (I-9-B1.13)."""
     accepted = await _rows(
         connection,
         "SELECT t.run_id, t.version FROM ingest_accepted_theory a JOIN ingest_theories t "
         "USING (theory_id) WHERE a.project_id = %s",
         project,
     )
-    if run is None and not accepted:
+    selected = None
+    if version is not None:
+        published = await _rows(
+            connection,
+            "SELECT run_id, version, content FROM ingest_theories WHERE project_id = %s "
+            "AND version = %s AND state = 'accepted'",
+            project,
+            version,
+        )
+        if not published:
+            raise Refused(f"{project} has no theory version {version}")
+        selected = published[0]
+        if run is not None and run.lower() != str(selected["run_id"]):
+            raise Refused(f"theory version {version} is of run {selected['run_id']}, not {run}")
+        if claim.lower() not in {each["claim"] for each in selected["content"]["claims"]}:
+            raise Refused(f"theory version {version} has no claim {claim}")
+    if run is None and selected is None and not accepted:
         raise Refused(f"no theory of {project} is accepted: name the run with --run")
-    of_run = run.lower() if run is not None else str(accepted[0]["run_id"])
+    of_run = (
+        str(selected["run_id"]) if selected is not None
+        else run.lower() if run is not None else str(accepted[0]["run_id"])
+    )  # fmt: skip
     rows = await _rows(
         connection,
-        "SELECT c.claim_id, c.run_id, c.lifecycle, c.statement, r.project_id FROM ingest_claims c "
-        "JOIN ingestion_runs r USING (run_id) WHERE c.claim_id::text = %s AND c.run_id::text = %s",
+        "SELECT c.claim_id, c.run_id, c.lifecycle, c.impact, c.statement, r.project_id "
+        "FROM ingest_claims c JOIN ingestion_runs r USING (run_id) "
+        "WHERE c.claim_id::text = %s AND c.run_id::text = %s",
         claim.lower(),
         of_run,
     )
     if not rows or rows[0]["project_id"] != project:
         raise Refused(f"run {of_run} of {project} has no claim {claim}")
-    if rows[0]["lifecycle"] == "superseded":
+    # A refresh records supersession as stale, of impact `superseded` (I-9-B1.13).
+    if (rows[0]["impact"] or {}).get("state") == "superseded":
         raise Refused(f"claim {claim} is superseded: challenge the claim that superseded it")
-    version = accepted[0]["version"] if accepted and str(accepted[0]["run_id"]) == of_run else None
+    if selected is None:
+        version = (
+            accepted[0]["version"] if accepted and str(accepted[0]["run_id"]) == of_run else None
+        )
     return {**rows[0], "version": version}
 
 
@@ -166,7 +192,7 @@ async def make(
     """Record a challenge, as it was shown. The caller holds the project's ingest lock."""
     from relay.ingest import runs
 
-    found = await occurrence(connection, project, said["claim"], said["run"])
+    found = await occurrence(connection, project, said["claim"], said["run"], said.get("version"))
     run = await runs.read_in(connection, str(found["run_id"]))
     assert run is not None
     counterevidence = await cited(connection, run, said["cites"])
@@ -311,9 +337,19 @@ async def investigate(
         raise Refused(f"challenge {challenge} is {row['state']}: there is nothing to investigate")
     if now["state"] == "answered":
         raise Refused(f"challenge {challenge} has been answered by the review bound to it")
-    wanted = provider or row["provider"]
+    # Whom the Product Owner's words go to is the Product Owner's to say, with the
+    # passphrase, when they challenge: not anyone's who runs this (I-9-B1.5).
+    wanted = row["provider"]
     if wanted is None:
-        raise Refused("name the counterpart with --provider codex or --provider claude")
+        raise Refused(
+            f"challenge {challenge} names no counterpart: the Product Owner names one when "
+            "they challenge, with --provider"
+        )
+    if provider is not None and provider != wanted:
+        raise Refused(
+            f"challenge {challenge} is to be put to {wanted}, as the Product Owner said: "
+            f"not to {provider}"
+        )
     if row["review_id"] is not None:
         if now["state"] == "not reviewed":
             raise Refused(f"the review bound to challenge {challenge} ended: {now['why']}")
@@ -355,14 +391,20 @@ async def investigate(
     async def bind(connection: Connection, review: uuid.UUID) -> None:
         bound = await _rows(
             connection,
+            # Still open, at the revision this was prepared from: a resolution made
+            # meanwhile ends it here, before anything is sent (I-9-B1.5).
             "UPDATE ingest_challenges SET review_id = %s, investigation = %s WHERE "
-            "challenge_id = %s AND review_id IS NULL RETURNING challenge_id",
+            "challenge_id = %s AND review_id IS NULL AND state = 'open' AND revision = %s "
+            "RETURNING challenge_id",
             review,
             Jsonb({"state": "bound"}),
             row["challenge_id"],
+            row["revision"],
         )
         if not bound:
-            raise Refused(f"challenge {challenge} was put to a review meanwhile: nothing was sent")
+            raise Refused(
+                f"challenge {challenge} was resolved or put to a review meanwhile: nothing was sent"
+            )
 
     try:
         made = await reviews.start(

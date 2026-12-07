@@ -5,6 +5,7 @@ own session server as a real one would. No real Claude call is made here (D-20).
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,14 @@ async def published(
         claim("adds", CODE, [1, 2], statement="VAT is added at 20 per cent."),
         claim("app", "web/app.ts", [1, 1], scope="web", statement="The web app is one constant."),
     )
+    # The billing claim cites a web file as well, as a person might have (I-9-B1.4).
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale, "
+            "checked_at) SELECT %s, evidence_id, 'supports', 'cited', clock_timestamp() "
+            "FROM ingest_evidence WHERE run_id = %s AND path = 'web/app.ts'",
+            (uuid.UUID(made["adds"]), uuid.UUID(world.identity)),
+        )
     first = await theory.publish(database, "shop", world.identity)
     assert first["state"] == "accepted", first
     return world, made
@@ -71,6 +80,9 @@ async def test_an_explanation_reads_its_scope_uses_one_tool_and_is_checked(
             await server.call("understanding", {"component": "web"})
         page = await server.call("understanding", {"component": "billing", "section": "claims"})
         seen["page"] = page
+        assert "web/app.ts" not in json.dumps(page), page
+        [adds] = [each for each in page["records"] if each.get("claim") == made["adds"]]
+        assert adds["citations_outside_the_scope"] == 1
         text = reply(
             ("VAT is added at 20 per cent.", [made["adds"]]),
             (f"The web app is a constant {SECRET}.", [made["app"]]),
@@ -105,11 +117,25 @@ async def test_an_explanation_reads_its_scope_uses_one_tool_and_is_checked(
     async with database.connection() as connection:
         accepted = await theory.accepted_of(connection, "shop")
     assert accepted is not None and accepted["version"] == 1
-    # Narrowed afterwards, what it drew on is withheld when shown again.
+    # What it drew on is kept, and decides whether it may be shown again (I-9-B1.3): of
+    # committed source only, it is shown under a committed-only approval; one that drew
+    # on uncommitted source is not.
+    assert kept["drew_on_uncommitted_source"] is False
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_explanations SET result = result || "
+            "'{\"drew_on_uncommitted_source\": true}' WHERE explanation_id = %s",
+            (uuid.UUID(done["explanation"]),),
+        )
+    [narrowed] = await explain.history(database, "shop", done["explanation"])
+    assert narrowed["result"] == explain.WITHHELD and "answer" not in narrowed
+    assert "question" not in narrowed and "components" not in narrowed
+    # Withdrawn, nothing of it is shown but that it was made.
     async with database.connection() as connection, connection.transaction():
         await approvals.disallow(connection, "shop", "claude", "product-owner")
     [withheld] = await explain.history(database, "shop", done["explanation"])
     assert withheld["result"] == explain.WITHHELD and "answer" not in withheld
+    assert "How is VAT added?" not in json.dumps(withheld)
     del world
 
 
@@ -128,6 +154,21 @@ async def test_an_explanation_not_in_the_form_asked_for_is_unchecked_masked_and_
     assert SECRET not in json.dumps(done)
     assert done["unchecked"]["bytes_not_shown"] > 0
     assert len(done["unchecked"]["text"].encode()) <= explain.LARGEST
+
+    # A known value across the cut is masked whole: masked first, then cut (I-9-B1.2).
+    across = "x" * (explain.LARGEST - 12) + SECRET + "y" * 100
+    cut = explain.bounded(across, (SECRET,))
+    assert SECRET[:10] not in cut["text"] and len(cut["text"].encode()) <= explain.LARGEST
+
+    # In the form asked for: a name that is not an identity is kept as none; and an
+    # answer that the labels would make larger than the bound is unchecked.
+    named = explain.checked(reply((f"It is {SECRET}.", [SECRET, "web/app.ts"])), set(), (SECRET,))
+    assert named[0] == "checked" and SECRET not in json.dumps(named)
+    assert {each["claim"] for each in named[1]["answer"][0]["claims"]} == {"[not a claim identity]"}
+    many = reply(*[("s", [str(uuid.uuid4()) for _ in range(40)]) for _ in range(40)])
+    assert len(many.encode()) <= explain.LARGEST
+    grown = explain.checked(many, set(), ())
+    assert grown[0] == "unchecked" and "too large once checked" in grown[1]["note"]
 
     async def lost(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
         return None, "uncertain", "the call was ended"
@@ -150,6 +191,10 @@ async def test_an_explanation_is_refused_before_any_call_without_a_theory_scope_
     await published(database, shell, shop, means)
     with pytest.raises(explain.ExplainRefused, match="no component nowhere"):
         await explain.ask(database, "shop", "Why?", ["nowhere"], never)
+    # `deploy` holds only a file whose name is sensitive: it is not named to Claude, in a
+    # briefing or anywhere else (I-9-B1.4).
+    with pytest.raises(explain.ExplainRefused, match="may not be named to claude"):
+        await explain.ask(database, "shop", "Why?", ["deploy"], never)
     async with database.connection() as connection, connection.transaction():
         await approvals.disallow(connection, "shop", "claude", "product-owner")
     with pytest.raises(explain.NeedsApproval):
@@ -213,6 +258,14 @@ async def test_the_behaviour_a_session_was_opened_for_is_carried_to_the_feature(
     async with database.connection() as connection:
         now = await understanding.subject_now(connection, talk)
     assert now["started_from_behaviour"]["now"] == "unchanged in version 2, accepted now"
+    # A continued provider session is told so too, before what the person typed: it
+    # has no fresh briefing to read it in (I-9-B1.15).
+    from relay.session import host
+
+    told = await host._with_subject(database, talk, "And now?")
+    assert told.endswith("\n\nAnd now?") and "unchanged in version 2, accepted now" in told
+    unbound = await conversations.open_conversation(database, "shop")
+    assert await host._with_subject(database, unbound, "And now?") == "And now?"
 
     versions = []
     for talk, each in zip(sessions, ids, strict=True):

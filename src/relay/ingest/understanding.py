@@ -53,6 +53,12 @@ class Rule:
         self._origins, self._scopes, self._secrets = origins, scopes, secrets
         # The files at the root: a directory's name is not one of them (I-7-B2.8).
         self._at_root = {path for path in self._rows if "/" not in path}
+        # The components an explanation may read: nothing outside them is named, a
+        # citation of a claim inside them included (I-9-B1.4). Empty for every one.
+        self.within: list[str] = []
+
+    def in_scope(self, path: str) -> bool:
+        return not self.within or any(self.inside(path, each) for each in self.within)
 
     def inside(self, scope: str, component: str) -> bool:
         """Whether a scope is in a component, as readiness has it: the root (`.`) holds
@@ -139,8 +145,11 @@ class Rule:
                  # History: why it no longer holds, and the snapshot it was checked at.
                  **({"stale": each["stale"], "checked_at": {"run": each.get("run"), "commit": each.get("commit")}}
                     if each.get("stale") else {})}
-                for each in claim["citations"]
+                for each in claim["citations"] if self.in_scope(each["path"])
             ],
+            **({"citations_outside_the_scope": outside} if (outside := len(
+                [each for each in claim["citations"] if not self.in_scope(each["path"])]
+            )) else {}),
         }, files  # fmt: skip
 
 
@@ -491,8 +500,8 @@ async def supply(
             else []
         )
 
-        def in_scope(path: str) -> bool:
-            return not scope or any(rule.inside(path, each) for each in scope)
+        rule.within = scope
+        in_scope = rule.in_scope
 
         observed = await _observed(connection, turn, accepted)
         # As assessed, and whether that still applies: what can be told without asking the
@@ -556,7 +565,12 @@ async def supply(
                 [c for c in live.get("unknown", []) if c in in_it]
             )
         for path, how in sorted((live.get("changed") or {}).items()):
-            if (scope and not in_scope(path)) or not nameable(path, how):
+            # Both ends of a rename are held to the scope (I-9-B1.4).
+            ends = [
+                path,
+                *([how.removeprefix("renamed to ")] if how.startswith("renamed to ") else []),
+            ]
+            if (scope and not all(in_scope(end) for end in ends)) or not nameable(path, how):
                 overlay["changed_not_named"] += 1
             elif _size({**overlay, "changed": {**overlay["changed"], path: how}}) > limit // 4:
                 # The overlay takes at most a quarter of a page: what it cannot name is

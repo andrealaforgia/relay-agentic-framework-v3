@@ -264,7 +264,8 @@ def as_a_challenge(asked: argparse.Namespace) -> str:
     words = list(asked.words)
     kinds = [each for each in ("uphold", "dismiss", "acknowledge") if getattr(asked, each)]
     making = {"because": asked.because, "cite": asked.cite, "investigate": asked.investigate_text,
-              "settled-by": asked.settled_by, "provider": asked.provider, "run": asked.run}  # fmt: skip
+              "settled-by": asked.settled_by, "provider": asked.provider, "run": asked.run,
+              "version": asked.theory_version}  # fmt: skip
     if words[0] == "resolve":
         if len(words) != 2:
             raise ValueError("`relay challenge resolve` takes one challenge, by its identity")
@@ -289,7 +290,8 @@ def as_a_challenge(asked: argparse.Namespace) -> str:
             f"would settle it: {', '.join(missing)} not given"
         )
     return "challenge|" + json.dumps({
-        "claim": words[0], "run": asked.run, "because": asked.because, "cites": list(asked.cite),
+        "claim": words[0], "run": asked.run, "version": asked.theory_version,
+        "because": asked.because, "cites": list(asked.cite),
         "investigate": asked.investigate_text, "settled_by": asked.settled_by,
         "provider": asked.provider,
     })  # fmt: skip

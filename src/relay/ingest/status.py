@@ -70,12 +70,13 @@ def next_of(project: str, run: str, said: dict[str, Any]) -> str | None:
     only you can give; resume; publish; refresh."""
     blockers = said["blockers"]
     where = f" --project {project}"
+    # Each names the run it is of: a newer run must not take its place (I-9-B1.14).
     if blockers["calls_unsettled"]:
-        return f"relay ingest discover --finish{where}"
+        return f"relay ingest discover --finish --run {run}{where}"
     if blockers["executions_unfinished"]:
-        return f"relay ingest verify recover{where}"
+        return f"relay ingest verify recover --run {run}{where}"
     if blockers["questions_open"]:
-        return f"relay ingest questions{where}"
+        return f"relay ingest questions --run {run}{where}"
     if blockers["calls_left"] == 0:
         return f"relay ingest limit --calls N{where}"
     if said["state"] == "inventoried":
@@ -114,6 +115,16 @@ async def read(
         await rows(
             "SELECT theory_id, version, state, reasons, content FROM ingest_theories "
             "WHERE run_id = %s ORDER BY made_at DESC LIMIT 1",
+            run,
+        )
+        or [None]  # type: ignore[list-item]
+    )[0]
+    # A failed candidate keeps only why: the assessment is the latest that kept one,
+    # said apart from the publication that failed (I-9-B1.7).
+    assessed_in = (
+        await rows(
+            "SELECT version, state, content FROM ingest_theories WHERE run_id = %s "
+            "AND content ? 'readiness' ORDER BY made_at DESC LIMIT 1",
             run,
         )
         or [None]  # type: ignore[list-item]
@@ -161,17 +172,22 @@ async def read(
         "latest WHERE standing = 'in_force' AND until > clock_timestamp() ORDER BY provider",
         project,
     )
-    from relay.ingest.challenges import open_of
+    from relay.ingest.challenges import OPEN, of_run
 
-    challenged = await open_of(connection, project)
-    content = None if mine is None else mine["content"]
+    # Of this run's claims' lineages, not the whole project's (I-9-B1.14).
+    challenged = [each for each in await of_run(connection, run) if each["state"] == OPEN]
+    from relay.ingest.readiness import history_of
+
+    content = None if assessed_in is None else assessed_in["content"]
     readiness: Any = "not assessed"
     baseline: list[dict[str, Any]] = []
     if content is not None:
         assessed = content["readiness"]
         readiness = {
             "assessed_at": assessed["assessed_at"],
-            "of_version": mine["version"] if mine else None,
+            "of_version": assessed_in["version"],
+            "of_a_publication": assessed_in["state"],
+            "latest_publication_failed": mine is not None and mine["state"] == "failed",
             "components": [_level(each) for each in assessed["components"]],
             "applies_now": "`relay ingest readiness` says, from the trunk as observed",
         }
@@ -179,8 +195,8 @@ async def read(
             {
                 "command": each.get("command"),
                 "directory": each.get("directory"),
-                "history": (each.get("history") or {}).get("history"),
-                "operable_now": (each.get("history") or {}).get("operable_now"),
+                "history": history_of(each)["history"],
+                "operable_now": history_of(each)["operable_now"],
             }
             for each in content.get("verification", [])
         ]
@@ -195,6 +211,12 @@ async def read(
         and trunk_head is not None
         and trunk_head != accepted["commit"]
     )
+    if isinstance(readiness, dict) and behind:
+        # What status already knows, it says (I-9-B1.14).
+        readiness["applies_now"] = (
+            f"no: the trunk is at {trunk_head}, and this was assessed at {accepted['commit']}; "
+            "`relay ingest readiness` says what still holds"
+        )
     said: dict[str, Any] = {
         "state": found["state"],
         "theory": {

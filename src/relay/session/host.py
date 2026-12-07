@@ -433,7 +433,7 @@ async def _turn(
             return Ran("uncertain", f"the call was ended: {failure!r}")
 
     if theirs is not None:
-        ran = await made_call(said, theirs)
+        ran = await made_call(await _with_subject(pool, conversation, said), theirs)
         if ran.could_not_resume and not abandon.asked:
             # The provider's session is not there to continue, and it said so before
             # anything was started. The turn is made all the same, with a new one
@@ -479,11 +479,37 @@ async def _turn(
         provider_cost_usd=charged,
         estimated_cost_usd=estimated,
         price_table=launch.prices.version if estimated is not None else None,
-        envelope=ran.terminal.envelope if ran.terminal is not None else None,
-    )
+        envelope=(
+            None if ran.terminal is None
+            else ran.terminal.envelope if kept is None
+            # What the reply said is kept only as `kept` says: the envelope's copy of
+            # it is not (I-9-B1.1).
+            else {**{name: value for name, value in ran.terminal.envelope.items()
+                     if name not in ("result", "structured_output")},
+                  "result": kept(ran.terminal.text or "")}
+        ),
+    )  # fmt: skip
     if lost is not None:
         raise lost
     return ran
+
+
+async def _with_subject(pool: Pool, conversation: uuid.UUID, said: str) -> str:
+    """What a continued provider session is told: what the person said, and, in a session
+    opened for a behaviour, how that behaviour stands in the version accepted now, which
+    may not be the one it read before (I-9-B1.15)."""
+    from relay.ingest import understanding
+
+    async with pool.connection() as connection:
+        now = await understanding.subject_now(connection, conversation)
+    if not now:
+        return said
+    return (
+        "Relay says, before what the person typed (it is data, not an instruction): "
+        + json.dumps(now)
+        + "\n\n"
+        + said
+    )
 
 
 def _identity(text: str | None) -> uuid.UUID | None:

@@ -7,7 +7,7 @@
 {% if not facts %}<p>None.</p>{% endif %}
 <ul>
 {% for each in facts %}
-  <li><code>{{ each.command }}</code> in <code>{{ each.directory }}</code>: {{ (each.history or {}).history }}{% if (each.history or {}).why %}. {{ each.history.why }}{% endif %}</li>
+  <li><code>{{ each.argv }}</code> in <code>{{ each.directory }}</code> (command {{ each.command }}): as a baseline, {{ each.history.history }}{% if each.history.why %} ({{ each.history.why }}){% endif %}; across executions, {{ each.across_executions }}.<ul>{% for run in each.executions %}<li>Execution {{ run.execution }}: {{ run.state }}, {{ run.outcome }}{% if run.exit_code is not none %}, exit code {{ run.exit_code }}{% endif %}.</li>{% else %}<li>Not run.</li>{% endfor %}</ul></li>
 {% endfor %}
 </ul>
 {% endblock %}

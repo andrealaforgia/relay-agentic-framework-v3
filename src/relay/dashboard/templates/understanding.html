@@ -15,6 +15,7 @@
 {% else %}
 <h2>This publication</h2>
 <p>{{ facts.theory.state | replace("_", " ") }}{% if facts.theory.version %}, version {{ facts.theory.version }}{% endif %}, made {{ facts.theory.made_at }}{% if facts.theory.is_accepted %}; it is the project's accepted theory{% endif %}.{% if facts.theory.reasons %} Why: {{ facts.theory.reasons | join("; ") }}.{% endif %}</p>
+{% if facts.theory.withheld %}<p class="note">{{ facts.theory.withheld }}. An earlier publication may hold an assessment: see the list of attempts.</p>{% endif %}
 {% if facts.as_published %}
 <h2>As published</h2>
 <p>Of commit <code>{{ facts.as_published.snapshot.commit }}</code> ({{ facts.as_published.snapshot.branch }}), run {{ facts.as_published.run }}{% if facts.as_published.refreshed_from %}, refreshing version {{ facts.as_published.refreshed_from.version }}{% endif %}. Readiness as assessed at {{ facts.as_published.assessed_at }}.</p>

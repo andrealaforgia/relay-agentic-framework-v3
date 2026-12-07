@@ -9,7 +9,7 @@
   <h3>{{ each.behaviour }}{% if each.capability %} <span class="state">{{ each.capability }}</span>{% endif %}</h3>
   <ul>
   {% for part in each.parts %}
-    <li>{{ part.kind }} {{ part.position }}: {{ part.state }}{% if part.statement %}. {{ part.statement }}{% endif %}{% if part.claims %} ({% for cl in part.claims %}<a href="/understanding/claim/{{ cl.claim if cl.claim is defined else cl }}?{{ keep }}">claim</a>{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}</li>
+    <li>{{ part.kind }} {{ part.position }}: {{ part.state }}{% if part.text %}. {{ part.text }}{% endif %}{% if part.claims %} ({% for cl in part.claims %}<a href="/understanding/claim/{{ cl.claim if cl.claim is defined else cl }}?{{ keep }}">claim</a>{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}</li>
   {% endfor %}
   </ul>
   <p class="note">Start a feature from it: <code>relay session --behaviour {{ each.behaviour }}{% if chosen.theory and chosen.theory.version %} --version {{ chosen.theory.version }}{% endif %} --project {{ project }}</code></p>

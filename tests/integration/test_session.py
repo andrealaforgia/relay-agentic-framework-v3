@@ -1032,3 +1032,27 @@ async def test_the_real_cli_holds_a_conversation_through_relays_server(talk: Tal
     assert confirmed.code == 0, confirmed.printed
     assert await world.column("SELECT outcome FROM gates") == ["approved"]
     print("\n".join(talk.heard))
+
+
+async def test_a_reply_kept_elsewhere_is_not_kept_on_its_turn(talk: Talk) -> None:
+    """I-9-B1.1: a turn whose reply is kept as something else (an explanation, checked
+    and masked) keeps no copy of what the reply said: neither as its reply nor in the
+    envelope of the call."""
+    talk.script({"when": "why", "say": "It is the-unchecked-words."})
+    database = talk.world.database
+    conversation = await conversations.open_conversation(database, PROJECT)
+    talk.launch.workdir.mkdir(parents=True, exist_ok=True)
+    config = talk.home / "servers.json"
+    given = host.servers(talk.launch)
+    for each in given["mcpServers"].values():
+        each["args"] = [*each["args"], "--conversation", str(conversation)]
+    config.write_text(json.dumps(given))
+    ran = await host.turn(
+        database, talk.launch, config, conversation, PROJECT, "why?", lambda _: None,
+        briefing="Brief. why?", kept=lambda _: "kept elsewhere",
+    )  # fmt: skip
+    assert ran.terminal is not None and ran.terminal.text == "It is the-unchecked-words."
+    [turn] = await talk.turns()
+    assert turn["reply"] == "kept elsewhere" and turn["state"] == "applied"
+    assert "the-unchecked-words" not in json.dumps(turn, default=str)
+    assert turn["provider_cost_usd"] == Decimal("0.002")  # its accounting is kept

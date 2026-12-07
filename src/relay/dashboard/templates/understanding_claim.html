@@ -31,13 +31,13 @@
   <p>Round {{ attempt.round }}, attempt {{ attempt.number }}, by {{ attempt.reviewer }}{% if not attempt.settled %} (not settled){% endif %}:
   {% for v in attempt.verdicts %}{{ v.verdict or "no verdict" }} ({{ v.outcome }}){% if v.statement %}: {{ v.statement }}{% endif %}{% else %}nothing of this claim{% endfor %}</p>
   {% endfor %}
-  {% for item in review.items %}
+  {% for item in review["items"] %}
   <article class="story">
     <h4>{{ item.kind }} <span class="state">{{ item.state }}</span></h4>
     <p>{{ item.statement }}</p>
     {% for ce in item.counterevidence %}<p class="note">Counterevidence: <code>{{ ce.path }}</code>{% if ce.lines %} {{ ce.lines[0] }}-{{ ce.lines[1] }}{% endif %}</p>{% endfor %}
     {% for r in item.responses %}
-    <p>Response {{ r.revision }} ({{ r.response.kind }}, by {{ r.response.by }}, {{ r.recorded_at }}): {{ r.response.statement }}{% if r.shown_to %} Shown to attempt(s) {{ r.shown_to | join(", ") }}.{% else %} Not shown to a reviewer.{% endif %}{% if r.earlier_unavailable %} Earlier responses of it were not kept.{% endif %}</p>
+    <p>Response {{ r.revision }} ({{ r.response.kind }}, by {{ r.response.by }}, {{ r.recorded_at }}): {{ r.response.statement }}{% if r.shown_to %} Shown to attempt(s) {{ r.shown_to | join(", ") }}.{% endif %}{% if r.perhaps_shown_to %} Attempt(s) {{ r.perhaps_shown_to | join(", ") }} were shown a response with these words; which revision cannot be told from what they recorded.{% endif %}{% if not r.shown_to and not r.perhaps_shown_to %} Not shown to a reviewer.{% endif %}{% if r.earlier_unavailable %} Earlier responses of it were not kept.{% endif %}</p>
     {% endfor %}
   </article>
   {% endfor %}
@@ -52,7 +52,7 @@
 
 <h2>Verification in its component</h2>
 <p class="note">{{ facts.verification_note }}.</p>
-<ul>{% for each in facts.verification %}<li><code>{{ each.command }}</code> in <code>{{ each.directory }}</code>: {{ (each.history or {}).history }}</li>{% else %}<li>None.</li>{% endfor %}</ul>
+<ul>{% for each in facts.verification %}<li><code>{{ each.argv }}</code> in <code>{{ each.directory }}</code> (command {{ each.command }}): as a baseline, {{ each.history.history }}{% if each.history.why %} ({{ each.history.why }}){% endif %}; across executions, {{ each.across_executions }}.<ul>{% for run in each.executions %}<li>Execution {{ run.execution }}: {{ run.state }}, {{ run.outcome }}{% if run.exit_code is not none %}, exit code {{ run.exit_code }}{% endif %}.</li>{% else %}<li>Not run.</li>{% endfor %}</ul></li>{% else %}<li>None.</li>{% endfor %}</ul>
 
 <h2>What you can do</h2>
 <p>Challenge it: <code>{{ facts.commands.challenge }}</code></p>

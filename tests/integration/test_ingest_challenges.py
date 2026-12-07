@@ -250,3 +250,103 @@ async def test_a_challenge_resolved_while_a_theory_is_built_makes_it_another_ver
     assert content["not_known"]["behaviours_with_no_inferred_outcome"] == [
         each["behaviour"] for each in content["behaviours"]
     ]
+
+
+async def test_an_open_challenge_of_the_interface_a_component_rests_on_holds_it_up(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-9-B1.10: the interface a component's gates rest on, challenged, is in dispute;
+    dismissed, it is not. Nothing else changes between the two."""
+    from relay.ingest import theory
+    from tests.integration.test_ingest_dashboard import checked_out
+
+    _, _, mine = await checked_out(database, shell, tmp_path)
+    entry = mine.claims["entry"]  # type: ignore[attr-defined]
+    world = World(database, mine.identity, None)  # type: ignore[arg-type]
+
+    async def disputed() -> dict[str, Any]:
+        published = await theory.publish(database, "shop", mine.identity)
+        assert published["state"] == "accepted", published
+        async with database.connection() as connection:
+            content = (await theory.accepted_of(connection, "shop"))["content"]  # type: ignore[index]
+        [billing] = [e for e in content["readiness"]["components"] if e["component"] == "billing"]
+        return next(
+            each for each in billing["verified"]["gates"]
+            if each["gate"] == "no claim it rests on is in dispute"
+        )  # fmt: skip
+
+    assert (await disputed())["holds"]
+    made = await challenged(world, entry, cites=("billing/vat.py:1-1",))
+    held = await disputed()
+    assert not held["holds"] and held["rests_on"] == [entry]
+    await resolved(world, made["challenge"], "dismiss")
+    assert (await disputed())["holds"]
+
+
+async def test_a_challenge_is_of_the_occurrence_the_page_selected(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-9-B1.13: two versions of one run; the older one selected is the one recorded,
+    and a version must show the claim. A claim a refresh superseded is refused."""
+    from relay.ingest import theory
+    from tests.integration.test_ingest_dashboard import checked_out
+
+    _, _, mine = await checked_out(database, shell, tmp_path)
+    adds, entry = mine.claims["adds"], mine.claims["entry"]  # type: ignore[attr-defined]
+    world = World(database, mine.identity, None)  # type: ignore[arg-type]
+    assert (await theory.publish(database, "shop", mine.identity))["version"] == 1
+    await resolved(
+        world,
+        (await challenged(world, entry, cites=("billing/vat.py:1-1",)))["challenge"],
+        "dismiss",
+    )
+    assert (await theory.publish(database, "shop", mine.identity))["version"] == 2
+    async with database.connection() as connection:
+        assert (await challenges.occurrence(connection, "shop", adds, None))["version"] == 2
+        assert (await challenges.occurrence(connection, "shop", adds, None, 1))["version"] == 1
+        for wrong, why in ((9, "no theory version 9"),):
+            with pytest.raises(runs.Refused, match=why):
+                await challenges.occurrence(connection, "shop", adds, None, wrong)
+        with pytest.raises(runs.Refused, match="is of run"):
+            await challenges.occurrence(connection, "shop", adds, str(uuid.uuid4()), 1)
+        await connection.execute(
+            "UPDATE ingest_claims SET lifecycle = 'stale', impact = %s WHERE claim_id = %s",
+            ('{"state": "superseded", "by": "x"}', adds),
+        )
+        with pytest.raises(runs.Refused, match="superseded"):
+            await challenges.occurrence(connection, "shop", adds, None)
+
+
+async def test_a_challenge_goes_only_to_the_counterpart_named_and_only_while_open(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-9-B1.5: whoever runs `investigate` cannot change whom the Product Owner's words
+    go to, nor send them for a challenge resolved while the review was prepared."""
+    by_key = await world.authored(claim("adds", CODE, [1, 2]))
+    to_codex = await challenged(world, by_key["adds"], provider="codex")
+    with pytest.raises(runs.Refused, match="as the Product Owner said"):
+        await challenges.investigate(
+            world.database, world.reviewers(), project="shop", challenge=to_codex["challenge"],
+            provider="claude",
+        )  # fmt: skip
+    to_nobody = await challenged(world, by_key["adds"])
+    with pytest.raises(runs.Refused, match="names no counterpart"):
+        await challenges.investigate(
+            world.database, world.reviewers(), project="shop", challenge=to_nobody["challenge"],
+            provider="claude",
+        )  # fmt: skip
+
+    # Dismissed while the review is prepared: nothing is sent.
+    real = reviews.start
+
+    async def dismissed_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        await resolved(world, to_codex["challenge"], "dismiss")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(reviews, "start", dismissed_meanwhile)
+    world.codex.results.append(saying(verdict(by_key["adds"], "maintain", "Fine.")))
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=to_codex["challenge"]
+    )
+    assert "resolved or put to a review meanwhile" in done["investigation"]["why"]
+    assert world.codex.requests == [] and await count(world.database, "ingest_reviews") == 0

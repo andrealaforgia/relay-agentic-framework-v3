@@ -84,16 +84,30 @@ def history(found: dict[str, Any]) -> list[dict[str, Any]]:
     revisions = found.get("review_responses", [])
     for review in found.get("reviews", []):
         attempts = [e for e in found["review_attempts"] if e["review_id"] == review["review_id"]]
-        shown_to: dict[tuple[str, str], list[str]] = {}
+        # By revision where the manifest names it. An earlier manifest names the
+        # response's digest only: it is credited where one revision has that digest, and
+        # is said to be uncertain where several do (I-9-B1.11).
+        shown_to: dict[tuple[str, int], list[str]] = {}
+        uncertain: dict[tuple[str, int], list[str]] = {}
+        digests: dict[tuple[str, str], list[int]] = {}
+        for r in revisions:
+            key = (str(r["item_id"]), _response_digest(r["response"]) or "")
+            digests.setdefault(key, []).append(r["revision"])
         for attempt in attempts:
             for entry in (
                 i for sent in attempt["manifest"]["claims"] for i in sent.get("items", [])
             ):
                 listed = _item_of(entry)
-                if listed["response"] is not None:
-                    shown_to.setdefault((listed["item"], listed["response"]), []).append(
-                        str(attempt["attempt_id"])
-                    )
+                if listed["response"] is None:
+                    continue
+                attempt_id = str(attempt["attempt_id"])
+                if listed.get("revision") is not None:
+                    shown_to.setdefault((listed["item"], listed["revision"]), []).append(attempt_id)
+                    continue
+                matching = digests.get((listed["item"], listed["response"]), [])
+                for revision in matching:
+                    into = shown_to if len(matching) == 1 else uncertain
+                    into.setdefault((listed["item"], revision), []).append(attempt_id)
         items = [e for e in found["review_items"] if e["review_id"] == review["review_id"]]
         said.append({
             "review": str(review["review_id"]),
@@ -115,8 +129,8 @@ def history(found: dict[str, Any]) -> list[dict[str, Any]]:
                      {"revision": r["revision"], "response": r["response"],
                       "recorded_at": r["recorded_at"].isoformat(),
                       "earlier_unavailable": r["earlier_unavailable"],
-                      "shown_to": shown_to.get(
-                          (str(item["item_id"]), _response_digest(r["response"]) or ""), [])}
+                      "shown_to": shown_to.get((str(item["item_id"]), r["revision"]), []),
+                      "perhaps_shown_to": uncertain.get((str(item["item_id"]), r["revision"]), [])}
                      for r in revisions if r["item_id"] == item["item_id"]
                  ]}
                 for item in items
@@ -226,7 +240,7 @@ def _item_of(entry: Any) -> dict[str, Any]:
     established, and nothing is credited to it (I-6-B2.7)."""
     if isinstance(entry, dict):
         return {"item": entry["item"], "response": entry.get("response"), "known": True,
-                "sent_to": entry.get("sent_to")}  # fmt: skip
+                "revision": entry.get("revision"), "sent_to": entry.get("sent_to")}  # fmt: skip
     return {"item": str(entry), "response": None, "known": False}
 
 
@@ -249,6 +263,10 @@ async def material(
     the evidence on both sides; and every word that is sent has passed the redactor
     (I-6.2, I-6-R2.1, I-6-R2.2, I-6-R3.2, I-6-B1.2 to I-6-B1.4, I-6-B1.8)."""
     by_claim = {each["claim"]: each for each in claims_shown}
+    latest_revision: dict[str, int] = {}
+    for each in found.get("review_responses", []):
+        key = str(each["item_id"])
+        latest_revision[key] = max(latest_revision.get(key, 0), each["revision"])
     origin = {
         str(each["claim_id"]): each["origin_call"]
         for each in await (
@@ -517,7 +535,10 @@ async def material(
                          for path, lines in cited],
             # Each item as it was put to the reviewer: which response of it was shown.
             # And whom that response was designated for, then.
+            # The revision too: one response can be given again, word for word, and a
+            # digest alone would credit both (I-9-B1.11).
             "items": [{"item": str(each["item_id"]), "response": _response_digest(each["response"]),
+                       "revision": latest_revision.get(str(each["item_id"])),
                        "sent_to": (each["response"] or {}).get("sent_to")}
                       for each in mine],
         })  # fmt: skip

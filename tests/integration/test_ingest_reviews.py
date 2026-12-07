@@ -1639,3 +1639,33 @@ async def test_every_response_is_kept_and_which_one_a_reviewer_was_shown(world: 
     assert not any(each["earlier_unavailable"] for each in kept["responses"])
     verdicts = [v["verdict"] for each in history["attempts"] for v in each["verdicts"]]
     assert verdicts == ["challenge", "maintain"]
+
+    # The first rebuttal again, word for word, shown to a third attempt: each revision is
+    # credited with the attempt that was shown it, not with every attempt shown the
+    # same words (I-9-B1.11).
+    # (Another document, by the order of its keys; the same response, by its digest.)
+    await world.respond(review["review"], dict(reversed(list(first.items()))))
+    world.codex.results.append(saying(verdict(disputed, "maintain", "Still wrong.")))
+    third_round = await world.again(review["review"])
+    third_attempt = third_round["attempts"][-1]["attempt"]
+    [history] = reviews.history(await world.found())
+    [kept] = history["items"]
+    assert [each["shown_to"] for each in kept["responses"]] == [
+        [shown_attempt],
+        [],
+        [third_attempt],
+    ]
+
+    # Published, the claim's page shows the rounds as they went (I-9-B1.6).
+    from relay.ingest import theory
+    from tests.integration.test_dashboard import local
+
+    published = await theory.publish(world.database, "shop", world.identity)
+    assert published["state"] == "accepted", published
+    async with local(world.database, "shop") as reader:
+        page = await reader.get(f"/understanding/claim/{disputed}?version=1")
+    assert page.status_code == 200, page.text
+    assert "The second rebuttal." in page.text and shown_attempt in page.text
+    assert "Still wrong." in page.text
+    # A discovered claim's call is on its proposal: it was a model's (I-9-B1.12).
+    assert "Handed in by a person" not in page.text and "claude-sonnet-5-5" in page.text

@@ -1830,3 +1830,28 @@ async def test_a_claim_the_product_owner_rejected_is_given_to_be_replaced(
         given = await resolutions.targets_for(connection, found, ("billing",), "claude", ())
     [target] = given["claims"]
     assert target["state"] == "rejected by the Product Owner"
+
+    # The replacement it asks for is staged and applied, not refused as "current"
+    # (I-9-B1.9): the successor is current, and the challenge stays with the predecessor.
+    found_run = await runs.read(handing.database, run)
+    assert found_run is not None
+    on_new = Handing(handing.database, run, found_run["commit_hash"],
+                     {each["path"]: each["content"] for each in found_run["rows"]})  # fmt: skip
+    receipt = await on_new.hand_in([on_new.claim("better", CODE, [1, 2], scope="billing")], [])
+    assert receipt["refused"] == [], receipt["refused"]
+    recorded = {each["key"]: each["claim"] for each in receipt["recorded"]}
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        call = {"call_id": uuid.uuid7(), "stage": "architecture", "scopes": ["billing"],
+                "targets": {"given": [], "claims": [target]}}  # fmt: skip
+        reply = {"claims": [{"key": "better", "addresses": target["claim"]}], "resolutions": []}
+        assert await resolutions.record(connection, found, call, reply, recorded) == {
+            "staged": 1, "rejected": 0,
+        }  # fmt: skip
+        await resolutions.end_stage(connection, found, "architecture")
+    now = await shown_of(handing, run)
+    assert now["better"]["lifecycle"] == "current" and not now["better"]["rejected"]
+    assert now["adds"]["lifecycle"] == "stale" and now["adds"]["rejected"] is True
+    assert now["adds"]["impact"]["state"] == "superseded"
+    published = await theory.publish(handing.database, "shop", run)
+    assert published["state"] == "accepted", published

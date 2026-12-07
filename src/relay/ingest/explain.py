@@ -29,6 +29,9 @@ NOT_INCLUDED = "struck: Relay did not include this claim in what it sent"
 NOT_FROM = "not from the theory: it names no claim Relay included"
 NOT_CHECKED = "whether the sentence follows from its claims is not checked"
 NOT_EVIDENCE = "An explanation is not evidence of what the code does, and changes nothing."
+# What the turn's own record keeps of the reply: nothing of it, only where it is
+# (I-9-B1.1). The explanation is the checked, masked result.
+KEPT_AS = "kept only as the explanation, checked and masked"
 WITHHELD = "withheld: it drew on what may not be given now, under the approval as it stands"
 
 
@@ -42,14 +45,20 @@ class NeedsApproval(Refused):
 Call = Callable[[str, uuid.UUID], Awaitable[tuple[str | None, str, str | None]]]
 
 
-async def bind(pool: Pool, project: str, scopes: list[str]) -> dict[str, Any]:
+async def bind(
+    pool: Pool, project: str, scopes: list[str], secrets: tuple[str, ...] = ()
+) -> dict[str, Any]:
     """A conversation of kind `explain`, bound to the accepted version and the components."""
     from relay.application import conversations
-    from relay.ingest import approvals, theory
+    from relay.ingest import approvals, theory, understanding
 
     async with pool.connection() as connection:
         accepted = await theory.accepted_of(connection, project)
         approval = await approvals.latest(connection, project, "claude")
+        rule = (
+            None if accepted is None
+            else await understanding.rule_of(connection, accepted, secrets)
+        )  # fmt: skip
     if accepted is None:
         raise Refused(f"no theory of {project} is accepted: `relay ingest publish` makes one")
     have = [each["component"] for each in accepted["content"]["readiness"]["components"]]
@@ -62,6 +71,14 @@ async def bind(pool: Pool, project: str, scopes: list[str]) -> dict[str, Any]:
         raise NeedsApproval(
             f"the source of {project} is not approved to be given to claude: `relay ingest "
             "allow claude` is the Product Owner's to give. Nothing was sent"
+        )
+    # The briefing names each component: only one that may be named to Claude now
+    # (I-9-B1.4).
+    assert rule is not None
+    if hidden := [each for each in scopes if not rule.nameable(each)]:
+        raise Refused(
+            f"{', '.join(hidden)} may not be named to claude under the approval as it stands: "
+            "nothing was sent"
         )
     conversation = await conversations.open_conversation(pool, project)
     async with pool.connection() as connection:
@@ -116,14 +133,21 @@ def bounded(text: str, secrets: tuple[str, ...]) -> dict[str, Any]:
     """Text as it may be shown and kept: masked, and at most `LARGEST` bytes, the rest
     counted. Text that cannot be classified is not kept at all."""
     data = text.encode()
-    head = data[:LARGEST].decode(errors="ignore")
+    # Masked whole, then cut: a cut first could split a known value and leave part of
+    # it unmasked (I-9-B1.2). Masking can lengthen it: the bound is of what is kept.
     try:
-        shown = redact_text(head, secrets)
+        shown = redact_text(text, secrets)
     except Unclassifiable:
         shown = "[not kept: it could not be classified by redaction]"
-    # Masking can lengthen it: the bound is of what is kept.
     kept = shown.encode()[:LARGEST].decode(errors="ignore")
     return {"text": kept, "bytes_not_shown": max(0, len(data) - len(kept.encode()))}
+
+
+def _identity(claim: str) -> str | None:
+    try:
+        return str(uuid.UUID(claim))
+    except ValueError:
+        return None
 
 
 def checked(text: str | None, given: set[str], secrets: tuple[str, ...]) -> tuple[str, dict[str, Any]]:  # fmt: skip
@@ -148,25 +172,43 @@ def checked(text: str | None, given: set[str], secrets: tuple[str, ...]) -> tupl
         )
     except ValueError:
         valid = False
-    if not valid or len(text.encode()) > LARGEST:
-        return "unchecked", {"unchecked": bounded(text, secrets),
-                             "note": "not in the form asked for: shown as written, masked, and checked for nothing"}  # fmt: skip
+    if valid and len(text.encode()) <= LARGEST:
+        try:
+            return _checked(said, given, secrets, text)
+        except Unclassifiable:
+            pass  # then as text that is not in the form asked for, masked or not kept
+    return "unchecked", {"unchecked": bounded(text, secrets),
+                         "note": "not in the form asked for: shown as written, masked, and checked for nothing"}  # fmt: skip
+
+
+def _checked(
+    said: dict[str, Any], given: set[str], secrets: tuple[str, ...], text: str
+) -> tuple[str, dict[str, Any]]:
+    """Each sentence's claims checked against what was included; every field kept, masked."""
     answer = []
     for each in said["answer"]:
-        claims = [{"claim": claim, "included": claim.lower() in given,
-                   "label": INCLUDED if claim.lower() in given else NOT_INCLUDED}
-                  for claim in each["claims"]]  # fmt: skip
+        # Only an identity is kept as one: anything else is said not to be a claim, and
+        # its words are not kept (I-9-B1.2).
+        named = [_identity(claim) for claim in each["claims"]]
+        claims = [{"claim": claim or "[not a claim identity]", "included": claim in given,
+                   "label": INCLUDED if claim in given else NOT_INCLUDED}
+                  for claim in dict.fromkeys(named)]  # fmt: skip
         answer.append({
             "text": redact(each["text"], secrets),
             "claims": claims,
             "label": f"{INCLUDED}; {NOT_CHECKED}"
             if any(claim["included"] for claim in claims) else NOT_FROM,
         })  # fmt: skip
-    return "checked", {
+    made = {
         "answer": answer,
         "not_known": [redact(str(each), secrets) for each in said.get("not_known", [])],
         "note": NOT_CHECKED,
     }
+    # The bound is of the result as it is kept and shown, labels and all (I-9-B1.2).
+    if len(json.dumps(made).encode()) > LARGEST:
+        return "unchecked", {"unchecked": bounded(text, secrets),
+                             "note": "too large once checked: shown as written, masked, and checked for nothing"}  # fmt: skip
+    return "checked", made
 
 
 async def ask(
@@ -176,7 +218,7 @@ async def ask(
     """Bind, call once, check, and record. `call` makes the turn and returns the reply's
     text (None if it did not end), the turn's state and why."""
     secrets = known_secrets(os.environ) if secrets is None else secrets
-    bound = await bind(pool, project, scopes)
+    bound = await bind(pool, project, scopes, secrets)
     conversation = bound["conversation"]
     text, state, why = await call(briefing(question, bound["version"], scopes), conversation)
     async with pool.connection() as connection, connection.transaction():
@@ -195,8 +237,20 @@ async def ask(
                 (conversation,),
             )
         ).fetchone()
+        content = await (
+            await connection.execute(
+                "SELECT content FROM ingest_theories WHERE theory_id = %s", (bound["theory_id"],)
+            )
+        ).fetchone()
+        # What it drew on, as the approval it may be shown under must cover (I-9-B1.3).
+        uncommitted = any(
+            citation.get("version") == "working"
+            for each in (content or {}).get("content", {}).get("claims", [])
+            if each["claim"] in given for citation in each.get("citations", [])
+        )  # fmt: skip
         result = {
             **result, "turn": {"state": state, "why": why},
+            "drew_on_uncommitted_source": uncommitted,
             "tools_refused": [each["tool"] for each in refusals],
             "claims_included": sorted(given),
         }  # fmt: skip
@@ -229,11 +283,23 @@ async def history(pool: Pool, project: str, identity: str | None = None) -> list
                 (project, identity, identity),
             )
         ).fetchall()
-    allowed = approval is not None and approval["in_force"]
+    in_force = approval is not None and approval["in_force"]
+
+    def allowed(each: dict[str, Any]) -> bool:
+        # Under the approval as it stands: what it drew on of uncommitted source needs
+        # an approval that covers it; an explanation recorded before this was kept is
+        # taken to have drawn on it (I-9-B1.3).
+        return in_force and (
+            approval["with_uncommitted"]  # type: ignore[index]
+            or each["result"].get("drew_on_uncommitted_source") is False
+        )
+
     return [
-        {"explanation": str(each["explanation_id"]), "version": each["version"],
-         "components": each["components"], "question": each["question"], "state": each["state"],
+        {"explanation": str(each["explanation_id"]), "state": each["state"],
          "made_at": each["made_at"].isoformat(),
-         **(each["result"] if allowed else {"result": WITHHELD})}
+         # Withheld, nothing of what was asked or of what it was about is shown either.
+         **({"version": each["version"], "components": each["components"],
+             "question": each["question"], **each["result"]}
+            if allowed(each) else {"result": WITHHELD})}
         for each in rows
     ]  # fmt: skip

@@ -821,7 +821,7 @@ async def test_the_baseline_is_one_that_holds_whatever_order_commands_were_propo
         commands=inputs["commands"], exports=inputs["exports"], handoff=None, acknowledged_integration=None,
     )  # fmt: skip
     billing = next(each for each in assessed["components"] if each["component"] == "billing")
-    assert gates(billing["verified"])["no claim under its outcomes is in dispute"] is False
+    assert gates(billing["verified"])["no claim it rests on is in dispute"] is False
 
 
 async def test_what_the_second_review_of_the_built_slice_found(

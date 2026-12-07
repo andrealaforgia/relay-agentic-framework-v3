@@ -319,13 +319,17 @@ def assess(
             f"{each['behaviour']} {part['kind']} {part['position']}"
             for each in mine for part in each["parts"] if part["differs_from_a_confirmed_rule"]
         ]  # fmt: skip
-        in_dispute = sorted({
+        under = {
             claim["claim"]
             for each in mine for part in each["parts"] if part["kind"] in ("outcome", "failure_mode")
             for claim in part["claims"]
-            # A challenge that was conceded is still a challenge of that claim (I-7-B1.9).
-            if any(about["standing"].startswith(DISPUTED) for about in standing.get(claim["claim"], []))
-        })  # fmt: skip
+        } | {each["claim"] for each in [*interfaces, *dependencies]}  # fmt: skip
+        # A challenge that was conceded is still a challenge of that claim (I-7-B1.9); and
+        # an interface or dependency the gates rest on is in dispute as well (I-9-B1.10).
+        in_dispute = sorted(
+            claim for claim in under
+            if any(about["standing"].startswith(DISPUTED) for about in standing.get(claim, []))
+        )  # fmt: skip
         rests_on_claims = {
             claim["claim"] for each in mine for part in each["parts"]
             if part["kind"] in ("outcome", "failure_mode") for claim in part["claims"]
@@ -363,7 +367,7 @@ def assess(
                  "; ".join(not_covered) or "there is no baseline, or its export's contents are not established"),
             gate("no part of its behaviours is for investigation", not for_investigation, None,
                  ", ".join(for_investigation)),
-            gate("no claim under its outcomes is in dispute", not in_dispute, None,
+            gate("no claim it rests on is in dispute", not in_dispute, in_dispute or None,
                  ", ".join(in_dispute)),
             # What a refresh could not show to be unaffected is not verified, until a
             # reanalysis settles it (I-8-R1.4, I-8-R2.3).

@@ -657,7 +657,11 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
             if doing == "challenge":
                 async with relay.pool.connection() as connection:
                     found = await challenges.occurrence(
-                        connection, project_id, wanted["claim"], wanted["run"]
+                        connection,
+                        project_id,
+                        wanted["claim"],
+                        wanted["run"],
+                        wanted.get("version"),
                     )
                     run_record = await runs.read_in(connection, str(found["run_id"]))
                     assert run_record is not None

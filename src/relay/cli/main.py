@@ -1541,7 +1541,7 @@ async def _explain(asked: argparse.Namespace) -> int:
                     ran = await host.turn(
                         pool, launch, config, conversation, project, asked.question,
                         lambda _: None, briefing=brief,
-                        kept=lambda text: explain.bounded(text, secrets)["text"],
+                        kept=lambda _: explain.KEPT_AS,
                     )  # fmt: skip
                 text = ran.terminal.text if ran.terminal is not None and ran.accepted else None
                 return text, ran.state, ran.reason
@@ -1572,8 +1572,9 @@ def _explained(said: dict[str, Any]) -> str:
     """An explanation for a terminal: each sentence with its claims and their labels,
     every word of it shown as nothing that could move the cursor."""
     lines = [
-        f"explanation {said['explanation']}, of theory version {said['version']}"
-        + (f", components {', '.join(said['components'])}" if said["components"] else "")
+        f"explanation {said['explanation']}"
+        + (f", of theory version {said['version']}" if "version" in said else "")
+        + (f", components {', '.join(said['components'])}" if said.get("components") else "")
         + f": {said['state']}"
     ]
     if "result" in said:
@@ -2019,6 +2020,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--provider", choices=("codex", "claude"), help="the counterpart that investigates it"
     )
     challenging.add_argument("--run", help="a run's claim, instead of the accepted theory's")
+    challenging.add_argument(
+        "--version", dest="theory_version", type=int,
+        help="the claim as a theory version shows it, as a dashboard page selected it",
+    )  # fmt: skip
     for kind in ("uphold", "dismiss", "acknowledge"):
         challenging.add_argument(f"--{kind}", action="store_true", help=f"for resolve: {kind} it")
     challenging.add_argument("--text", dest="answer_text", help="for resolve: why")
