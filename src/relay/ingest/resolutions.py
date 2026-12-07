@@ -21,6 +21,8 @@ from relay.ingest import behaviours, claims, questions, understanding
 from relay.persistence.database import Connection
 
 MOST_TARGETS = 40
+# The bytes of a briefing each kind of target may take: a quarter of what one may be.
+BUDGET = 16 * 1024
 ACTIONS = ("confirm", "revise", "retire")
 
 
@@ -45,9 +47,12 @@ async def _origins_of(connection: Connection, calls: set[str]) -> list[str]:
                 (sorted(todo),),
             )
         ).fetchall()
+        # Through the parts given, and the earlier claims whose words were given to be
+        # addressed (I-8-B2.1).
         todo = {
-            origin for row in rows for target in row["targets"]["given"]
-            for origin in target["origins"] if origin not in seen
+            origin for row in rows
+            for target in [*row["targets"].get("given", []), *row["targets"].get("claims", [])]
+            for origin in target.get("origins", []) if origin not in seen
         }  # fmt: skip
     return sorted(seen)
 
@@ -93,7 +98,7 @@ async def targets_for(
                 (run["run_id"],),
             )
         ).fetchall()
-        for target in (row["targets"].get("given") or [])
+        for target in [*(row["targets"].get("given") or []), *(row["targets"].get("claims") or [])]
     }  # fmt: skip
     resolved = {
         each["subject_key"]
@@ -116,13 +121,21 @@ async def targets_for(
             or not _inside(each["scope"], scopes)
         ):
             continue
+        if f"claim:{each['claim']}" in given_before:
+            continue  # given to an applied call of this run already (I-8-B1.9)
         given, _ = rule.claim(each)
         if "withheld" in given:
             claims_withheld += 1
             continue
-        addressable.append({"claim": each["claim"], "kind": each["kind"], "scope": each["scope"],
-                            "statement": given["statement"],
-                            "state": "stale" if each["lifecycle"] == "stale" else "of unknown impact"})  # fmt: skip
+        authored = {
+            str(row["origin_call"]) for row in found["claims"]
+            if str(row["claim_id"]) == each["claim"] and row.get("origin_call")
+        }  # fmt: skip
+        addressable.append({"target": f"claim:{each['claim']}", "claim": each["claim"], "kind": each["kind"],
+                            "scope": each["scope"], "statement": given["statement"],
+                            "state": "stale" if each["lifecycle"] == "stale" else "of unknown impact",
+                            # Where its words came from, through every refresh (I-8-B2.1).
+                            "origins": await _origins_of(connection, authored)})  # fmt: skip
     candidates: list[dict[str, Any]] = []
     withheld = 0
     for behaviour in behaviours.shown(found, shown) if stage == "behaviour" else []:
@@ -163,14 +176,37 @@ async def targets_for(
                 "digest": hashlib.sha256(words.encode()).hexdigest(),
                 "claims": under, "origins": await _origins_of(connection, {c for c in calls if c}),
             })  # fmt: skip
+    # Whole targets, as many as fit: at most `MOST_TARGETS` of each, in at most a quarter
+    # of what a briefing may be for each. The rest are deferred to another call of the
+    # stage (I-8-B2.13).
+    # One that cannot fit even alone is never given, and is counted: deferring it would
+    # make call after call that gives it nothing.
+    too_large = [each for each in [*addressable, *candidates]
+                 if len((claims_section if "claim" in each and "behaviour" not in each else briefing_section)([each]).encode()) > BUDGET]  # fmt: skip
+    addressable = [each for each in addressable if each not in too_large]
+    candidates = [each for each in candidates if each not in too_large]
+    claims_given = _fitting(addressable, claims_section)
+    parts_given = _fitting(candidates, briefing_section)
     return {
-        "given": candidates[:MOST_TARGETS],
-        "deferred": [each["target"] for each in candidates[MOST_TARGETS:]],
+        "too_large": len(too_large),
+        "given": parts_given,
+        "deferred": [
+            each["target"]
+            for each in [*candidates[len(parts_given) :], *addressable[len(claims_given) :]]
+        ],
         "withheld": withheld,
-        "claims": addressable[:MOST_TARGETS],
-        "claims_not_given": len(addressable[MOST_TARGETS:]),
+        "claims": claims_given,
         "claims_withheld": claims_withheld,
     }
+
+
+def _fitting(targets: list[dict[str, Any]], section: Any) -> list[dict[str, Any]]:
+    chosen: list[dict[str, Any]] = []
+    for each in targets[:MOST_TARGETS]:
+        if len(section([*chosen, each]).encode()) > BUDGET:
+            break
+        chosen.append(each)
+    return chosen
 
 
 def claims_section(addressable: list[dict[str, Any]]) -> str:

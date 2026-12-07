@@ -39,6 +39,8 @@ DELETED, RETYPED, LINES, FORGOTTEN, NOT_LISTED = (
 STALE, UNKNOWN = "stale", "unknown"
 # A citation whose file the new run did not list: not shown to have changed, nor to hold.
 UNLISTED = "unlisted"
+# What one inventory left out, the other listing: coverage, and not a change.
+COVERAGE = ("not listed", "newly listed")
 # A line as I-2 counts them: a newline ends one, and its bytes are kept, `\r` with them.
 _LINE = re.compile(rb"[^\n]*\n|[^\n]+$")
 
@@ -157,6 +159,9 @@ async def compare(
         nothing of the file (I-8-B1.3)."""
         return path not in git_deleted and bool(gaps)
 
+    git_added = {path for path, how in by_git.items() if how == "added"}
+    gaps_before = base.get("gaps") or []
+
     changed: dict[str, str] = {}
     for path in set(old_rows) | set(new_rows):
         if path == inventory.OURS or path.startswith(inventory.OURS + "/"):
@@ -168,19 +173,26 @@ async def compare(
             changed[path] = "not listed"
         elif now is None or now["state"] == "absent":
             changed[path] = "deleted"
+        elif was is None and gaps_before and path not in git_added:
+            # Listed now, and left out of the baseline's inventory: not shown to be new,
+            # nor to have changed (I-8-B2.10).
+            changed[path] = "newly listed"
         elif was is None or was["state"] == "absent":
             changed[path] = "added"
         elif (was["kind"] in ("symlink", "submodule")) != (now["kind"] in ("symlink", "submodule")):
             changed[path] = "changed type"
         elif (was["version"], was["content"]) != (now["version"], now["content"]):
             changed[path] = "modified"
+    # A change established on both sides: a path one inventory left out says nothing of
+    # what changed, and makes nothing of its component doubtful (I-8-B2.10).
+    established = {path for path, how in changed.items() if how not in COVERAGE}
     wide = sorted(
-        component_of(path) for path, how in changed.items()
+        component_of(path) for path in established
         if (old_rows.get(path) or new_rows.get(path) or {}).get("kind") in WIDE
     )  # fmt: skip
     wide_everywhere = "." in wide
     root_files = {path for path in set(old_rows) | set(new_rows) if "/" not in path}
-    changed_components = {component_of(path) for path in changed} | {
+    changed_components = {component_of(path) for path in established} | {
         component_of(path) for path in renamed.values()
     }
 
@@ -190,6 +202,10 @@ async def compare(
 
     async def read(run: dict[str, Any], row: dict[str, Any]) -> bytes | str:
         key = (str(run["run_id"]), row["path"])
+        held = (run.get("held") or {}).get(row["path"])
+        if held is not None and row["version"] == inventory.WORKING:
+            # A dry run's working bytes, read by it and never stored (I-8-B2.12).
+            return bytes(held)
         if key not in contents:
             contents[key] = await claims._content(connection, run, row)
         return contents[key]
@@ -199,10 +215,12 @@ async def compare(
         for cited in claim["citations"]:
             path, lines = cited["path"], cited["lines"]
             target = renamed.get(path, path)
-            if cited.get("stale"):
+            if cited.get("stale") and cited["stale"] != NOT_LISTED:
                 # Already history: it stays of the snapshot where it was last checked.
                 outcomes.append({**cited, "outcome": STALE, "why": cited["stale"]})
                 continue
+            # One an earlier run could not list is compared again, as it was cited: its
+            # not being listed was never a change (I-8-B2.8).
             now = new_rows.get(target)
             why = None
             if changed.get(path) == "not listed":
@@ -229,6 +247,13 @@ async def compare(
                     why = LINES  # a whole-file citation is carried only where identical
                 else:
                     was = old_rows.get(path)
+                    if was is None and cited["version"] == inventory.COMMIT:
+                        # Not in the baseline's inventory: the bytes it cites, from Git.
+                        was = {
+                            "path": path,
+                            "version": cited["version"],
+                            "content": cited["content"],
+                        }
                     old = await read(base, was) if was else "not in the baseline"
                     if isinstance(old, str):
                         why = FORGOTTEN if cited["version"] == inventory.WORKING else old
@@ -261,7 +286,12 @@ async def compare(
             verdict = {"state": STALE, "causes": sorted({*kept.get("causes", []), *causes})
                        or ["stale at the baseline"], "kept": kept}  # fmt: skip
         if verdict["state"] == "current":
-            doubts = list((outstanding.get(claim["claim"]) or {}).get("causes", []))
+            # Doubt outstanding stays until settled, except that a file was not listed:
+            # that is asked again of this snapshot, above (I-8-B2.8).
+            doubts = [
+                each for each in (outstanding.get(claim["claim"]) or {}).get("causes", [])
+                if not each.endswith(NOT_LISTED)
+            ]  # fmt: skip
             doubts += [
                 f"{each['path']}: {each['why']}" for each in outcomes
                 if each["outcome"] == UNLISTED and each["relationship"] in ("supports", "contradicts")
@@ -310,7 +340,7 @@ async def compare(
                 spreading = True
 
     affected = sorted(
-        {component_of(path) for path in changed}
+        {component_of(path) for path in established}
         | {scope_component(c["scope"], root_files) for c in content["claims"]
            if verdicts[c["claim"]]["state"] != "current"}
     )  # fmt: skip
@@ -477,14 +507,21 @@ async def carry(
             history = cited["outcome"] != "carried"
             evidence = uuid.uuid7()
             lines = cited["lines"]
-            # A stale citation stays of the snapshot where its bytes were last checked.
-            of_run = None if not history else uuid.UUID(cited.get("of_run") or str(base["run_id"]))
+            # A stale citation stays of the snapshot where its bytes were last checked,
+            # whichever refresh carries it: its own run, and when it was checked there
+            # (I-8-B2.8). History is its own evidence, never shared with what is current
+            # (I-8-B2.9).
+            of_run = None if not history else uuid.UUID(cited.get("run") or str(base["run_id"]))
             row = await (
                 await connection.execute(
                     "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, first_line, "
                     "last_line, content, stale, of_run) VALUES (%s, %s, 'file', %s, %s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT (run_id, path, version, first_line, last_line, content) DO UPDATE "
-                    "SET path = EXCLUDED.path RETURNING evidence_id",
+                    "RETURNING evidence_id"
+                    if history else
+                    "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, first_line, "
+                    "last_line, content, stale, of_run) VALUES (%s, %s, 'file', %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT (run_id, path, version, first_line, last_line, content) WHERE stale IS NULL "
+                    "DO UPDATE SET path = EXCLUDED.path RETURNING evidence_id",
                     (evidence, run, cited["path"], cited["version"],
                      None if lines is None else lines[0], None if lines is None else lines[1],
                      cited["content"], cited.get("why") if history else None, of_run),
@@ -495,7 +532,8 @@ async def carry(
                 "INSERT INTO ingest_support (claim_id, evidence_id, relationship, rationale, checked_at) "
                 "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                 (claim_ids[claim["claim"]], row["evidence_id"], cited["relationship"],
-                 cited.get("rationale") or "", now["at"]),
+                 cited.get("rationale") or "",
+                 cited.get("citations_checked_at") if history and cited.get("citations_checked_at") else now["at"]),
             )  # fmt: skip
     for claim in content["claims"]:
         for relation in claim.get("relations", []):
@@ -682,6 +720,10 @@ async def start(
     async with pool.connection() as connection:
         accepted = await baseline_of(connection, source.project, since)
         inputs = await _inputs(connection, accepted)
+        # Whether it is the accepted version when it is selected: later acceptances do
+        # not change what this refresh began from (I-8-B2.11).
+        pointer = await theory.accepted_of(connection, source.project)
+        was_accepted = pointer is not None and pointer["theory_id"] == accepted["theory_id"]
     inputs["theory"] = accepted["theory_id"]
     base = inputs["base"]
     try:
@@ -704,24 +746,27 @@ async def start(
     if dry_run:
         fake = {**base, "run_id": None, "root": str(source.root), "commit_hash": head.commit,
                 "rows": [dict(vars(each)) for each in taken.rows], "gaps": [vars(each) for each in taken.gaps],
-                "configuration": runs.configuration_of(asked, source)}  # fmt: skip
+                "configuration": runs.configuration_of(asked, source),
+                # The working bytes it read, to compare as the real refresh will (I-8-B2.12).
+                "held": {path: taken.kept[digest] for path, digest in taken.kept_by_path.items()
+                         if digest in taken.kept}}  # fmt: skip
         async with pool.connection() as connection:
             compared = await compare(connection, base, fake, inputs["content"], inputs["given"],
                                      inputs["origins"], inputs["outstanding"])  # fmt: skip
         return {"dry_run": True, "baseline": {"version": accepted["version"], "commit": base["commit_hash"]},
                 "commit": head.commit, **_summary(compared), "written": "nothing"}  # fmt: skip
-    run = await runs.record(pool, asked, source, head, taken)
-    async with pool.connection() as connection, connection.transaction():
+
+    async def as_a_refresh(connection: Connection, made: uuid.UUID) -> None:
+        # With the run, in the transaction that records it: there is never a moment when
+        # it is an ordinary run that ordinary resume could publish (I-8-B2.11).
         await connection.execute(
             "UPDATE ingestion_runs SET refreshes = %s, refreshes_identity = %s, refresh_state = 'pinned', "
             "refresh_asked = %s WHERE run_id = %s",
-            (
-                accepted["theory_id"],
-                accepted["input_identity"],
-                Jsonb({"full": full, "scope": list(scope)}),
-                uuid.UUID(run),
-            ),
-        )
+            (accepted["theory_id"], accepted["input_identity"],
+             Jsonb({"full": full, "scope": list(scope), "was_accepted": was_accepted}), made),
+        )  # fmt: skip
+
+    run = await runs.record(pool, asked, source, head, taken, as_a_refresh)
     await runs.publish(pool, run, source.root, source.identity)
     return await finish_carry(pool, run, by=by)
 
@@ -751,11 +796,16 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
         compared = await compare(connection, inputs["base"], new, inputs["content"], inputs["given"],
                                  inputs["origins"], inputs["outstanding"])  # fmt: skip
         carried = await carry(connection, new, inputs, compared, by)
-        pointer = await theory.accepted_of(connection, new["project_id"])
+        asked = new.get("refresh_asked") or {}
+        if "was_accepted" in asked:
+            was_accepted = bool(asked["was_accepted"])
+        else:
+            pointer = await theory.accepted_of(connection, new["project_id"])
+            was_accepted = pointer is not None and pointer["theory_id"] == accepted["theory_id"]
         baseline = {"theory": str(accepted["theory_id"]), "version": accepted["version"],
                     "run": str(accepted["run_id"]), "commit": inputs["base"]["commit_hash"],
-                    # Whether it was the accepted version when the refresh began.
-                    "was_accepted": pointer is not None and pointer["theory_id"] == accepted["theory_id"]}  # fmt: skip
+                    # Whether it was the accepted version when the refresh selected it.
+                    "was_accepted": was_accepted}  # fmt: skip
         root_files = {each["path"] for each in new["rows"] if "/" not in each["path"]}
         record = {
             "baseline": baseline, "compared": compared, "carried": carried, "summary": _summary(compared),

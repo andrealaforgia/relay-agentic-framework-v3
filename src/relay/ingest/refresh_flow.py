@@ -255,9 +255,49 @@ async def _settled_call(pool: Pool, call: uuid.UUID) -> str | None:
     return row["state"] if row["state"] in TERMINAL_CALLS else None
 
 
+async def _review_standing(pool: Pool, review: uuid.UUID) -> str:
+    """Where a bound review is: `settled` once its first round has a verdict, or it has
+    ended; `gave_nothing` where its owed attempt's call settled with nothing usable;
+    otherwise `pending` (I-8-B2.3)."""
+    async with pool.connection() as connection:
+        rows = await (
+            await connection.execute(
+                "SELECT r.state, a.settled, a.owed, c.state AS call_state FROM ingest_reviews r "
+                "LEFT JOIN ingest_review_attempts a USING (review_id) "
+                "LEFT JOIN ingest_calls c ON c.call_id = a.call_id WHERE r.review_id = %s",
+                (review,),
+            )
+        ).fetchall()
+    if not rows:
+        return "pending"
+    if rows[0]["state"] in ("ended", "blocked") or any(each["settled"] for each in rows):
+        return "settled"
+    owed = [each for each in rows if each["owed"]]
+    if owed and owed[0]["call_state"] == "applied":
+        return "settled"
+    if owed and owed[0]["call_state"] in TERMINAL_CALLS:
+        return "gave_nothing"
+    return "pending"
+
+
+async def _bound(pool: Pool, operation: uuid.UUID) -> dict[str, Any]:
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT * FROM ingest_refresh_operations WHERE operation_id = %s", (operation,)
+            )
+        ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+# How many times one command goes round the plan again before it stops and says so.
+MOST_PASSES = 20
+
+
 async def advance(
     pool: Pool, run: str, doer: Doer, *, retry: str | None = None, publish_partial: bool = False,
-    bound: tuple[str, ...] = (), explore: int = 0, secrets: tuple[str, ...] = (),
+    bound: tuple[str, ...] = (), explore: int = 0, secrets: tuple[str, ...] = (), _pass: int = 0,
 ) -> dict[str, Any]:  # fmt: skip
     """Walk a carried refresh run's plan from where it is, to publication or to the first
     operation that cannot go on (I-8-R1.7, I-8-R2.6, I-8-R3.5). Publication is the
@@ -265,13 +305,20 @@ async def advance(
     came of it is said as it is, on every resume (I-8-B1.7)."""
 
     async def again() -> dict[str, Any]:
-        return await advance(pool, run, doer, secrets=secrets)
+        if _pass >= MOST_PASSES:
+            return {"run": run, "state": "stopped", "operation": None, "done": [],
+                    "why": "this command went round the plan too often without progress",
+                    "needs": [f"`relay ingest refresh --resume {run}` goes on"]}  # fmt: skip
+        return await advance(pool, run, doer, secrets=secrets, _pass=_pass + 1)
 
     async with pool.connection() as connection, connection.transaction():
         found = await runs.read_in(connection, run)
         if found is None or found["refreshes"] is None:
             raise Refused(f"{run} is not a refresh run")
         await runs._lock(connection, found["project_id"])
+        # Read again under the lock: another resumer may have made the plan (I-8-B2.6).
+        found = await runs.read_in(connection, run)
+        assert found is not None
         if found["refresh_state"] != "carried":
             raise Refused(
                 f"refresh run {run}'s carry has not finished: `relay ingest refresh --resume {run}`"
@@ -341,6 +388,10 @@ async def advance(
                 return _stopped(
                     run, planned, done, Stopped(str(identity), str(needs), [str(needs)])
                 )
+            if str((await _bound(pool, identity))["call_id"]) != str(made.get("call")):
+                # What came back is another call's, settled on the way (a reply that was
+                # waiting): this operation is still owed (I-8-B2.5).
+                return await again()
             state = made.get("state")
             outcome = {"call": made.get("call"), "state": state, "reason": made.get("reason")}
             if state != "applied":
@@ -353,7 +404,20 @@ async def advance(
         elif each["kind"] == "review":
             if each["review_id"] is not None:
                 # Made already, bound in the transaction that created it: never again
-                # (I-8-B1.8).
+                # (I-8-B1.8); done once its first round has a verdict (I-8-B2.3).
+                standing = await _review_standing(pool, each["review_id"])
+                if standing == "pending":
+                    return _stopped(run, planned, done, Stopped(
+                        str(identity), f"its review {each['review_id']} has no verdict yet",
+                        ["`relay ingest discover --finish` settles its call",
+                         f"`relay ingest refresh --resume {run}` goes on"],
+                    ))  # fmt: skip
+                if standing == "gave_nothing":
+                    return _stopped(run, planned, done, Stopped(
+                        str(identity), f"its review {each['review_id']}'s call gave nothing usable",
+                        [f"`relay ingest review retry {each['review_id']}` makes a new attempt",
+                         f"`relay ingest refresh --resume {run} --publish-partial` publishes what is known"],
+                    ))  # fmt: skip
                 await _set(pool, identity, "done", {"review": str(each["review_id"])})
                 continue
             async with pool.connection() as connection:
@@ -376,6 +440,8 @@ async def advance(
                     done,
                     Stopped(str(identity), reviewed["blocked"], [reviewed["blocked"]]),
                 )
+            if (await _bound(pool, identity))["review_id"] is not None:
+                return await again()  # judged by its review's durable state (I-8-B2.3)
             await _set(pool, identity, "skipped" if reviewed.get("skipped") else "done", reviewed)
         elif each["kind"] == "verify":
             if each["execution_id"] is not None:
@@ -407,6 +473,9 @@ async def advance(
                     str(identity), str(refused),
                     [f"`relay ingest verify allow {each['target']['proposal']}` grants it for this run"],
                 ))  # fmt: skip
+            if (await _bound(pool, identity))["execution_id"] is not None:
+                # Done when its execution has ended, as a resumer finds it (I-8-B2.4).
+                return await again()
             await _set(pool, identity, "done", ran)
         elif each["kind"] == "publish":
             from relay.ingest import resolutions
@@ -441,11 +510,18 @@ async def _published(
     """What publication made, as `relay ingest publish` says it: `published` only where
     what this run made is the version accepted now, and the checkout's files written."""
     files = await theory.project_files(pool, project, secrets)
-    now = made.get("accepted_now")
+    # The version accepted now, read now: a later publication may have replaced it
+    # since this one's receipt was written (I-8-B2.7).
+    async with pool.connection() as connection:
+        pointer = await theory.accepted_of(connection, project)
+    now = (
+        None if pointer is None else {"version": pointer["version"], "run": str(pointer["run_id"])}
+    )
+    made = {**made, "accepted_now": now}
     current = (
         made.get("state") == "accepted"
         and now is not None
-        and now.get("version") == made.get("version")
+        and now["version"] == made.get("version")
     )
     return {"run": run, "state": "published" if current else made.get("state", "not_accepted"),
             "theory": made, "files": files, "done": done}  # fmt: skip
@@ -465,7 +541,17 @@ async def _after_stage(
         found = await runs.read_in(connection, run)
         assert found is not None
         await runs._lock(connection, found["project_id"])
-        await _set_in(connection, operation["operation_id"], "done", outcome)
+        # Only the command that completes it plans what follows from it (I-8-B2.6).
+        completed = await (
+            await connection.execute(
+                "UPDATE ingest_refresh_operations SET state = 'done', outcome = %s, "
+                "updated_at = clock_timestamp() WHERE operation_id = %s AND state = 'planned' "
+                "RETURNING operation_id",
+                (Jsonb(json.loads(json.dumps(outcome, default=str))), operation["operation_id"]),
+            )
+        ).fetchone()
+        if completed is None:
+            return False
         deferred: list[str] = []
         if call is not None:
             row = await (

@@ -652,7 +652,10 @@ async def record_in(
                     "INSERT INTO ingest_evidence (evidence_id, run_id, type, path, version, "
                     "first_line, last_line, content) VALUES (%s, %s, 'file', %s, "
                     "%s, %s, %s, %s) ON CONFLICT (run_id, path, version, first_line, "
-                    "last_line, content) DO UPDATE SET path = EXCLUDED.path RETURNING evidence_id",
+                    # Current evidence only: history of an earlier snapshot is not this
+                    # (I-8-B2.9).
+                    "last_line, content) WHERE stale IS NULL DO UPDATE SET path = EXCLUDED.path "
+                    "RETURNING evidence_id",
                     (uuid.uuid7(), found["run_id"], row["path"], row["version"], first, last,
                      row["content"]),
                 )

@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -273,9 +274,11 @@ async def _lock_kept(connection: Connection) -> None:
 
 
 async def record(
-    pool: Pool, asked: Asked, source: Source, head: git.Head, taken: inventory.Taken
-) -> str:
-    """The run, its snapshot and its inventory, whole, in one transaction."""
+    pool: Pool, asked: Asked, source: Source, head: git.Head, taken: inventory.Taken,
+    within: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
+) -> str:  # fmt: skip
+    """The run, its snapshot and its inventory, whole, in one transaction; with whatever
+    `within` records of it in that transaction (I-8-B2.11)."""
     run = uuid.uuid7()
     configuration = configuration_of(asked, source)
     inventory_digest = inventory.digest_of(taken.rows)
@@ -345,6 +348,8 @@ async def record(
             payload={**about, "inventory_version": 1, "inventory_digest": inventory_digest,
                      "paths": len(taken.rows), "not_listed": len(taken.gaps)},
         )  # fmt: skip
+        if within is not None:
+            await within(connection, run)
     return str(run)
 
 

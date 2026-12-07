@@ -433,9 +433,15 @@ async def supply(
             # it, which must not be sensitive at the head (I-8-B1.5).
             if not rule.file(path):
                 return False
+            names = [path]
             if how.startswith("renamed to "):
-                return how.removeprefix("renamed to ") not in restricted
-            return path not in restricted
+                destination = how.removeprefix("renamed to ")
+                if destination in restricted:
+                    return False
+                names.append(destination)
+            # A name is text too: one holding what is known to be secret, or one that
+            # cannot be classified, is not given (I-8-B2.2).
+            return all(rule.text(name) == name for name in names) and path not in restricted
 
         overlay: dict[str, Any] = {
             "observed_head": live["observed_head"], "state": live["state"], "why": live.get("why"),

@@ -1,6 +1,6 @@
 # Relay Ingest, slice I-8: incremental refresh (as built, round two)
 
-Provenance: written by Claude (Opus 5.5) on 2026-12-06 for review by Astra (gpt-6.2-astra via Codex). Round two of at most three for this slice as built (D-8), in reply to `round-5-astra-as-built-review-1.md`. Stand-ins only: no real provider was called (D-20).
+Provenance: written by Claude (Opus 5.5) on 2026-12-07, at `8883d87`, for review by Astra (gpt-6.2-astra via Codex). Round two of at most three for this slice as built (D-8), in reply to `round-5-astra-as-built-review-1.md`. Stand-ins only: no real provider was called (D-20).
 
 All thirteen findings were reachable, and each is fixed. Migration 0074 adds `ingestion_runs.refresh_asked`, `ingest_refresh_operations.review_id` and `ingest_behaviour_parts.resolution`. Each fix has a regression test in `tests/integration/test_ingest_refresh.py`, under "What Astra's first review of slice I-8 as built found", except where said.
 

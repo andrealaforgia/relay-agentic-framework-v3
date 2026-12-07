@@ -1246,22 +1246,282 @@ class LostAfterTheReview(Reanalysing):
     """Makes the review, bound in the transaction that creates it, and is lost before the
     workflow says so."""
 
+    made: uuid.UUID | None = None
+
     async def review(self, run: str, claims_chosen: list[str], created: Any) -> dict[str, Any]:
+        self.made = uuid.uuid7()
         async with self.database.connection() as connection, connection.transaction():
-            await created(connection, uuid.uuid7())
+            await connection.execute(
+                "INSERT INTO ingest_reviews (review_id, run_id, project_id, round_cap, requirement, "
+                "claims, made_by) VALUES (%s, %s, 'shop', 1, 'required', %s, 'test')",
+                (self.made, uuid.UUID(run), json.dumps(claims_chosen)),
+            )
+            await created(connection, self.made)
         raise RuntimeError("lost after the review was made")
 
 
-async def test_a_review_is_made_once_whoever_resumes(
+async def test_a_review_is_made_once_and_waited_for(
     handing: Handing, shop: Path, means: calls.Means
 ) -> None:
-    """I-8-B1.8: bound where it is created, a review is never started again."""
+    """I-8-B1.8, I-8-B2.3: bound where it is created, a review is never started again,
+    and the refresh does not go past it until its first round has a verdict."""
     run = await discovered_then_refreshed(handing, shop, means)
+    lost = LostAfterTheReview(handing.database, means)
     with pytest.raises(RuntimeError):
-        await refresh_flow.advance(
-            handing.database, run, LostAfterTheReview(handing.database, means)
-        )
+        await refresh_flow.advance(handing.database, run, lost)
     resumer = Reanalysing(handing.database, means)
+    waiting = await refresh_flow.advance(handing.database, run, resumer)
+    assert waiting["state"] == "stopped" and "has no verdict yet" in waiting["why"]
+    async with handing.database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_reviews SET state = 'ended', ended_as = 'settled' WHERE review_id = %s",
+            (lost.made,),
+        )
     walked = await refresh_flow.advance(handing.database, run, resumer)
     assert walked["state"] == "published", walked
     assert resumer.reviews == [] and resumer.calls == []
+
+
+# What Astra's second review of slice I-8 as built found (I-8-B2).
+
+
+async def test_a_predecessors_words_keep_where_they_came_from(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-8-B2.1: a claim given to be addressed carries its author's call, and what a
+    call that was given it returns draws on that call's files."""
+    run = await discovered_then_refreshed(handing, shop, means)
+    async with handing.database.connection() as connection:
+        [author] = await (
+            await connection.execute(
+                "SELECT call_id FROM ingest_calls WHERE run_id = %s", (uuid.UUID(handing.identity),)
+            )
+        ).fetchall()
+        found = await runs.read_in(connection, run)
+        given = await resolutions.targets_for(
+            connection, found, ("billing",), "claude", (), "architecture"
+        )
+        later = uuid.uuid7()
+        await connection.execute(
+            "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, state, scopes, "
+            "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, ended_at, "
+            "targets) VALUES (%s, %s, 'shop', 'architecture', 'r', 'applied', '[]', 'claude', 'm', '{}', "
+            "1, %s, 'd', 'p', 'b', 'k', 0, clock_timestamp(), clock_timestamp(), %s)",
+            (later, uuid.UUID(run), uuid.uuid7(), json.dumps(given)),
+        )  # fmt: skip
+        drawn = await resolutions._origins_of(connection, {str(later)})
+    assert [each["origins"] for each in given["claims"]] == [[str(author["call_id"])]]
+    assert str(author["call_id"]) in drawn
+
+
+async def test_a_name_holding_a_known_secret_is_not_named(handing: Handing, shop: Path) -> None:
+    """I-8-B2.2: the redactor is asked of both names of a rename."""
+    from relay.application import conversations
+    from relay.ingest import approvals, understanding
+
+    await understood(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
+    await accepted_after(handing)
+    git(shop, "mv", TEST, "billing/tests/test_Zq7SyntheticValue9.py")
+    commit(shop)
+    talk = await conversations.open_conversation(handing.database, "shop")
+    await conversations.begin_turn(handing.database, talk, "What changed?", "m")
+    page = await understanding.supply(
+        handing.database, "shop", talk, secrets=("Zq7SyntheticValue9",)
+    )
+    assert "Zq7SyntheticValue9" not in json.dumps(page)
+    assert page["since_accepted"]["changed_not_named"] >= 1
+
+
+class ReservedAndLost(StandIn):
+    """Reserves an execution, bound to its operation, and returns before it has ended."""
+
+    async def verify(self, run: str, proposal: str, reserved: Any) -> dict[str, Any]:
+        async with self.database.connection() as connection, connection.transaction():
+            await reserved(connection, uuid.uuid7())
+        return {"execution": None, "outcome": "not known: the engine stopped answering"}
+
+
+async def test_verification_is_done_only_when_its_execution_has_ended(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B2.4: a pending execution stops the refresh before publication."""
+    from relay.ingest import verify
+
+    await understood(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, handing.identity)
+        await verify.propose_in(
+            connection, found, verify.export_of(found), ["true"], "billing", "operator"
+        )
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    walked = await refresh_flow.advance(handing.database, run, ReservedAndLost(handing.database))
+    assert walked["state"] == "stopped" and "is not settled" in walked["why"]
+    assert (await accepted(handing))["version"] == 1  # type: ignore[index]
+
+
+class ApplyingAnother(StandIn):
+    """The first time, settles a call that was waiting and returns it, as `discover` does
+    with a reply left from an earlier command; then makes its own."""
+
+    async def reanalyse(
+        self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
+    ) -> dict[str, Any]:
+        if not self.calls:
+            self.calls.append(("waiting", ()))
+            return {"state": "applied", "call": str(uuid.uuid7())}
+        return await super().reanalyse(run, stage, scopes, admitted)
+
+
+async def test_a_waiting_reply_settled_on_the_way_does_not_complete_the_operation(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B2.5: the operation is done by its own call."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    doer = ApplyingAnother(handing.database)
+    walked = await refresh_flow.advance(handing.database, run, doer)
+    assert walked["state"] == "published"
+    async with handing.database.connection() as connection:
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert first["outcome"]["call"] == str(first["call_id"])
+    assert [stage for stage, _ in doer.calls] == ["waiting", "architecture", "behaviour"]
+
+
+async def test_a_stage_is_completed_once_whoever_completes_it(handing: Handing, shop: Path) -> None:
+    """I-8-B2.6: two completions of one applied call plan one deferred successor."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection, connection.transaction():
+        await refresh_flow.make_plan(connection, await runs.read_in(connection, run))
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+        call = uuid.uuid7()
+        await connection.execute(
+            "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, state, scopes, "
+            "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, ended_at, "
+            "targets) VALUES (%s, %s, 'shop', 'architecture', 'r', 'applied', '[]', 'claude', 'm', '{}', "
+            "1, %s, 'd', 'p', 'b', 'k', 0, clock_timestamp(), clock_timestamp(), %s)",
+            (call, uuid.UUID(run), uuid.uuid7(), json.dumps({"given": [], "claims": [], "deferred": ["claim:x"]})),
+        )  # fmt: skip
+    outcome = {"call": str(call), "state": "applied"}
+    assert await refresh_flow._after_stage(handing.database, run, first, str(call), outcome) is True
+    assert (
+        await refresh_flow._after_stage(handing.database, run, first, str(call), outcome) is False
+    )
+    async with handing.database.connection() as connection:
+        after = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert sum(1 for each in after if each["target"].get("deferred_from")) == 1
+
+
+async def test_a_replayed_publication_says_what_is_accepted_now(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-8-B2.7: version 2 was this refresh's; version 3 is accepted now."""
+    from tests.integration.person import with_no_terminal
+
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    first = await refresh_flow.advance(handing.database, run, StandIn(handing.database))
+    assert first["state"] == "published" and first["theory"]["version"] == 2
+    other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    assert (await theory.publish(handing.database, "shop", other))["version"] == 3
+    replayed = await refresh_flow.advance(handing.database, run, StandIn(handing.database))
+    assert replayed["state"] == "accepted" and replayed["theory"]["version"] == 2
+    assert replayed["theory"]["accepted_now"]["version"] == 3
+
+
+async def test_what_one_run_could_not_list_is_compared_again_by_the_next(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B2.8: not being listed was never a change."""
+    by_key = await understood(handing)
+    await accepted_after(handing)
+    capped = await refresh.start(
+        handing.database, runs.Asked(shop, limits=inventory.Limits(files=1))
+    )
+    assert by_key["app"] in capped["unknown"]
+    assert (await theory.publish(handing.database, "shop", capped["run"]))["state"] == "accepted"
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    again = await shown_of(handing, (await refreshed(handing, shop))["run"])
+    assert (again["app"]["lifecycle"], again["app"]["impact"]) == ("current", None)
+    assert again["app"]["citations"][0]["stale"] is None
+
+
+async def test_history_and_current_evidence_of_the_same_bytes_are_apart(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B2.9: a claim checked now does not inherit an old citation's staleness."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    second = (await refreshed(handing, shop))["run"]
+    assert (await theory.publish(handing.database, "shop", second))["state"] == "accepted"
+    git(shop, "checkout", "HEAD~1", "--", "billing/vat.py")
+    back = commit(shop)
+    third = (await refreshed(handing, shop))["run"]
+    on_third = Handing(handing.database, third, back, handing.content)
+    receipt = await on_third.hand_in([on_third.claim("fresh", CODE, [2, 2], scope="billing")], [])
+    assert receipt["refused"] == [], receipt["refused"]
+    shown = await shown_of(handing, third)
+    assert shown["fresh"]["citations"][0]["stale"] is None
+    assert shown["rate"]["lifecycle"] == "stale" and shown["rate"]["citations"][0]["stale"]
+
+
+async def test_a_dirty_dry_run_finds_what_the_refresh_finds(handing: Handing, shop: Path) -> None:
+    """I-8-B2.12: the preview compares the working bytes it read."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("# VAT\n" + (shop / "billing" / "vat.py").read_text())
+    asked = runs.Asked(shop, include_dirty=True)
+    preview = await refresh.start(handing.database, asked, dry_run=True)
+    real = await refresh.start(handing.database, asked)
+    assert (preview["stale"], preview["unknown"]) == (real["stale"], real["unknown"])
+    assert preview["stale"] == []
+
+
+def test_targets_are_chosen_whole_within_a_briefings_share() -> None:
+    """I-8-B2.13: forty long statements do not make a briefing too large to send."""
+    many = [
+        {"target": f"claim:{n}", "claim": str(n), "kind": "behaviour", "scope": "billing",
+         "statement": "x" * 1800, "state": "stale", "origins": []}
+        for n in range(40)
+    ]  # fmt: skip
+    chosen = resolutions._fitting(many, resolutions.claims_section)
+    assert 0 < len(chosen) < 40
+    assert len(resolutions.claims_section(chosen).encode()) <= resolutions.BUDGET
+
+
+async def test_a_path_the_baseline_left_out_is_newly_listed_and_changes_nothing(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B2.10: wider coverage is not a change: a configuration file the baseline did
+    not list makes nothing doubtful."""
+    from tests.integration.test_ingest_behaviours import SETTING
+
+    await understood(handing)
+    first = await accepted_after(handing)
+    whole = await runs.read(handing.database, handing.identity)
+    assert whole is not None
+    capped = {**whole, "rows": [each for each in whole["rows"] if each["path"] != SETTING],
+              "gaps": [{"directory": ".", "what": "unexamined", "reason": "a limit"}]}  # fmt: skip
+    async with handing.database.connection() as connection:
+        compared = await refresh.compare(connection, capped, whole, first["content"], {}, {}, {})
+    assert compared["changed"][SETTING] == "newly listed" and compared["wide"] == []
+    assert all(each["state"] == "current" for each in compared["claims"].values())
