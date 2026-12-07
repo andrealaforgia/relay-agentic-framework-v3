@@ -3069,6 +3069,7 @@ ON_INGEST = {
     ),
     "ingest_challenge": frozenset({"asked", "claim", "run", "body", "as_shown"}),
     "ingest_challenge_resolve": frozenset({"asked", "challenge", "kind", "text", "as_shown"}),
+    "ingest_release": frozenset({"asked", "call", "as_shown"}),
 }
 
 
@@ -3088,7 +3089,29 @@ async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receip
         if (seen := answer_again(action, await _recorded(connection, action))) is not None:
             return seen
         try:
-            if action.action == "ingest_limit":
+            if action.action == "ingest_release":
+                from relay.ingest import calls as ingest_calls
+                from relay.ingest.runs import Refused as CannotRelease
+
+                released = await ingest_calls.release(
+                    connection, project_id, said["call"], said["as_shown"],
+                    action.principal.identity, action.request_id,
+                )  # fmt: skip
+                if released is None:
+                    try:
+                        await ingest_calls.releasable(connection, project_id, said["call"])
+                        why = "the call has changed since it was shown"
+                    except CannotRelease as refused:
+                        why = str(refused)
+                    receipt = Receipt("stale", f"nothing changed: {why}")
+                else:
+                    receipt = Receipt(
+                        "effective",
+                        f"call {said['call']} of run {released['run_id']} is released: the run may "
+                        "admit its next call. Its provider's end is not observed, and is still "
+                        "looked for on the host it was made on",
+                    )
+            elif action.action == "ingest_limit":
                 found = await approvals.allowance(connection, project_id, said["run"], lock=True)
                 if found is None:
                     raise ActionRefused(f"{project_id} has no ingestion run {said['run']}")

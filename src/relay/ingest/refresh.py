@@ -851,6 +851,16 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             "UPDATE ingestion_runs SET refresh_state = 'carried', refresh = %s WHERE run_id = %s",
             (Jsonb(json.loads(json.dumps(record, default=str))), new["run_id"]),
         )
+        if was_accepted:
+            # What the run of the accepted version still owed is displaced by this carry:
+            # its work is now this run's. A comparison with an older publication, not
+            # the accepted one, displaces nothing (I-10, C-4).
+            await connection.execute(
+                "UPDATE ingest_operations SET state = 'superseded', superseded_by = %s, why = %s, "
+                "updated_at = clock_timestamp() WHERE run_id = %s "
+                "AND state IN ('requested', 'owed', 'bound', 'kept')",
+                (new["run_id"], f"refresh {run} carried its run", accepted["run_id"]),
+            )
         await append_event(
             connection, new["project_id"], "ingest.refresh.carried", subject_id=run,
             payload={"run": run, "baseline": baseline, "carried": carried},

@@ -532,8 +532,16 @@ async def publish(
             run_now = inputs["run"]
             # What is kept of a refusal is its codes: the operator is told the rest.
             state, why = "accepted", list(codes)
+            abandoned = await (
+                await connection.execute(
+                    "SELECT abandoned_at FROM ingestion_runs WHERE run_id = %s", (identity,)
+                )
+            ).fetchone()
             if codes:
                 state = "failed"
+            elif abandoned is not None and abandoned["abandoned_at"] is not None:
+                # Abandoned while it was built: nothing of the run is accepted (C-9).
+                state, why = "superseded", ["its run was abandoned"]
             elif again != input_identity:
                 state, why = "superseded", ["what it was built from changed before it was accepted"]
             elif (None if current is None else current["theory_id"]) != (
@@ -638,6 +646,16 @@ async def publish(
                          "state": state, "reasons": why, "digest": digest,
                          "input_identity": input_identity},
             )  # fmt: skip
+            if state == "accepted":
+                # Section 9's assessment, by reference: the theory and the digest of the
+                # assessment it keeps, never the assessment itself (C-9).
+                await append_event(
+                    connection, project, "ingest.readiness.assessed",
+                    subject_id=str(made["theory_id"]),
+                    payload={"theory": str(made["theory_id"]), "version": version,
+                             "assessment": hashlib.sha256(json.dumps(
+                                 content["readiness"], sort_keys=True, default=str).encode()).hexdigest()},
+                )  # fmt: skip
     await at("accepted")
     # Which version these inputs made, and which is accepted now: two facts, which a
     # replay of an older publication shows to differ (I-7-B3.8).

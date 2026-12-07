@@ -29,6 +29,7 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any, Protocol
 
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from relay.application import budgets
@@ -99,6 +100,181 @@ class NoAllowance(Refused):
 
 class NotBounded(Refused):
     code = 5
+
+
+DISCOVERY = (STAGE, BEHAVIOUR)
+
+
+def operation_key(stage: str, asked: tuple[str, ...]) -> str:
+    """A discovery's identity in its run: its stage and its selection, normalised as the
+    package is built from it, `.` for the whole run (I-10, C-1)."""
+    return f"{stage}:{','.join(asked) or '.'}"
+
+
+async def _operation(
+    connection: Connection, run: dict[str, Any], key: str, *, lock: bool = False
+) -> dict[str, Any]:
+    """The run's operation of this key, made if it is not there yet: one row for its
+    whole life, whoever asks and however often (I-10, C-1)."""
+    await connection.execute(
+        "INSERT INTO ingest_operations (operation_id, run_id, project_id, kind, key, state) "
+        "VALUES (%s, %s, %s, 'discovery', %s, 'owed') ON CONFLICT (run_id, kind, key) DO NOTHING",
+        (uuid.uuid7(), run["run_id"], run["project_id"], key),
+    )
+    row = await (
+        await connection.execute(
+            "SELECT * FROM ingest_operations WHERE run_id = %s AND kind = 'discovery' AND key = %s"
+            + (" FOR UPDATE" if lock else ""),
+            (run["run_id"], key),
+        )
+    ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+async def _after(
+    connection: Connection, call: uuid.UUID, state: str, why: str | None = None
+) -> None:
+    """What a call's end makes of its operation, where the call is still its current
+    attempt. Supersession and abandonment stand, whatever the attempt ends as (C-3)."""
+    following = {"applied": "done", "kept": "kept"}.get(state, "owed")
+    await connection.execute(
+        "UPDATE ingest_operations SET state = %s, why = %s, updated_at = clock_timestamp() "
+        "WHERE attempt = %s AND state = 'bound'",
+        (following, why, call),
+    )
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """What an admission binds a discovery call to: its operation's key, the attempt it
+    retries if any, and the request that asked for it."""
+
+    key: str
+    retry: str | None
+    request_id: str | None
+
+
+def _may_attempt(operation: dict[str, Any], retry: str | None) -> None:
+    """Whether a discovery may be attempted now, as its operation stands. A reply kept
+    without effect is not followed by another call unless the retry names it (C-3)."""
+    state = operation["state"]
+    if state in ("superseded", "abandoned"):
+        raise Refused(
+            f"discovery {operation['key']} of run {operation['run_id']} is {state}"
+            + (f": {operation['why']}" if operation["why"] else "")
+            + ". Nothing was sent"
+        )
+    if state == "kept" and retry != str(operation["attempt"]):
+        raise Refused(
+            f"the last attempt of discovery {operation['key']}, call {operation['attempt']}, "
+            f"was kept without effect: {operation['why']}. `--retry {operation['attempt']}` "
+            "makes another. Nothing was sent"
+        )
+    if retry is not None and (state != "kept" or retry != str(operation["attempt"])):
+        # Two retries of one kept attempt make one successor: the second is told it
+        # (C-2).
+        raise Refused(
+            f"call {retry} is not the kept attempt of discovery {operation['key']}: its "
+            f"current attempt is call {operation['attempt']}, {state}. Nothing was sent"
+        )
+
+
+async def _replay(pool: Pool, project: str, request_id: str) -> dict[str, Any] | None:
+    """What a request already asked for came to: its call's outcome, applied if it was
+    returned and not yet applied. None where the request made no call (C-2)."""
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT call_id, state, reason FROM ingest_calls WHERE project_id = %s "
+                "AND request_id = %s",
+                (project, request_id),
+            )
+        ).fetchone()
+    if row is None:
+        return None
+    if row["state"] in ("returned", "applied", "unusable", "kept"):
+        outcome = await apply(pool, row["call_id"])
+    else:
+        outcome = {"state": row["state"], "reason": row["reason"]}
+    return {**await account_of(pool, row["call_id"]), **outcome, "call": str(row["call_id"]),
+            "replayed": True, "request_id": request_id}  # fmt: skip
+
+
+async def releasable(connection: Connection, project: str, call: str) -> dict[str, Any]:
+    """A call the Product Owner may release, as it stands: `uncertain`, past its
+    deadline, and its provider's end not observed (D-43, C-5). Raises `Refused`, saying
+    why, for any other."""
+    try:
+        identity = uuid.UUID(call)
+    except ValueError:
+        raise Refused(f"{call} is not a call's identity") from None
+    row = await (
+        await connection.execute(
+            "SELECT call_id, run_id, state, issued_token, process_host, gives_up_at, started_at, "
+            "provider_ended_at, released_at, released_by, clock_timestamp() > gives_up_at AS expired "
+            "FROM ingest_calls WHERE call_id = %s AND project_id = %s",
+            (identity, project),
+        )
+    ).fetchone()  # fmt: skip
+    if row is None:
+        raise Refused(f"{project} has no ingestion call {call}")
+    if row["provider_ended_at"] is not None:
+        raise Refused(f"call {call}'s provider was seen to end: there is nothing to release")
+    if row["released_at"] is not None:
+        raise Refused(f"call {call} was already released, by {row['released_by']}")
+    if row["state"] != "uncertain" or not row["expired"]:
+        raise Refused(
+            f"call {call} is {row['state']}"
+            + ("" if row["expired"] else ", and its deadline has not passed")
+            + ": only an uncertain call past its deadline is released"
+        )
+    return dict(row)
+
+
+def release_as_shown(row: dict[str, Any]) -> str:
+    """What a release is held to: the call, the token it was issued, and its state."""
+    return f"{row['call_id']}:{row['issued_token']}:{row['state']}:expired"
+
+
+async def release(
+    connection: Connection, project: str, call: str, as_shown: str, by: str, request_id: str
+) -> dict[str, Any] | None:
+    """Record, under the ingest lock, that the Product Owner says this call's provider
+    has ended. Its observed end stays unrecorded, and is still looked for: a release is
+    not an observation (D-43, C-5). None where the call is not as it was shown."""
+    await runs._lock(connection, project)
+    try:
+        row = await releasable(connection, project, call)
+    except Refused:
+        return None
+    if release_as_shown(row) != as_shown:
+        return None
+    await connection.execute(
+        "UPDATE ingest_calls SET released_at = clock_timestamp(), released_by = %s, release = %s "
+        "WHERE call_id = %s",
+        (by, Jsonb({"request": request_id, "as_shown": as_shown,
+                    "why": "the Product Owner says its provider has ended"}), row["call_id"]),
+    )  # fmt: skip
+    await append_event(
+        connection, project, "ingest.call_released", subject_id=str(row["run_id"]),
+        payload={"call": call, "run": str(row["run_id"]), "by": by, "request": request_id},
+    )  # fmt: skip
+    return row
+
+
+async def _requested(pool: Pool, run: dict[str, Any], key: str, why: str) -> None:
+    """A discovery asked for and refused before anything was admitted: on record as
+    requested, with why, so that a resume knows it is owed (C-1, C-8)."""
+    async with pool.connection() as connection, connection.transaction():
+        await runs._lock(connection, run["project_id"])
+        operation = await _operation(connection, run, key, lock=True)
+        if operation["state"] in ("owed", "requested"):
+            await connection.execute(
+                "UPDATE ingest_operations SET state = 'requested', why = %s, "
+                "updated_at = clock_timestamp() WHERE operation_id = %s",
+                (why, operation["operation_id"]),
+            )
 
 
 class Provider(Protocol):
@@ -656,7 +832,8 @@ async def recover(
     the provider or of the Archaeologist: only where packages are (I-3.1, I-3.6,
     I-3-R3.2, I-3-B1.3, I-3-B1.7)."""
     done: dict[str, list[str]] = {
-        "uncertain": [], "applied": [], "unusable": [], "removed": [], "still_running": [],
+        "uncertain": [], "applied": [], "unusable": [], "kept": [], "removed": [],
+        "still_running": [],
     }  # fmt: skip
     async with pool.connection() as connection:
         ours = await (
@@ -689,8 +866,10 @@ async def recover(
         async with pool.connection() as connection, connection.transaction():
             if owed:
                 await connection.execute(
+                    # An observed end stands: an inconclusive look never clears it (C-5).
                     "UPDATE ingest_calls SET process_group = %s, process_started = %s, "
-                    "provider_ended_at = CASE WHEN %s THEN clock_timestamp() END, "
+                    "provider_ended_at = coalesce(provider_ended_at, "
+                    "CASE WHEN %s THEN clock_timestamp() END), "
                     # A process was recorded for it: it was launched (I-3-B2.6).
                     "launched_at = CASE WHEN %s THEN coalesce(launched_at, started_at) "
                     "ELSE launched_at END WHERE call_id = %s",
@@ -724,6 +903,7 @@ async def recover(
                 )
             ).fetchone()
             if taken is not None:
+                await _after(connection, identity, "uncertain", "its caller was gone")
                 await append_event(
                     connection, project, "ingest.call_ended", subject_id=str(taken["run_id"]),
                     payload={"call": str(identity), "run": str(taken["run_id"]),
@@ -739,9 +919,9 @@ async def recover(
     for call in ours:
         if call["state"] == "returned":
             outcome = await apply(pool, call["call_id"])
-            done["applied" if outcome["state"] == "applied" else "unusable"].append(
-                str(call["call_id"])
-            )
+            done[
+                outcome["state"] if outcome["state"] in ("applied", "kept") else "unusable"
+            ].append(str(call["call_id"]))
     # And a review whose round has had its three attempts for nothing is ended, here
     # as wherever it is found (I-6-B2.4).
     from relay.ingest import reviews  # it imports this module
@@ -759,9 +939,9 @@ async def resume(
     (I-3-B2.4, I-4.7). It needs nothing of the stage asked for: not its role, its
     definition or its client. None where nothing was waiting."""
     recovered = await recover(pool, project, packages, run)
-    if not (recovered["applied"] or recovered["unusable"]):
+    if not (recovered["applied"] or recovered["unusable"] or recovered["kept"]):
         return None, recovered
-    finished = uuid.UUID((recovered["applied"] or recovered["unusable"])[-1])
+    finished = uuid.UUID((recovered["applied"] or recovered["unusable"] or recovered["kept"])[-1])
     outcome = await apply(pool, finished)
     return (
         {**await account_of(pool, finished), **outcome, "call": str(finished),
@@ -867,16 +1047,26 @@ async def discover(
     hold: Callable[[str], Awaitable[None]] | None = None,
     prepared: Prepared | None = None,
     admitted: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
+    request_id: str | None = None,
+    retry: str | None = None,
 ) -> dict[str, Any]:
     """Make one call of the means' stage on a run, and apply what it returns. Or, with
     `dry_run`, say what would be given and to whom: nothing is written, recovered,
-    removed or called. `hold` is for tests: awaited at named points on the way."""
+    removed or called. `hold` is for tests: awaited at named points on the way.
+
+    `request_id` names what the operator asked for: the same request sent again is the
+    same call, whatever became of it, and makes no other (I-10, C-2). `retry` names the
+    attempt a discovery whose reply was kept without effect is tried again after."""
 
     async def at(point: str) -> None:
         if hold is not None:
             await hold(point)
 
     found = await _eligible_run(pool, project, run)
+    if request_id is not None and not dry_run:
+        replayed = await _replay(pool, project, request_id)
+        if replayed is not None:
+            return replayed
     # What earlier commands left of this run is put right first, and of no other run: a
     # command about one run changes nothing of another (I-3-B1.7). A dry run recovers
     # nothing, at whichever stage (I-4-R3.4).
@@ -890,6 +1080,14 @@ async def discover(
     # Scopes are a union, and `.` is everything the run has: with it, nothing narrows
     # (I-3-B3.10).
     asked = () if "." in selectors else tuple(sorted(selectors))
+    # A discovery is an operation of its run; a review's call is its attempt's.
+    key = (
+        operation_key(means.stage, asked) if prepared is None and means.stage in DISCOVERY else None
+    )
+    if key is not None and not dry_run:
+        async with pool.connection() as connection:
+            operation = await _operation(connection, found, key)
+        _may_attempt(operation, retry)
     async with pool.connection() as connection:
         approval = await approvals.latest(connection, project, means.provider)
         if approval is None or not approval["in_force"]:
@@ -913,7 +1111,12 @@ async def discover(
                 "nobody has stated what policy this host is given from elsewhere: "
                 "`relay policy state` first"
             )
-        await _headroom(connection, found)
+        try:
+            await _headroom(connection, found)
+        except NoAllowance as refused:
+            if key is not None and not dry_run:
+                await _requested(pool, found, key, str(refused))
+            raise
         if found["forgotten_at"] is not None and found["include_dirty"]:
             raise Refused(f"run {run_id} was forgotten: the bytes it kept are gone")
         made = (
@@ -986,10 +1189,23 @@ async def discover(
         try:
             # With the call, in the one admitting transaction, whatever its caller binds
             # it to: a review's attempt is there if and only if its call is (I-6-B1.5).
-            await _admit(
-                pool, means, found, approval, made, briefing, asked, bounds, boundary, call,
-                token, _with_targets(targets, admitted),
-            )  # fmt: skip
+            try:
+                await _admit(
+                    pool, means, found, approval, made, briefing, asked, bounds, boundary, call,
+                    token, _with_targets(targets, admitted),
+                    attempt=None if key is None else Attempt(key, retry, request_id),
+                )  # fmt: skip
+            except NoAllowance as refused:
+                if key is not None:
+                    await _requested(pool, found, key, str(refused))
+                raise
+            except UniqueViolation:
+                # The same request, admitted meanwhile by another command: its call is
+                # this request's, and no other is made (C-2).
+                replayed = await _replay(pool, project, request_id) if request_id else None
+                if replayed is None:
+                    raise
+                return replayed
             outcome = await _carry_out(
                 pool, provider, means, found,
                 # A review's evidence is in its briefing: its working directory is empty.
@@ -1037,6 +1253,7 @@ async def _admit(
     briefing: str, asked: tuple[str, ...], bounds: Confinement, boundary: str, call: uuid.UUID,
     token: uuid.UUID,
     within: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
+    attempt: Attempt | None = None,
 ) -> None:  # fmt: skip
     """Admit the call: one transaction, in which everything that authorises sending this
     package is read again, by the database's clock, under the project's gate lock and the
@@ -1049,11 +1266,14 @@ async def _admit(
         await runs._lock(connection, project)
         now = await (
             await connection.execute(
-                "SELECT state, forgotten_at, on_trunk FROM ingestion_runs WHERE run_id = %s FOR UPDATE",
+                "SELECT state, forgotten_at, on_trunk, abandoned_at FROM ingestion_runs "
+                "WHERE run_id = %s FOR UPDATE",
                 (run["run_id"],),
             )
         ).fetchone()
         assert now is not None
+        if now["abandoned_at"] is not None:
+            raise Refused(f"run {run['run_id']} was abandoned: nothing is admitted for it")
         if now["forgotten_at"] != run["forgotten_at"] or now["state"] != "published":
             raise Refused(
                 f"run {run['run_id']} changed while its package was assembled: run it again"
@@ -1081,8 +1301,11 @@ async def _admit(
         ).fetchone()
         owed = await (
             await connection.execute(
+                # Released by the Product Owner, it holds nothing up: its end is still
+                # looked for, apart (D-43).
                 "SELECT call_id, process_host FROM ingest_calls WHERE run_id = %s "
-                "AND state <> 'intended' AND provider_ended_at IS NULL ORDER BY started_at LIMIT 1",
+                "AND state <> 'intended' AND provider_ended_at IS NULL AND released_at IS NULL "
+                "ORDER BY started_at LIMIT 1",
                 (run["run_id"],),
             )
         ).fetchone()
@@ -1098,7 +1321,9 @@ async def _admit(
                     else ""
                 )
                 + ": nothing was launched and nothing charged. `relay ingest discover "
-                "--finish`, on the host it was made on, looks for it again"
+                "--finish`, on the host it was made on, looks for it again. If that host is "
+                f"gone for good, `relay ingest release {owed['call_id']}`, with the passphrase, "
+                "records that you say its provider has ended"
             )
         if under_way is not None:
             # One live call a run. Its owner is there, or recovery would have taken it.
@@ -1111,8 +1336,8 @@ async def _admit(
             "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, owner, scopes, "
             "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
             "remote_policy, briefing_digest, package_digest, package_bytes, process_host, "
-            "reply_schema, gives_up_at) VALUES "
-            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "reply_schema, issued_token, request_id, gives_up_at) VALUES "
+            "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
             "clock_timestamp() + make_interval(secs => %s))",
             (
                 call, run["run_id"], project, means.stage, STAGES[means.stage][0], token,
@@ -1123,9 +1348,30 @@ async def _admit(
                 approval["revision"], passed, boundary, policy,
                 hashlib.sha256(briefing.encode()).hexdigest(), made.digest,
                 made.size + len(briefing.encode()), HOST, STAGES[means.stage][1],
+                token, None if attempt is None else attempt.request_id,
                 means.timeout + 120,
             ),
         )  # fmt: skip
+        if attempt is not None:
+            # Bound to its operation, under the ingest lock and with the call: decided
+            # here, whatever any command saw before (C-1).
+            operation = await _operation(connection, run, attempt.key, lock=True)
+            _may_attempt(operation, attempt.retry)
+            if operation["state"] == "bound":
+                raise Refused(
+                    f"discovery {attempt.key} of run {run['run_id']} has call "
+                    f"{operation['attempt']} under way: nothing was launched and nothing charged"
+                )
+            await connection.execute(
+                "UPDATE ingest_operations SET state = 'bound', attempt = %s, "
+                "attempts = attempts || %s, why = NULL, updated_at = clock_timestamp() "
+                "WHERE operation_id = %s",
+                (call, Jsonb([str(call)]), operation["operation_id"]),
+            )
+            await connection.execute(
+                "UPDATE ingest_calls SET operation_id = %s WHERE call_id = %s",
+                (operation["operation_id"], call),
+            )
         async with connection.cursor() as cursor:
             await cursor.executemany(
                 "INSERT INTO ingest_call_files (call_id, path, given, identity, digest, redacted, "
@@ -1211,7 +1457,20 @@ async def _end(
             )
         ).fetchone()  # fmt: skip
         if ended is None:
-            return False  # recovery has it: nothing is this caller's to say any more
+            # Recovery has it: nothing is this caller's to say any more. What it would
+            # have said is kept, against the token it was given, and does nothing
+            # (D-42, C-3).
+            if reply is not None:
+                await connection.execute(
+                    "INSERT INTO ingest_call_late_results (call_id, token, digest, reply) "
+                    "SELECT call_id, %s, %s, %s FROM ingest_calls WHERE call_id = %s "
+                    "AND issued_token = %s ON CONFLICT DO NOTHING",
+                    (token, hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest(),
+                     Jsonb(reply), call, token),
+                )  # fmt: skip
+            return False
+        if state != "returned":
+            await _after(connection, call, state, _kept(reason))
         if state != "uncertain":
             await budgets.settle(
                 connection, call,
@@ -1383,6 +1642,25 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
             )
         ).fetchone()
         assert row is not None
+        if row["state"] == "kept":
+            return {"state": "kept", "reason": row["reason"], "receipt": _kept_receipt(row)}
+        if row["state"] == "returned":
+            why = await _without_authority(connection, dict(row))
+            if why is not None:
+                # Kept, whole, as the attempt's evidence, and of no effect (AC-11, C-3).
+                await connection.execute(
+                    "UPDATE ingest_calls SET state = 'kept', reason = %s WHERE call_id = %s",
+                    (why, call),
+                )
+                await _after(connection, call, "kept", why)
+                await append_event(
+                    connection, about["project_id"], "ingest.call_ended",
+                    subject_id=str(about["run_id"]),
+                    payload={"call": str(call), "run": str(about["run_id"]), "state": "kept",
+                             "reason": why},
+                )  # fmt: skip
+                return {"state": "kept", "reason": why,
+                        "receipt": _kept_receipt({**dict(row), "reason": why})}  # fmt: skip
         if row["reply_schema"] == "review/1":
             # A reviewer's reply settles its round, if its attempt is the one owed: its
             # own handler, done once however many finishers race for it (I-6.4).
@@ -1487,12 +1765,56 @@ async def apply(pool: Pool, call: uuid.UUID) -> dict[str, Any]:
                 "UPDATE ingest_calls SET state = 'unusable', reason = %s WHERE call_id = %s",
                 (why, call),
             )
+            await _after(connection, call, "unusable", why)
             return {"state": "unusable", "reason": why, "receipt": None}
         await connection.execute(
             "UPDATE ingest_calls SET state = 'applied', proposal_id = %s WHERE call_id = %s",
             (uuid.UUID(receipt["proposal"]), call),
         )
+        await _after(connection, call, "applied")
     return {"state": "applied", "reason": None, "receipt": receipt}
+
+
+async def _without_authority(connection: Connection, row: dict[str, Any]) -> str | None:
+    """Why a returned reply may not take effect, or None where it may: it was made
+    durable under its lease, its run was not abandoned, and its operation is still owed
+    and this call is its current attempt (D-42, C-3). Read under the ingest lock."""
+    if row["lease_rule"] and row["ended_at"] > row["gives_up_at"]:
+        return (
+            f"its reply was recorded at {row['ended_at']:%Y-%m-%d %H:%M:%S %Z}, after its "
+            f"lease ended at {row['gives_up_at']:%H:%M:%S %Z}"
+        )
+    run = await (
+        await connection.execute(
+            "SELECT abandoned_at FROM ingestion_runs WHERE run_id = %s", (row["run_id"],)
+        )
+    ).fetchone()
+    if run is not None and run["abandoned_at"] is not None:
+        return "its run was abandoned"
+    if row["operation_id"] is not None:
+        operation = await (
+            await connection.execute(
+                "SELECT state, attempt, why FROM ingest_operations WHERE operation_id = %s FOR UPDATE",
+                (row["operation_id"],),
+            )
+        ).fetchone()
+        if operation is not None and (
+            operation["state"] != "bound" or operation["attempt"] != row["call_id"]
+        ):
+            return f"its operation is {operation['state']}" + (
+                f": {operation['why']}" if operation["why"] else ""
+            )
+    return None
+
+
+def _kept_receipt(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A reply kept without effect, as its receipt says it: the attempt, what it was
+    pinned to, that its reply is retained, and why it did nothing (C-3)."""
+    return {
+        "kept": True, "call": str(row["call_id"]), "run": str(row["run_id"]),
+        "package": row["package_digest"], "reply_retained": row["reply"] is not None,
+        "why": row["reason"], "authoritative": False,
+    }  # fmt: skip
 
 
 async def reasons_of(pool: Pool, calls: list[str]) -> dict[str, str]:

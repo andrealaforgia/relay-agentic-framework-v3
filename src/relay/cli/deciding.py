@@ -426,7 +426,32 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
     typed = (asked or "").split("|")
     doing = typed[0]
     try:
-        if doing == "limit" and len(typed) == 4:
+        if doing == "release" and len(typed) == 2:
+            from relay.ingest import calls as ingest_calls
+
+            async with relay.pool.connection() as connection:
+                row = await ingest_calls.releasable(connection, project_id, typed[1])
+            identity = str(row["call_id"])
+            where = row["process_host"] or "a host Relay did not record"
+            shown = (
+                f"In {project_id}, you are about to release ingestion call {identity} of run "
+                f"{row['run_id']}.\n\n"
+                f"It was made on {where} at {row['started_at']:%Y-%m-%d %H:%M:%S %Z}, with owner "
+                f"token {row['issued_token']}. Its deadline passed at "
+                f"{row['gives_up_at']:%Y-%m-%d %H:%M:%S %Z}, and its caller is gone. Whether its "
+                "provider has ended is not known: it may still be running, and spending.\n\n"
+                "What a release does: you say its provider has ended, and the run may admit its "
+                "next call. It does not record that the provider ended, and Relay still looks "
+                "for it on the host it was made on; if that host returns, its next ingest "
+                "command ends what it finds and records the end.\n\n"
+                "What it does not do: it ends nothing, and counts no cost as known.\n"
+            )
+            action = "ingest_release"
+            payload = {"asked": asked or "", "call": identity,
+                       "as_shown": ingest_calls.release_as_shown(row)}  # fmt: skip
+            to = f"release ingestion call {identity} of {project_id}"
+            basis = f"ingest:release:{payload['as_shown']}"
+        elif doing == "limit" and len(typed) == 4:
             run, calls, cost = typed[1], typed[2], typed[3]
             approvals.limit_of(calls, money=False)
             approvals.limit_of(cost, money=True)
@@ -840,8 +865,8 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
             basis = f"ingest:{doing}:{identity}:{held_to}"
         else:
             raise CannotDecide(
-                "an ingest decision is `allow` a provider, `disallow` one, `limit` a run, or "
-                "`verify allow` or `verify disallow` a command"
+                "an ingest decision is `allow` a provider, `disallow` one, `limit` a run, "
+                "`release` a call, or `verify allow` or `verify disallow` a command"
             )
     except (approvals.Refused, IngestRefused) as refused:
         raise CannotDecide(str(refused)) from None

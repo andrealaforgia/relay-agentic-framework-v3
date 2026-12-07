@@ -76,6 +76,7 @@ async def test_a_run_records_its_snapshot_and_inventory_and_publishes_what_it_re
     assert done.notes == [] and done.summary["commit"] == commit
     assert done.summary["provider_calls"] == 0 and done.summary["readiness"] == "not assessed"
     assert await events(database) == [
+        "ingest.requested",
         "ingest.snapshot_pinned",
         "ingest.inventory_completed",
         "ingest.completed",

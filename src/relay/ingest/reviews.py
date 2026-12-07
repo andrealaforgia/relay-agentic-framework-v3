@@ -1499,7 +1499,9 @@ def section(found: dict[str, Any]) -> list[str]:
 
 # Making a review, and its rounds.
 
-NO_REPLY = ("gave_nothing", "unusable", "not_started", "uncertain")
+# A reply kept without effect (I-10, C-3) is no usable reply either: its round may be
+# tried again.
+NO_REPLY = ("gave_nothing", "unusable", "not_started", "uncertain", "kept")
 
 
 class Reviewer:

@@ -2128,7 +2128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise
     try:
         if asked.command == "ingest" and (
-            asked.words[:1] in (["allow"], ["disallow"], ["limit"])
+            asked.words[:1] in (["allow"], ["disallow"], ["limit"], ["release"])
             or asked.words[:2] in (["verify", "allow"], ["verify", "disallow"])
             or asked.words[:1] == ["answer"]
         ):

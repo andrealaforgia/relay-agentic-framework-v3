@@ -1,13 +1,15 @@
 """`relay ingest`: an inventory of an existing repository (docs/INGEST.md, slice I-1).
 
     relay ingest [PATH] [--scope S]... [--include-dirty] [--dry-run] [--json]
-    relay ingest status [--run RUN] | report [--run RUN] | resume RUN | forget RUN
+    relay ingest status [--run RUN] | report [--run RUN] | resume RUN | forget RUN | abandon RUN
     relay ingest claims [--run RUN] [--status S] [--disputed]
     relay ingest claims propose FILE | show CLAIM | publish
     relay ingest proposals [--run RUN]
     relay ingest allow PROVIDER [--days N] [--with-uncommitted] | disallow PROVIDER | allowed
     relay ingest limit RUN [--calls N] [--budget USD]
+    relay ingest release CALL
     relay ingest discover [--run RUN] [--scope S]... [--dry-run] [--finish]
+                          [--request-id ID] [--retry CALL]
     relay ingest architecture [--run RUN]
     relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]
     relay ingest refresh [--since REVISION] [--dry-run] [--full] [--include-dirty]
@@ -67,7 +69,7 @@ from relay.persistence.database import Pool
 
 SCHEMA = "relay.ingest.status/1"
 SUBCOMMANDS = (
-    "status", "report", "resume", "forget", "claims", "proposals", "allowed", "discover",
+    "status", "report", "resume", "forget", "abandon", "claims", "proposals", "allowed", "discover",
     "architecture", "behaviours", "verify", "questions", "ask", "review", "reviews",
     "publish", "readiness", "handoff-check", "refresh", "history",
 )  # fmt: skip
@@ -131,7 +133,9 @@ def add_parser(commands: Any, which: str) -> None:
         help="for allow: also cover uncommitted source that a run made with --include-dirty kept",
     )
     ingesting.add_argument("--calls", help="for limit: how many ingestion calls the run may make")
-    ingesting.add_argument("--request-id", help="for allow, disallow and limit: repeat a request")
+    ingesting.add_argument(
+        "--request-id", help="for allow, disallow, limit and discover: repeat a request"
+    )
     ingesting.add_argument(
         "--finish",
         action="store_true",
@@ -170,7 +174,9 @@ def add_parser(commands: Any, which: str) -> None:
     ingesting.add_argument(
         "--full", action="store_true", help="for refresh: reanalyse everything, even unchanged"
     )
-    ingesting.add_argument("--retry", help="for refresh --resume: a new attempt of this operation")
+    ingesting.add_argument(
+        "--retry", help="for refresh --resume and discover: a new attempt after this one"
+    )
     ingesting.add_argument("--limit", type=int, help="for history: how many versions")
     ingesting.add_argument(
         "--reconcile",
@@ -227,6 +233,7 @@ def as_a_decision(asked: argparse.Namespace) -> str:
         "allow": {"days", "with_uncommitted"},
         "disallow": set(),
         "limit": {"calls", "budget"},
+        "release": set(),
     }[doing] | {"project", "request_id", "words"}
     given = {
         name
@@ -239,7 +246,8 @@ def as_a_decision(asked: argparse.Namespace) -> str:
         raise ValueError(f"`relay ingest {doing}` does not take {named}: nothing was done")
     if len(rest) != 1:
         raise ValueError(
-            f"`relay ingest {doing}` takes one {'run' if doing == 'limit' else 'provider'}"
+            f"`relay ingest {doing}` takes one "
+            + {"limit": "run", "release": "call"}.get(doing, "provider")
         )
     if any("|" in str(each) for each in (rest[0], asked.days, asked.calls, asked.budget)):
         raise ValueError("that is not something that can be asked")
@@ -248,6 +256,8 @@ def as_a_decision(asked: argparse.Namespace) -> str:
         return f"allow|{rest[0]}|{asked.days or approvals.DEFAULT_DAYS}|{covers}"
     if doing == "disallow":
         return f"disallow|{rest[0]}"
+    if doing == "release":
+        return f"release|{rest[0]}"
     if asked.calls is None and asked.budget is None:
         raise ValueError(
             "`relay ingest limit RUN` sets --calls, --budget, or both: neither was given"
@@ -840,8 +850,12 @@ async def _discover(
     if asked.finish:
         # Bound to the run named, before anything is done; and with nothing of the
         # provider or the Archaeologist, which finishing does not need (I-3-B1.7).
-        if asked.dry_run or asked.scope:
-            return ended(2, "refused", "--finish makes no call, and takes no scope or dry run")
+        if asked.dry_run or asked.scope or asked.retry or asked.request_id:
+            return ended(
+                2,
+                "refused",
+                "--finish makes no call, and takes no scope, dry run, retry or request",
+            )
         only = None
         if asked.run is not None:
             found = await runs.read(pool, asked.run)
@@ -886,6 +900,12 @@ async def _discover(
         waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
     if waiting is not None:
         return await _discovered(asked, pool, waiting, ended)
+    if asked.request_id is not None and not asked.dry_run:
+        # A request sent again is what it came to the first time, whatever this host
+        # could launch now (C-2).
+        replayed = await calls._replay(pool, project, asked.request_id)
+        if replayed is not None:
+            return await _discovered(asked, pool, replayed, ended)
     made = await _means_for(relay, pool, packages, stage)
     if isinstance(made, str):
         return ended(2, "refused", made)
@@ -893,6 +913,7 @@ async def _discover(
     done = await calls.discover(
         pool, ClaudeAdapter(binary), means, project=project, run=run,
         scopes=tuple(asked.scope), dry_run=asked.dry_run,
+        request_id=asked.request_id, retry=asked.retry,
     )  # fmt: skip
     return await _discovered(asked, pool, done, ended)
 
@@ -923,6 +944,17 @@ async def _discovered(
             receipt = done.get("receipt")
             said = f" ({done['reason']})" if done["reason"] else ""
             print(_line("", f"call {done['call']}: {done['state']}{said}"))
+            if done.get("replayed"):
+                print(
+                    f"Request {done['request_id']} was made before, and call {done['call']} is "
+                    "its call. No call was made now."
+                )
+            if done["state"] == "kept":
+                print(
+                    f"its reply is kept as the attempt's evidence and recorded nothing. "
+                    f"`relay ingest discover --retry {done['call']}` makes another call."
+                )
+                receipt = None
             if done.get("resumed"):
                 print(
                     f"This is a call made earlier, about {done['stage']}, whose reply had "
@@ -1985,10 +2017,20 @@ async def run(
         "report": {"--run", "--project"},
         "resume": {"--retry", "--publish-partial", "--scope", "--reconcile"},
         "forget": set(),
+        "abandon": set(),
         "claims": {"--run", "--project", "--status", "--disputed"},
         "proposals": {"--run", "--project"},
         "allowed": {"--project"},
-        "discover": {"--run", "--project", "--scope", "--dry-run", "--finish", "--stage"},
+        "discover": {
+            "--run",
+            "--project",
+            "--scope",
+            "--dry-run",
+            "--finish",
+            "--stage",
+            "--request-id",
+            "--retry",
+        },
         "architecture": {"--run", "--project"},
         "behaviours": {"--run", "--project", "--conflicts", "--disputed", "--capability"},
     }[doing]
@@ -2115,7 +2157,7 @@ async def run(
                     print(invitation)
                 return ended(0, "completed", None, run=outcome.run, summary=outcome.summary,
                              warnings=outcome.notes, invitation=invitation)  # fmt: skip
-            if doing in ("resume", "forget"):
+            if doing in ("resume", "forget", "abandon"):
                 if len(words) != 1:
                     return ended(2, "refused", f"`relay ingest {doing} RUN` takes one run")
                 identity = words[0]
@@ -2292,6 +2334,18 @@ async def run(
                     for note in outcome.notes:
                         print(f"relay: warning: {note}", file=sys.stderr)
                 return ended(0, "completed", None, run=outcome.run, warnings=outcome.notes)
+            if doing == "abandon":
+                # An operator's: it gives nothing away and decides nothing of the
+                # Product Owner's; it ends a run that never made an accepted theory.
+                gone = await runs.abandon(pool, identity, "operator")
+                if not asked.json:
+                    print(
+                        f"run {identity} had already been abandoned"
+                        if gone["already"]
+                        else f"run {identity}: abandoned. No call is made for it again, no "
+                        "reply applied to it and no theory of it accepted"
+                    )
+                return ended(0, "abandoned", None, **gone)
             # forget: the Product Owner's, with their passphrase.
             terminal.say(
                 f"This removes the uncommitted file contents that ingestion run {identity} "

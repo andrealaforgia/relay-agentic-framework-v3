@@ -907,6 +907,27 @@ async def test_the_commands_as_an_operator_runs_them_with_a_stand_in_for_the_cli
         in json.loads(absent.out)["message"]
     )
     assert await count(database, "ingest_calls") == 2
+    # I-10, C-2: a request sent again is what it came to, by the command, even where
+    # this host could not launch the stage now; `--finish` takes no request.
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET request_id = 'r-1' WHERE stage = 'behaviour'"
+        )
+    replayed = with_no_terminal(
+        ["ingest", "discover", "--stage", "behaviour", "--request-id", "r-1"], shell, root
+    )
+    assert replayed.code == 0, replayed.printed
+    assert "Request r-1 was made before" in replayed.printed
+    assert await count(database, "ingest_calls") == 2
+    assert len(launched) == len((cli.parent / "launched.jsonl").read_text().splitlines())
+    finishing = ["ingest", "discover", "--finish", "--request-id", "r-1"]
+    assert with_no_terminal(finishing, shell, root).code == 2
+    (agents / "alf-atdd-developer.md").write_text(
+        "---\nname: alf-atdd-developer\ndescription: Reads.\n---\nYou read.\n"
+    )
+    retried = ["ingest", "discover", "--stage", "behaviour", "--retry", str(rows[0]["call_id"])]
+    refused = with_no_terminal([*retried, "--json"], shell, root)
+    assert refused.code == 2 and "is not the kept attempt" in json.loads(refused.out)["message"]
 
 
 async def test_what_the_first_review_of_the_built_slice_found(

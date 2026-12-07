@@ -1,12 +1,14 @@
 """Ingest, slice I-3, step 1: where a project's source may go and what a run may spend.
 Each is the Product Owner's decision, made at a terminal with the passphrase (D-34)."""
 
+# ruff: noqa: F811 - the means fixture of the call tests is used here, by its name
 from __future__ import annotations
 
 import json
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from psycopg_pool import AsyncConnectionPool
@@ -20,6 +22,7 @@ from tests.integration.person import Ran, at_a_terminal, with_no_terminal
 from tests.integration.test_commands import init
 from tests.integration.test_enrolment import PASSPHRASE
 from tests.integration.test_ingest import events
+from tests.integration.test_ingest_calls import means  # noqa: F401 - a fixture
 
 
 @pytest.fixture
@@ -286,3 +289,55 @@ async def test_what_a_run_may_spend_is_set_by_the_product_owner(
         refused = decide(wrong, [PASSPHRASE], shell, shop)
         assert refused.code != 0, wrong
     assert [str(each) for each in await allowance()] == ["6", "None", "2", "3"]
+
+
+async def test_a_call_whose_host_is_gone_is_released_by_the_product_owner(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: Any
+) -> None:
+    """I-10, D-43, C-5: a call past its deadline whose provider's end could not be seen
+    holds its run up until the Product Owner releases it, with the passphrase. A
+    release is recorded apart from an observed end, and is sent again as itself."""
+    from relay.ingest import calls
+    from tests.integration.test_ingest_calls import StandIn, allowed, claim, replying
+
+    made = with_no_terminal(["ingest", ".", "--json"], shell, shop)
+    run_id = json.loads(made.out)["run"]
+    await allowed(database, run_id)
+    first = await calls.discover(
+        database, StandIn(replying(claim("adds"))), means, project="shop", run=run_id
+    )
+    # As a call made on another host, whose caller died there, is found here.
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_calls SET state = 'uncertain', owner = NULL, provider_ended_at = NULL, "
+            "process_host = 'gone-host', gives_up_at = clock_timestamp() - interval '1 minute'"
+        )
+    provider = StandIn(replying(claim("rate")))
+    with pytest.raises(calls.Refused, match=f"relay ingest release {first['call']}"):
+        await calls.discover(database, provider, means, project="shop", run=run_id)
+    assert provider.requests == []
+
+    released = decide(["ingest", "release", first["call"]], [PASSPHRASE], shell, shop)
+    assert released.code == 0, released.printed
+    shown = " ".join(released.shown.split())
+    assert "made on gone-host" in shown and "it ends nothing, and counts no cost as known" in shown
+    assert "is released: the run may admit its next call" in released.printed
+    request = request_of(released.printed)
+    # The same request sent again is the same receipt; a fresh one changes nothing.
+    again = decide(
+        ["ingest", "release", first["call"], "--request-id", request], [PASSPHRASE], shell, shop
+    )
+    assert again.code == 0 and "is released" in again.printed, again.printed
+    fresh = decide(["ingest", "release", first["call"]], [PASSPHRASE], shell, shop)
+    assert fresh.code != 0 and "already released" in fresh.printed, fresh.printed
+    async with database.connection() as connection:
+        row = await (await connection.execute("SELECT * FROM ingest_calls")).fetchone()
+    assert row is not None and row["released_at"] is not None
+    assert row["provider_ended_at"] is None and row["release"]["request"] == request
+    assert (await events(database)).count("ingest.call_released") == 1
+    # The run admits its next call.
+    assert (await calls.discover(database, provider, means, project="shop", run=run_id))[
+        "state"
+    ] == "applied"
+    # Only an uncertain call past its deadline is released.
+    assert decide(["ingest", "release", str(uuid.uuid4())], [PASSPHRASE], shell, shop).code != 0

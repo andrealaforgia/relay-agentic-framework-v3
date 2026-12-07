@@ -336,6 +336,12 @@ async def record(
                 [(run, path, digest) for path, digest in sorted(taken.kept_by_path.items())],
             )
         about = {"run": str(run), "snapshot": str(run), "commit": head.commit}
+        # Section 9's request: a run is recorded once, in this transaction (C-9).
+        await append_event(
+            connection, source.project, "ingest.requested", subject_id=str(run),
+            payload={"run": str(run), "project": source.project, "scopes": list(asked.scopes),
+                     "working_versions_included": asked.include_dirty},
+        )  # fmt: skip
         await append_event(
             connection, source.project, "ingest.snapshot_pinned", subject_id=str(run),
             payload={**about, "branch": head.branch, "tree": head.tree,
@@ -678,6 +684,63 @@ async def status(pool: Pool, run: str, trunk_head: str | None = None) -> dict[st
         "verification": verification,
         **{name: value for name, value in beyond.items() if name != "state"},
     }
+
+
+async def abandon(pool: Pool, run: str, by: str) -> dict[str, Any]:
+    """End a run that never had an accepted theory, for good: no call is admitted for it
+    again, no reply applied and no theory of it accepted; its accounting, recovery and
+    cleanup go on. Its one terminal end, and the one `ingest.failed` (I-10, C-9)."""
+    try:
+        identity = uuid.UUID(run)
+    except ValueError:
+        raise Refused(f"there is no ingestion run {run}") from None
+    async with pool.connection() as connection, connection.transaction():
+        whose = await (
+            await connection.execute(
+                "SELECT project_id FROM ingestion_runs WHERE run_id = %s", (identity,)
+            )
+        ).fetchone()
+        if whose is None:
+            raise Refused(f"there is no ingestion run {run}")
+        await _lock(connection, whose["project_id"])
+        row = await (
+            await connection.execute(
+                "SELECT abandoned_at FROM ingestion_runs WHERE run_id = %s FOR UPDATE", (identity,)
+            )
+        ).fetchone()
+        assert row is not None
+        if row["abandoned_at"] is not None:
+            return {"run": run, "already": True, "abandoned_at": row["abandoned_at"].isoformat()}
+        accepted = await (
+            await connection.execute(
+                "SELECT t.version FROM ingest_accepted_theory a JOIN ingest_theories t "
+                "USING (theory_id) WHERE a.project_id = %s AND t.run_id = %s",
+                (whose["project_id"], identity),
+            )
+        ).fetchone()
+        if accepted is not None:
+            raise Refused(
+                f"run {run} made theory version {accepted['version']}, which is accepted: it "
+                "is not abandoned. `relay ingest refresh` brings that theory up to date"
+            )
+        ended = await (
+            await connection.execute(
+                "UPDATE ingestion_runs SET abandoned_at = clock_timestamp(), abandoned_by = %s "
+                "WHERE run_id = %s RETURNING abandoned_at",
+                (by, identity),
+            )
+        ).fetchone()
+        assert ended is not None
+        await connection.execute(
+            "UPDATE ingest_operations SET state = 'abandoned', why = 'its run was abandoned', "
+            "updated_at = clock_timestamp() WHERE run_id = %s AND state <> 'done'",
+            (identity,),
+        )
+        await append_event(
+            connection, whose["project_id"], "ingest.failed", subject_id=str(identity),
+            payload={"run": str(identity), "why": "abandoned", "by": by},
+        )  # fmt: skip
+    return {"run": run, "already": False, "abandoned_at": ended["abandoned_at"].isoformat()}
 
 
 async def forget(pool: Pool, run: str) -> dict[str, Any]:

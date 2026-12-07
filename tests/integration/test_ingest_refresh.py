@@ -1855,3 +1855,55 @@ async def test_a_claim_the_product_owner_rejected_is_given_to_be_replaced(
     assert now["adds"]["impact"]["state"] == "superseded"
     published = await theory.publish(handing.database, "shop", run)
     assert published["state"] == "accepted", published
+
+
+async def test_a_carry_supersedes_only_the_work_it_displaces(
+    handing: Handing, shop: Path, shell: dict[str, str]
+) -> None:
+    """I-10, C-4: a refresh of the accepted version supersedes what that version's run
+    still owed; a comparison with an older publication supersedes nothing."""
+    from relay.ingest import calls
+    from tests.integration.person import with_no_terminal
+
+    await understood(handing)
+    await accepted_after(handing)
+
+    async def owed(run: str) -> None:
+        async with handing.database.connection() as connection:
+            await connection.execute(
+                "INSERT INTO ingest_operations (operation_id, run_id, project_id, kind, key, state, why) "
+                "VALUES (%s, %s, 'shop', 'discovery', 'behaviour:web', 'requested', 'no allowance')",
+                (uuid.uuid7(), uuid.UUID(run)),
+            )
+
+    async def state_of(run: str) -> dict[str, Any]:
+        async with handing.database.connection() as connection:
+            row = await (
+                await connection.execute(
+                    "SELECT * FROM ingest_operations WHERE run_id = %s AND key = 'behaviour:web'",
+                    (uuid.UUID(run),),
+                )
+            ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    await owed(handing.identity)
+    # Version 2 is of a later commit, so that `--since` can name version 1's alone.
+    (shop / "NOTES.txt").write_text("notes\n")
+    commit(shop)
+    other = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, shop).out)["run"]
+    assert (await theory.publish(handing.database, "shop", other))["version"] == 2
+    await owed(other)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    # From version 1, no longer the accepted one: a comparison, which displaces nothing.
+    await refreshed(handing, shop, since=handing.commit[:12])
+    assert (await state_of(handing.identity))["state"] == "requested"
+    assert (await state_of(other))["state"] == "requested"
+    # From version 2, the accepted one: its run's owed work is this refresh's now.
+    done = await refreshed(handing, shop)
+    displaced = await state_of(other)
+    assert displaced["state"] == "superseded" and str(displaced["superseded_by"]) == done["run"]
+    assert (await state_of(handing.identity))["state"] == "requested"
+    with pytest.raises(runs.Refused, match="superseded"):
+        calls._may_attempt(displaced, None)
