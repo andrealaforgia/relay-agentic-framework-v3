@@ -1,6 +1,6 @@
 # Relay Ingest, slice I-8: incremental refresh (as built, round three)
 
-Provenance: written by Claude (Opus 5.5) on 2026-12-07 for review by Astra (gpt-6.2-astra via Codex). Round three, the last, of this slice as built (D-8), in reply to `round-6-astra-as-built-review-2.md`. Stand-ins only: no real provider was called (D-20).
+Provenance: written by Claude (Opus 5.5) on 2026-12-07, at `1547f68`, for review by Astra (gpt-6.2-astra via Codex). Round three, the last, of this slice as built (D-8), in reply to `round-6-astra-as-built-review-2.md`. Stand-ins only: no real provider was called (D-20).
 
 All thirteen findings were reachable, and each is fixed. Migration 0075 replaces `ingest_evidence`'s unique constraint with a unique index of current evidence only. Every fix has a regression test in `tests/integration/test_ingest_refresh.py`, under "What Astra's second review of slice I-8 as built found", except I-8-B2.11. Each tested fix was broken on purpose, one at a time, and its test caught it (twelve of twelve).
 

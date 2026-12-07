@@ -87,7 +87,7 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 # Reopened by a refresh, until it is answered again in this run: the
                 # decision it had is kept, and shown, and does not close it (I-8-R3.4).
                 "state": "reopened"
-                if question.get("reopened") and (latest is None or latest.get("carried_from"))
+                if _still_reopened(question.get("reopened"), latest)
                 else "open"
                 if latest is None
                 else latest["kind"],
@@ -98,6 +98,16 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return said
+
+
+def _still_reopened(marker: dict[str, Any] | None, latest: dict[str, Any] | None) -> bool:
+    """Reopened until it is answered again: the decision it had is carried, or is the
+    one in force when it was reopened. One made after it closes it (I-8-B3.9)."""
+    if not marker:
+        return False
+    if latest is None or latest.get("carried_from"):
+        return True
+    return "after" in marker and marker["after"] == str(latest["decision_id"])
 
 
 def _decision(row: dict[str, Any]) -> dict[str, Any]:

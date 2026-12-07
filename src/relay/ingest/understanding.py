@@ -118,15 +118,25 @@ class Rule:
             "claim": claim["claim"], "kind": claim["kind"], "scope": claim["scope"],
             "statement": statement, "asserted_status": claim["asserted_status"],
             "disputed": claim["disputed"],
-            # Where each review left it, and whose: never a reviewer's words (I-7-B1.14).
+            # Whether it still holds, and since which snapshot it has been in doubt; never
+            # the causes, which name paths (I-8-B3.8).
+            "lifecycle": claim.get("lifecycle", "current"),
+            **({"impact": {"state": claim["impact"]["state"], "since": claim["impact"].get("since")}}
+               if claim.get("impact") else {}),
+            # Where each review left it, and whose: never a reviewer's words (I-7-B1.14);
+            # and, for one of an earlier snapshot, which (I-8-B3.8).
             "review_standing": [
-                {"review": each["review"], "standing": each["standing"], "by": each["by"]}
+                {"review": each["review"], "standing": each["standing"], "by": each["by"],
+                 **({"historical": each["historical"]} if each.get("historical") else {})}
                 for each in standing or []
             ],
             "citations": [
                 {"path": each["path"], "lines": each["lines"], "version": each["version"],
                  "content": each["content"], "relationship": each["relationship"],
-                 "file_kind": each["file_kind"]}
+                 "file_kind": each["file_kind"],
+                 # History: why it no longer holds, and the snapshot it was checked at.
+                 **({"stale": each["stale"], "checked_at": {"run": each.get("run"), "commit": each.get("commit")}}
+                    if each.get("stale") else {})}
                 for each in claim["citations"]
             ],
         }, files  # fmt: skip
@@ -176,6 +186,10 @@ async def rule_of(
         ]
         if not inherited:
             continue
+        if resolutions.UNESTABLISHED in inherited:
+            # What it rests on cannot be told: no file is given for it, so nothing that
+            # rests on it is (I-8-B3.1).
+            scopes.setdefault(call, []).append(["", ""])
         for each in await (
             await connection.execute(
                 "SELECT f.path, coalesce(i.version, '') AS version FROM ingest_call_files f "

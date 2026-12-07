@@ -207,11 +207,14 @@ async def material(
         ).fetchall()
     }
     scopes: dict[Any, list[dict[str, Any]]] = {}
+    unestablished: set[Any] = set()
     from relay.ingest import resolutions
 
     for call in {each for each in origin.values() if each is not None}:
         # And what the targets it resolved rested on, through every refresh (I-8-R3.2).
         drawn_from = await resolutions._origins_of(connection, {str(call)})
+        if resolutions.UNESTABLISHED in drawn_from:
+            unestablished.add(call)  # what it rests on cannot be told (I-8-B3.1)
         scopes[call] = [
             dict(each)
             for each in await (
@@ -261,7 +264,9 @@ async def material(
         )
 
     def authors_scope_allows(identity: str) -> bool:
-        return origin.get(identity) is None or may_be_given(scopes[origin[identity]])
+        return origin.get(identity) is None or (
+            origin[identity] not in unestablished and may_be_given(scopes[origin[identity]])
+        )
 
     def clean(text: str) -> str:
         """Text as it may be sent: redacted, whoever wrote it. Raises where it cannot be."""

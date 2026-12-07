@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections import Counter
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -30,8 +31,25 @@ def target_key(behaviour: str, kind: str, position: int) -> str:
     return f"{behaviour}:{kind}:{position}"
 
 
-def _inside(scope: str, scopes: tuple[str, ...]) -> bool:
-    return not scopes or any(scope == s or scope.startswith(s + "/") or s == "." for s in scopes)
+def _inside(scope: str, scopes: tuple[str, ...], run: dict[str, Any] | None = None) -> bool:
+    """Whether a scope is within a call's: a call given the root's files has the root's
+    scope `.` too (I-8-B3.11)."""
+    roots = {each["path"] for each in (run or {}).get("rows", []) if "/" not in each["path"]}
+    return (
+        not scopes
+        or any(scope == s or scope.startswith(s + "/") or s == "." for s in scopes)
+        or (scope == "." and any(s in roots for s in scopes))
+    )
+
+
+# Where a text's origin cannot be established: no file may be given for it, so whatever
+# rests on it is withheld (I-8-B3.1).
+UNESTABLISHED = "unestablished"
+
+
+def given_key(target: dict[str, Any]) -> str:
+    """A target's key; a claim given by a call recorded before keys were (I-8-B3.1)."""
+    return str(target.get("target") or f"claim:{target['claim']}")
 
 
 async def _origins_of(connection: Connection, calls: set[str]) -> list[str]:
@@ -44,16 +62,37 @@ async def _origins_of(connection: Connection, calls: set[str]) -> list[str]:
         rows = await (
             await connection.execute(
                 "SELECT targets FROM ingest_calls WHERE call_id::text = ANY(%s) AND targets IS NOT NULL",
-                (sorted(todo),),
+                (sorted(todo - {UNESTABLISHED}),),
             )
         ).fetchall()
         # Through the parts given, and the earlier claims whose words were given to be
         # addressed (I-8-B2.1).
-        todo = {
-            origin for row in rows
+        entries = [
+            target for row in rows
             for target in [*row["targets"].get("given", []), *row["targets"].get("claims", [])]
-            for origin in target.get("origins", []) if origin not in seen
-        }  # fmt: skip
+        ]  # fmt: skip
+        found = {origin for target in entries for origin in target.get("origins", [])}
+        # A claim given by a call recorded before origins were: its author, found through
+        # its identity; where none can be, it is unestablished (I-8-B3.1).
+        bare = [str(t["claim"]) for t in entries if "origins" not in t and t.get("claim")]
+        if bare:
+            authors = {
+                str(each["claim_id"]): each["origin_call"]
+                for each in await (
+                    await connection.execute(
+                        "SELECT c.claim_id, coalesce(c.origin_call, p.origin_call) AS origin_call "
+                        "FROM ingest_claims c LEFT JOIN ingest_proposals p USING (proposal_id) "
+                        "WHERE c.claim_id::text = ANY(%s)",
+                        (bare,),
+                    )
+                ).fetchall()
+            }
+            for claim in bare:
+                if claim not in authors:
+                    found.add(UNESTABLISHED)
+                elif authors[claim] is not None:
+                    found.add(str(authors[claim]))
+        todo = found - seen
     return sorted(seen)
 
 
@@ -90,7 +129,7 @@ async def targets_for(
         ).fetchall()
     }
     given_before = {
-        target["target"]
+        given_key(target)
         for row in await (
             await connection.execute(
                 "SELECT targets FROM ingest_calls WHERE run_id = %s AND state = 'applied' "
@@ -118,7 +157,7 @@ async def targets_for(
             each["claim"] not in doubtful
             or (each["impact"] or {}).get("state") == "superseded"
             or f"claim:{each['claim']}" in addressed
-            or not _inside(each["scope"], scopes)
+            or not _inside(each["scope"], scopes, run)
         ):
             continue
         if f"claim:{each['claim']}" in given_before:
@@ -139,7 +178,7 @@ async def targets_for(
     candidates: list[dict[str, Any]] = []
     withheld = 0
     for behaviour in behaviours.shown(found, shown) if stage == "behaviour" else []:
-        if not _inside(behaviour["component"], scopes):
+        if not _inside(behaviour["component"], scopes, run):
             continue
         for part in behaviour["parts"]:
             under = [each["claim"] for each in part["claims"]]
@@ -281,6 +320,10 @@ async def record(
         elif made.rowcount:
             rejected += 1
 
+    addressing = Counter(
+        each.get("addresses") for each in reply.get("claims", []) if each.get("addresses")
+    )
+    resolving = Counter(each.get("target", "") for each in reply.get("resolutions", []))
     for claim in reply.get("claims", []):
         old = claim.get("addresses")
         if not old:
@@ -288,12 +331,15 @@ async def record(
         new = recorded.get(claim.get("key", ""))
         target = shown.get(old)
         why = (
-            "the claim it addresses is not one of this run" if target is None
+            # Two replacements of one claim in one reply: neither is chosen by the order
+            # the reply gave them in (I-8-B3.10).
+            "more than one claim of this reply addresses it" if addressing[old] > 1
+            else "the claim it addresses is not one of this run" if target is None
             else "the claim it addresses is current: there is nothing to resolve"
             if target["lifecycle"] != "stale" and not target["impact"]
             else "the claim it addresses was already superseded"
             if (target["impact"] or {}).get("state") == "superseded"
-            else "the claim it addresses is outside the call's scope" if not _inside(target["scope"], scopes)
+            else "the claim it addresses is outside the call's scope" if not _inside(target["scope"], scopes, run)
             else "it was not recorded" if new is None
             else "it cites no evidence that supports it at this snapshot" if not _supported(shown.get(new))
             else None
@@ -310,7 +356,8 @@ async def record(
         evidenced = [each for each in resting if _supported(shown.get(each))]
         action = resolution.get("action")
         why = (
-            "it is not one of the parts this call was given" if target is None
+            "more than one resolution of this reply is of it" if resolving[key] > 1
+            else "it is not one of the parts this call was given" if target is None
             else f"its action is one of {', '.join(ACTIONS)}" if action not in ACTIONS
             else "a revision says what holds now, in `text`" if action == "revise" and not resolution.get("text")
             else "it rests on no claim of this reply that was recorded" if not resting
@@ -394,8 +441,12 @@ async def _apply_one(
                 )
         if resolution["action"] in ("revise", "retire"):
             # The owner's decision stays on its rule; the question is open again (I-8-R2.4).
+            # Bound to the decision in force now: only an answer after it closes it again
+            # (I-8-B3.9).
             await connection.execute(
-                "UPDATE ingest_questions SET reopened = %s WHERE run_id = %s AND subject_kind = 'part' "
+                "UPDATE ingest_questions q SET reopened = %s || jsonb_build_object('after', ("
+                "SELECT d.decision_id::text FROM ingest_decisions d WHERE d.question_id = q.question_id "
+                "ORDER BY d.revision DESC LIMIT 1)) WHERE run_id = %s AND subject_kind = 'part' "
                 "AND subject_key = %s",
                 (Jsonb({"why": f"the part was {resolution['action']}d by reanalysis",
                         "resolution": str(resolution["resolution_id"])}),

@@ -55,6 +55,29 @@ def _digest(said: Any) -> str:
     return hashlib.sha256(json.dumps(said, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def root_files(run: dict[str, Any]) -> list[str]:
+    """The files at the root of a run's snapshot: what the component `.` is in a plan,
+    which is never the whole checkout (I-8-B3.11)."""
+    return sorted(
+        each["path"] for each in run["rows"] if "/" not in each["path"] and each["path"] != ".relay"
+    )
+
+
+def as_selectors(components: list[str] | tuple[str, ...], roots: list[str]) -> tuple[str, ...]:
+    """A plan's components as a call selects from the run's paths: `.` is its root files."""
+    return tuple(
+        sorted({path for each in components for path in (roots if each == "." else [each])})
+    )
+
+
+def in_component(scope: str, component: str, roots: list[str] | set[str]) -> bool:
+    """Whether a claim's scope (a directory or a file) is in a plan's component; that of
+    `.` is a scope of `.` or a root file (I-8-B3.11)."""
+    if component == ".":
+        return scope == "." or scope in roots
+    return scope == component or scope.startswith(component + "/")
+
+
 def reanalysis_scope(
     run: dict[str, Any], bound: tuple[str, ...] = (), explore: int = 0, sample: int = SAMPLE
 ) -> dict[str, Any]:
@@ -139,6 +162,7 @@ async def make_plan(
     plan = uuid.uuid7()
     operations: list[tuple[str, dict[str, Any]]] = []
     components = tuple(scope["components"])
+    roots = root_files(run)
     if components:
         operations.append(("reanalyse", {"stage": "architecture", "scopes": list(components)}))
         operations.append(("reanalyse", {"stage": "behaviour", "scopes": list(components)}))
@@ -151,8 +175,9 @@ async def make_plan(
             )
         ).fetchall()
         for each in proposals:
+            # A command at the root is the root's; `.` is never every directory (I-8-B3.11).
             if any(
-                each["directory"] == c or each["directory"].startswith(c + "/") or c == "."
+                each["directory"] == c or (c != "." and each["directory"].startswith(c + "/"))
                 for c in components
             ):
                 operations.append(
@@ -172,7 +197,7 @@ async def make_plan(
              "impact": each["impact"], "citations": [c["citation"] for c in each["citations"]]}
             for each in shown
             if (each["lifecycle"] != "current" or each["impact"])
-            and any(each["scope"] == c or each["scope"].startswith(c + "/") or c == "." for c in within)
+            and any(in_component(each["scope"], c, roots) for c in within)
         ]  # fmt: skip
         decided = [
             {"question": each["question"], "decision": (each["decision"] or {}).get("decision"),
@@ -325,6 +350,7 @@ async def advance(
             )
         await make_plan(connection, found, bound=bound, explore=explore)
         planned = await operations_of(connection, found["run_id"])
+        roots = root_files(found)
         if retry is not None:
             # A new attempt of an operation that gave nothing: a new call, and a new
             # charge, with the earlier one kept (I-8-R3.5).
@@ -381,8 +407,14 @@ async def advance(
                 if await _after_stage(pool, run, each, str(each["call_id"]), outcome):
                     return await again()
                 continue
+            # The root's files, where the plan says `.` (I-8-B3.11). Never no selector at
+            # all, which a call reads as the whole checkout.
+            selectors = as_selectors(each["target"]["scopes"], roots)
+            if not selectors:
+                await _set(pool, identity, "skipped", {"why": "the root has no file to reanalyse"})
+                continue
             try:
-                made = await doer.reanalyse(run, each["target"]["stage"], tuple(each["target"]["scopes"]),
+                made = await doer.reanalyse(run, each["target"]["stage"], selectors,
                                             _binder(identity, "call_id"))  # fmt: skip
             except NeedsDecision as needs:
                 return _stopped(
@@ -425,7 +457,7 @@ async def advance(
             to_review = [
                 c["claim"] for c in claims.shown(found)
                 if c["carried_from"] is None and any(
-                    c["scope"] == s or c["scope"].startswith(s + "/") or s == "." for s in each["target"]["scopes"])
+                    in_component(c["scope"], s, roots) for s in each["target"]["scopes"])
             ]  # fmt: skip
             if not to_review:
                 await _set(
@@ -533,7 +565,9 @@ async def _after_stage(
     """When an operation's call has been applied: mark it done, plan another call for the
     targets it deferred, and when no call of its stage is left, end the stage, applying
     what it staged; all in one transaction, so a crash leaves all of it or none
-    (I-8-R3.1, I-8-R3.4, I-8-B1.9)."""
+    (I-8-R3.1, I-8-R3.4, I-8-B1.9). True where the plan must be read again: this
+    completion planned another call, or another command completed the operation first
+    and may have (I-8-B3.2)."""
     from relay.ingest import resolutions
 
     stage = operation["target"]["stage"]
@@ -551,7 +585,9 @@ async def _after_stage(
             )
         ).fetchone()
         if completed is None:
-            return False
+            # Another command completed it, and planned what follows: the plan this one
+            # walks may lack it (I-8-B3.2).
+            return True
         deferred: list[str] = []
         if call is not None:
             row = await (

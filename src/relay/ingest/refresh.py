@@ -173,6 +173,10 @@ async def compare(
             changed[path] = "not listed"
         elif now is None or now["state"] == "absent":
             changed[path] = "deleted"
+        elif was is None and gaps_before and by_git.get(path) in ("modified", "retyped"):
+            # Left out of the baseline's inventory, and Git says it changed: that is
+            # established, whatever either inventory listed (I-8-B3.5).
+            changed[path] = "modified" if by_git[path] == "modified" else "changed type"
         elif was is None and gaps_before and path not in git_added:
             # Listed now, and left out of the baseline's inventory: not shown to be new,
             # nor to have changed (I-8-B2.10).
@@ -185,7 +189,12 @@ async def compare(
             changed[path] = "modified"
     # A change established on both sides: a path one inventory left out says nothing of
     # what changed, and makes nothing of its component doubtful (I-8-B2.10).
-    established = {path for path, how in changed.items() if how not in COVERAGE}
+    # Where the new run did not list a path and Git says it changed, the change is
+    # established all the same (I-8-B3.5).
+    established = {
+        path for path, how in changed.items()
+        if how not in COVERAGE or by_git.get(path) in ("modified", "retyped")
+    }  # fmt: skip
     wide = sorted(
         component_of(path) for path in established
         if (old_rows.get(path) or new_rows.get(path) or {}).get("kind") in WIDE
@@ -223,7 +232,11 @@ async def compare(
             # not being listed was never a change (I-8-B2.8).
             now = new_rows.get(target)
             why = None
-            if changed.get(path) == "not listed":
+            if changed.get(path) == "not listed" or (
+                # Listed by neither run: what neither could list is still unknown, never
+                # stale (I-8-B3.6).
+                now is None and path not in changed and unlisted(target)
+            ):
                 outcomes.append({**cited, "outcome": UNLISTED, "why": NOT_LISTED})
                 continue
             if changed.get(path) == "deleted" and path not in renamed:
@@ -644,7 +657,7 @@ async def carry(
 async def _carry_commands(
     connection: Connection, new: dict[str, Any], base: dict[str, Any], content: dict[str, Any],
     by: str,
-) -> dict[str, int]:  # fmt: skip
+) -> dict[str, Any]:  # fmt: skip
     """Verification proposals: those the accepted theory shows, never one added to its run
     after it was published. One a detection rule made is carried only where that rule,
     run again against the new snapshot's export, makes it again; otherwise it is history,
@@ -663,14 +676,23 @@ async def _carry_commands(
         if shown
         else []
     )
-    export = verify.export_of(new)
-    detected, _ = verify.detect(new, export)
+    # Where the new snapshot can have no export, verification is unavailable there: said,
+    # and every proposal kept as history, while the claims are carried all the same
+    # (I-8-B3.12).
+    unavailable = None
+    try:
+        export = verify.export_of(new)
+        detected, _ = verify.detect(new, export)
+    except Refused as refused:
+        unavailable, detected = str(refused), []
     found = {(each["rule"], json.dumps(each["argv"]), each["directory"]): each for each in detected}
     carried = gone = 0
     for each in proposals:
         again = found.get((each["rule"], json.dumps(each["argv"]), each["directory"]))
         no_longer = None
-        if each["origin"] == "rule" and again is None:
+        if unavailable is not None:
+            no_longer = f"verification is unavailable at the new snapshot: {unavailable}"
+        elif each["origin"] == "rule" and again is None:
             no_longer = "no longer detected at the new snapshot"
         await connection.execute(
             "INSERT INTO ingest_verify_proposals (proposal_id, run_id, project_id, origin, rule, argv, "
@@ -684,6 +706,9 @@ async def _carry_commands(
         )  # fmt: skip
         carried += no_longer is None
         gone += no_longer is not None
+    if unavailable is not None:
+        return {"carried": carried, "no_longer_detected": gone, "detected_anew": 0,
+                "unavailable": unavailable}  # fmt: skip
     # New: what the rules detect at the new snapshot and did not at the baseline's. One the
     # baseline could have had and was never asked for stays the operator's to ask for.
     try:
@@ -717,7 +742,10 @@ async def start(
     them (I-8-B1.4). With `expect`, the snapshot pinned must be that run's, path for path,
     or nothing is recorded (I-8-B1.11)."""
     source = await runs.source_of(pool, asked, environ_project)
-    async with pool.connection() as connection:
+    async with pool.connection() as connection, connection.transaction():
+        # The baseline, its inputs and whether it is the accepted version, in one
+        # snapshot: an acceptance in between cannot make it look displaced (I-8-B3.3).
+        await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         accepted = await baseline_of(connection, source.project, since)
         inputs = await _inputs(connection, accepted)
         # Whether it is the accepted version when it is selected: later acceptances do
@@ -872,10 +900,11 @@ async def reconcile(
     if published is None or (published["outcome"] or {}).get("state") != "baseline_displaced":
         raise Refused(f"refresh run {displaced} has not been refused as displaced: resume it first")
     # As the displaced run was pinned: its uncommitted files or not, its limits and its
-    # sensitive-file rules; and onto its snapshot, path for path (I-8-B1.11).
+    # sensitive-file rules; and onto its snapshot, path for path (I-8-B1.11). And of its
+    # project: a checkout of another is refused before anything is pinned (I-8-B3.4).
     configuration = found["configuration"]
     asked = dataclasses.replace(
-        asked, scopes=tuple(configuration["scopes"]), include_dirty=configuration["include_dirty"],
+        asked, project=found["project_id"], scopes=tuple(configuration["scopes"]), include_dirty=configuration["include_dirty"],
         limits=inventory.Limits(**configuration["limits"]), sensitive=tuple(configuration["sensitive"]),
     )  # fmt: skip
     same = accepted["content"]["snapshot"]["commit"] == found["commit_hash"]

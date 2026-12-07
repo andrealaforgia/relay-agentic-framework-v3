@@ -331,7 +331,11 @@ async def read(connection: Connection, run: uuid.UUID) -> dict[str, list[dict[st
 def _earned(claim: dict[str, Any]) -> tuple[list[str], list[str]]:
     """The citations by which a claim earns `inferred`, and those by which a document
     says it: a checked citation that supports it, into source or a test, or into
-    documentation. What its author asserted earns nothing either way (I-4.2)."""
+    documentation. What its author asserted earns nothing either way (I-4.2). A stale
+    claim earns nothing, whatever its own citations say: it went stale through what it
+    rests on (I-8-B3.7)."""
+    if claim.get("lifecycle") == "stale":
+        return [], []
     supports = [
         each for each in claim["citations"]
         if each["relationship"] == "supports" and not each.get("stale")
