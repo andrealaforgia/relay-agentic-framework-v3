@@ -404,13 +404,15 @@ async def bind_behaviour(pool: Pool, conversation: uuid.UUID, subject: dict[str,
 
 async def subject_now(connection: Connection, conversation: uuid.UUID) -> dict[str, Any]:
     """For a session opened for a behaviour (I-9, C-7): which, of which version, and how
-    it stands in the version accepted now: the same version, unchanged, revised or absent,
-    by its identity in that version's content. Nothing where the session was not."""
+    it stands in the version the turn under way reads: the same version, unchanged,
+    revised or absent, by its identity in that version's content. The turn is bound to
+    its version here, as its first page would bind it, so that what it is told and what
+    it reads are of one version (I-9-B2.14). Nothing where the session was not."""
     bound = await binding_of(connection, conversation)
     if bound is None or bound["kind"] != "behaviour":
         return {}
     selected = bound["subject"]
-    now = await theory.accepted_of(connection, bound["project_id"])
+    _, now = await _bound(connection, bound["project_id"], conversation)
     chosen = await (
         await connection.execute(
             "SELECT content FROM ingest_theories WHERE theory_id = %s", (bound["theory_id"],)
@@ -427,13 +429,13 @@ async def subject_now(connection: Connection, conversation: uuid.UUID) -> dict[s
     if now is None:
         standing = "no theory is accepted now"
     elif now["theory_id"] == bound["theory_id"]:
-        standing = "the version selected is the one accepted now"
+        standing = "the version selected is the one this turn reads"
     elif parts(now["content"]) is None:
-        standing = f"absent from version {now['version']}, accepted now"
+        standing = f"absent from version {now['version']}, which this turn reads"
     elif parts(now["content"]) == parts(chosen["content"]):
-        standing = f"unchanged in version {now['version']}, accepted now"
+        standing = f"unchanged in version {now['version']}, which this turn reads"
     else:
-        standing = f"revised in version {now['version']}, accepted now"
+        standing = f"revised in version {now['version']}, which this turn reads"
     return {"started_from_behaviour": {**selected, "now": standing,
             "note": "the first turn reads the version selected; each later turn, the one "
                     "accepted when it begins"}}  # fmt: skip

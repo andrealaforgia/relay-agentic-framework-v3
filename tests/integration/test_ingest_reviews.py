@@ -1669,3 +1669,54 @@ async def test_every_response_is_kept_and_which_one_a_reviewer_was_shown(world: 
     assert "Still wrong." in page.text
     # A discovered claim's call is on its proposal: it was a model's (I-9-B1.12).
     assert "Handed in by a person" not in page.text and "claude-sonnet-5-5" in page.text
+
+
+async def test_a_late_verdict_settles_only_the_revision_its_reviewer_was_shown(
+    world: World,
+) -> None:
+    """I-9-B2.7: revision 1 shown, its reply kept unapplied; revisions 2 and 3 recorded,
+    3 repeating 1 word for word. The reply, applied late, closes nothing: the reviewer
+    was shown revision 1, and revision 3 is another."""
+    by_key = await world.authored(claim("disputed", CODE, [1, 2]))
+    disputed = by_key["disputed"]
+    world.codex.results.append(saying(verdict(
+        disputed, "challenge", "Wrong.", (CODE, 1, 1), investigation="Look.", resolution="Say.",
+    )))  # fmt: skip
+    review = await world.start(disputed, rounds=3)
+    item = review["claims"][0]["items"][0]["item"]
+    first = {"item": item, "kind": "rebut", "statement": "The first rebuttal.",
+             "evidence": [{"path": CODE, "lines": [1, 1]}]}  # fmt: skip
+    await world.respond(review["review"], first)
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    world.codex.results.append(saying(verdict(disputed)))  # it accepts what it was shown
+    original = calls.discover
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    calls.discover = dying  # type: ignore[assignment]
+    try:
+        with pytest.raises(Killed):
+            await world.again(review["review"])
+    finally:
+        calls.discover = original  # type: ignore[assignment]
+    waiting = [each for each in await call_rows(world.database) if each["stage"] == "review"][-1]
+    assert waiting["state"] == "returned"
+    await world.respond(review["review"], {**first, "statement": "The second rebuttal."})
+    await world.respond(review["review"], dict(reversed(list(first.items()))))
+    late = await calls.apply(world.database, waiting["call_id"])
+    assert late["state"] == "applied" and late["receipt"]["settled"] is True, late
+    async with world.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT state FROM ingest_review_items WHERE item_id::text = %s", (item,)
+            )
+        ).fetchone()
+    assert row is not None and row["state"] == "responded", row

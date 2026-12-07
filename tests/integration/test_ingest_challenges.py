@@ -277,10 +277,34 @@ async def test_an_open_challenge_of_the_interface_a_component_rests_on_holds_it_
 
     assert (await disputed())["holds"]
     made = await challenged(world, entry, cites=("billing/vat.py:1-1",))
+    # Before it is published again, what it would do is said beside the assessment kept,
+    # which it does not change (I-9-B2.12).
+    async with database.connection() as connection:
+        accepted = await theory.accepted_of(connection, "shop")
+        assert accepted is not None
+        [since] = await challenges.since_publication(connection, accepted)
+    assert since["challenge"] == made["challenge"] and since["claim"] == entry
+    assert (
+        since["components"] == ["billing"] and "would not hold for billing" in since["consequence"]
+    )
+    from tests.integration.test_ingest_dashboard import browser
+
+    async with browser(database) as reader:
+        page = await reader.get("/understanding")
+    assert page.status_code == 200 and "would not hold for billing" in page.text
     held = await disputed()
     assert not held["holds"] and held["rests_on"] == [entry]
-    await resolved(world, made["challenge"], "dismiss")
-    assert (await disputed())["holds"]
+    await resolved(world, made["challenge"], "acknowledge")
+    assert (await disputed())["holds"]  # resolved, it holds nothing up
+    async with database.connection() as connection:
+        version = (await theory.accepted_of(connection, "shop"))["version"]  # type: ignore[index]
+    # Acknowledged, it leaves the claim's standing; its page keeps it, as it was resolved,
+    # with its counterevidence as checked (I-9-B2.11).
+    async with browser(database) as reader:
+        page = await reader.get(f"/understanding/claim/{entry}?version={version}")
+    assert page.status_code == 200, page.text
+    assert made["challenge"] in page.text and "acknowledged" in page.text
+    assert "billing/vat.py</code> 1-1" in page.text
 
 
 async def test_a_challenge_is_of_the_occurrence_the_page_selected(
@@ -309,6 +333,15 @@ async def test_a_challenge_is_of_the_occurrence_the_page_selected(
                 await challenges.occurrence(connection, "shop", adds, None, wrong)
         with pytest.raises(runs.Refused, match="is of run"):
             await challenges.occurrence(connection, "shop", adds, str(uuid.uuid4()), 1)
+    # A claim added to the accepted version's run since it was published is of the run
+    # alone: no version showed it, and none is recorded (I-9-B2.8).
+    later = await mine.hand_in([mine.claim("later", "billing/vat.py", [1, 1], scope="billing")], [])
+    [added] = [each["claim"] for each in later["recorded"]]
+    async with database.connection() as connection:
+        assert (await challenges.occurrence(connection, "shop", added, None))["version"] is None
+    made = await challenged(world, added, cites=("billing/vat.py:1-1",))
+    assert made.get("version") is None, made
+    async with database.connection() as connection:
         await connection.execute(
             "UPDATE ingest_claims SET lifecycle = 'stale', impact = %s WHERE claim_id = %s",
             ('{"state": "superseded", "by": "x"}', adds),
@@ -350,3 +383,58 @@ async def test_a_challenge_goes_only_to_the_counterpart_named_and_only_while_ope
     )
     assert "resolved or put to a review meanwhile" in done["investigation"]["why"]
     assert world.codex.requests == [] and await count(world.database, "ingest_reviews") == 0
+
+
+async def test_every_attempt_of_an_investigation_is_held_to_the_challenge(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-9-B2.2, I-9-B2.6: a later attempt goes only to the counterpart named, only while
+    the challenge is open at its revision; and a reply with no verdict of the challenged
+    claim leaves the investigation to be tried again."""
+    from relay.providers.claude import Outcome, ProviderResult
+
+    by_key = await world.authored(claim("adds", CODE, [1, 2]), claim("rate", CODE, [1, 1]))
+
+    # No verdict of the challenged claim: the round stays owed, and is tried again.
+    unanswered = await challenged(world, by_key["rate"], provider="codex")
+    world.codex.results.append(saying())
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=unanswered["challenge"]
+    )
+    assert done["investigation"]["state"] == "bound", done
+    world.codex.results.append(saying(verdict(by_key["rate"])))
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=unanswered["challenge"]
+    )
+    assert done["investigation"]["state"] == "answered", done
+    assert done["investigation"]["verdict"] == "accept"
+
+    # A failed first attempt leaves the review bound, and an attempt owed.
+    made = await challenged(world, by_key["adds"], provider="codex")
+    world.codex.results.append(ProviderResult(Outcome.ERRORED, reason="the provider failed"))
+    first = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    assert first["investigation"]["state"] == "bound", first
+    async with world.database.connection() as connection:
+        review = str((await challenges.row_of(connection, "shop", made["challenge"]))["review_id"])
+    launched = len(world.codex.requests)
+    # The ordinary retry cannot send it to another provider, even when told to.
+    world.claude.results.append(saying(verdict(by_key["adds"], "maintain", "Fine.")))
+    with pytest.raises(runs.Refused, match="as the Product Owner said"):
+        await world.again(review, retry=True, with_="claude", send_authored=True)
+    assert world.claude.requests == []
+    # Nor to the one named, once the challenge is dismissed while the retry is prepared.
+    real = reviews.again
+
+    async def dismissed_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        await resolved(world, made["challenge"], "dismiss")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(reviews, "again", dismissed_meanwhile)
+    world.codex.results.append(saying(verdict(by_key["adds"], "maintain", "Fine.")))
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    assert "resolved or revised since" in done["investigation"]["why"], done
+    assert len(world.codex.requests) == launched

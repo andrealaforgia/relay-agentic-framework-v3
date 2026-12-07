@@ -24,6 +24,18 @@
 <h2>Review</h2>
 <ul>{% for each in facts.standing %}<li>{{ each.standing }}{% if each.by %}, by {{ each.by }}{% endif %}{% if each.historical %} ({{ each.historical }}){% endif %}</li>{% else %}<li>not reviewed</li>{% endfor %}</ul>
 {% if not facts.review_history_kept %}<p class="note">This version did not keep its review rounds.</p>{% endif %}
+
+<h2>Challenges by the Product Owner</h2>
+{% if not facts.challenges_kept %}<p class="note">This version did not keep its challenges, open or resolved.</p>{% endif %}
+{% for each in facts.challenges %}
+<article class="story">
+  <h4>Challenge {{ each.challenge }} <span class="state">{{ each.state }}, revision {{ each.revision }}</span></h4>
+  <p>{{ each.because }}</p>
+  <p class="note">Made {{ each.made_at }}, of claim {{ each.of_claim }} in run {{ each.run }}{% if each.version %}, theory version {{ each.version }}{% endif %}.</p>
+  {% for ce in each.counterevidence %}<p class="note">Counterevidence, as checked: <code>{{ ce.path }}</code> {{ ce.lines[0] }}-{{ ce.lines[1] }}, {{ ce.version }} version, <code>{{ ce.content }}</code></p>{% endfor %}
+  {% if each.resolution %}<p>Resolved: {{ each.resolution.kind }}, by {{ each.resolution.by }}{% if each.resolution.text %}: {{ each.resolution.text }}{% endif %}</p>{% endif %}
+</article>
+{% else %}{% if facts.challenges_kept %}<p>None.</p>{% endif %}{% endfor %}
 {% for review in facts.review_history %}
 <section class="review">
   <h3>Review {{ review.review }}</h3>

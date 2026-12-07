@@ -66,7 +66,9 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
     assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
     after = status()
     assert after["theory"]["accepted_now"]["version"] == 1
-    assert after["theory"]["of_this_run"] == {"version": 1, "state": "accepted", "why_not": []}
+    assert after["theory"]["of_this_run"] == {
+        "version": 1, "state": "accepted", "why_not": [], "inputs_changed": False,
+    }  # fmt: skip
     billing = next(e for e in after["readiness"]["components"] if e["component"] == "billing")
     assert billing["level"] == "discovered" and billing["next_level"] == "verified"
     assert billing["first_gate_not_held"]["gate"]
@@ -80,6 +82,33 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
     printed = with_no_terminal(["ingest", "status"], shell, root).printed
     assert "theory accepted now: version 1" in printed and "next: nothing is owed" in printed
     assert "billing: discovered; not verified:" in printed
+
+    # A command run since: the baseline is as the run's executions stand now, and
+    # publishing them is what comes next (I-9-B2.13).
+    from tests.integration.test_ingest_theory import ran
+
+    await ran(mine)
+    ran_since = status()
+    assert len(ran_since["baseline"]) == len(after["baseline"]) + 1
+    assert ran_since["theory"]["of_this_run"]["inputs_changed"] is True
+    assert ran_since["next"] == f"relay ingest publish --run {mine.identity} --project shop"
+    assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
+    republished = status()
+    assert republished["theory"]["accepted_now"]["version"] == 2
+    assert republished["next"] is None
+    # Links keep the publication a page resolved to: a version selected stays selected
+    # whatever is accepted since (I-9-B2.10).
+    async with database.connection() as connection:
+        first = await (
+            await connection.execute(
+                "SELECT theory_id FROM ingest_theories WHERE project_id = 'shop' AND version = 1"
+            )
+        ).fetchone()
+    assert first is not None
+    async with browser(database) as reader:
+        listed = await reader.get("/understanding/claims?version=1")
+    assert listed.status_code == 200 and f"publication={first['theory_id']}" in listed.text
+    assert "?version=1" not in listed.text.replace("Choose another with <code>?version=N", "")
 
     # A question with no decision holds the run up, and is what comes next.
     async with database.connection() as connection:
@@ -109,12 +138,21 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
         )  # fmt: skip
     failing = status()
     assert failing["theory"]["of_this_run"]["state"] == "failed"
-    assert failing["readiness"]["of_version"] == 1
+    assert failing["readiness"]["of_version"] == 2
     assert failing["readiness"]["latest_publication_failed"] is True
+    # Not what it was built from: to publish again is what comes next.
+    assert failing["next"] == f"relay ingest publish --run {mine.identity} --project shop"
     async with browser(database) as reader:
         page = await reader.get(f"/understanding?publication={failed}")
         assert page.status_code == 200, page.text
         assert "failed validation, and its content is not kept" in page.text
+        # Every section linked from it renders, and says it holds no theory (I-9-B2.9).
+        for section in ("claims", "behaviours", "verification", "questions"):
+            linked = await reader.get(f"/understanding/{section}?publication={failed}")
+            assert linked.status_code == 200, (section, linked.text)
+            assert "This publication holds no theory" in linked.text
+        gone = await reader.get(f"/understanding/claim/{mine.claims['entry']}?publication={failed}")  # type: ignore[attr-defined]
+        assert gone.status_code == 404
     async with database.connection() as connection:
         await connection.execute("DELETE FROM ingest_theories WHERE theory_id = %s", (failed,))
 
@@ -240,7 +278,7 @@ def test_verification_is_shown_by_execution_with_its_outcome() -> None:
                 "stdout": {"capture": "complete", "text": "SECRET OUTPUT"},
                 "stderr": {"capture": "complete"}}  # fmt: skip
 
-    content = {"verification": [{
+    content = {"readiness": {"components": []}, "verification": [{
         "command": "c1", "argv": ["pytest", "-q", "it's"], "directory": "billing",
         "executions": [ran("x1"), ran("x2")], "across_executions": "consistent",
     }]}  # fmt: skip
@@ -253,6 +291,38 @@ def test_verification_is_shown_by_execution_with_its_outcome() -> None:
     assert shown["history"]["history"] in ("reproducible", "inconsistent")
     assert "SECRET OUTPUT" not in json.dumps(shown)
     assert verification_of({"theory": {"content": content}}, "web") == []
+
+
+def test_questions_are_held_to_the_component_asked_for() -> None:
+    """I-9-B2.10: a question holds up the component of its claim, and not another."""
+    from relay.dashboard.understanding import questions_of
+
+    def asked(question: str, claim: str) -> dict[str, Any]:
+        return {"question": question, "about": "claim", "subject": {"claim": claim},
+                "holds_up": [], "decision": None, "priority": 1}  # fmt: skip
+
+    content = {
+        "readiness": {"components": []}, "behaviours": [], "verification": [],
+        "claims": [{"claim": "a", "scope": "billing"}, {"claim": "b", "scope": "web"}],
+        "questions": [asked("q1", "a"), asked("q2", "b")],
+    }  # fmt: skip
+    chosen = {"theory": {"content": content}}
+    assert [each["question"] for each in questions_of(chosen, "shop", "billing")] == ["q1"]
+    assert [each["question"] for each in questions_of(chosen, "shop", "web")] == ["q2"]
+    assert len(questions_of(chosen, "shop")) == 2
+
+
+def test_an_allowance_is_what_comes_next_only_where_calls_are() -> None:
+    """I-9-B2.13: `limit` names its run, and only where the next step makes calls."""
+    said = {
+        "state": "inventoried", "claims": 0, "trunk": {"behind": False},
+        "theory": {"of_this_run": None},
+        "blockers": {"calls_unsettled": 0, "executions_unfinished": 0, "questions_open": 0,
+                     "calls_left": 0, "plan_operations_owed": 0},
+    }  # fmt: skip
+    assert standing.next_of("shop", "R", said) == "relay ingest limit R --calls N --project shop"
+    published = {**said, "state": "published", "claims": 3}
+    assert standing.next_of("shop", "R", published) == "relay ingest publish --run R --project shop"
 
 
 def test_a_name_the_sensitive_file_rules_withhold_is_masked_wherever_it_is_written() -> None:

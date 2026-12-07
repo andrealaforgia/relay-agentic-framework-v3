@@ -267,6 +267,8 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
         "reviews": reviews.shown(found),
         # Every round as it went, and every response revision (I-9, C-3).
         "review_history": reviews.history(found),
+        # Every challenge of the Product Owner's, open or resolved (I-9-B2.11).
+        "challenge_history": challenges.history(found),
         "verification": inputs["commands"],
         "readiness": {**assessed, "assessed_at": at.isoformat(), "handoff_check": handoff,
                       "integration": inputs["acknowledged"]},

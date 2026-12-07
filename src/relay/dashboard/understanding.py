@@ -63,6 +63,13 @@ def component_of(chosen: dict[str, Any], component: str | None) -> None:
         raise Missing(f"this version has no component {component}; it has: {', '.join(have)}")
 
 
+def complete(chosen: dict[str, Any]) -> dict[str, Any] | None:
+    """A publication's content where it holds a theory; None for a failed candidate,
+    which keeps why and nothing else (I-9-B1.7, I-9-B2.9)."""
+    content = (chosen["theory"] or {}).get("content")
+    return content if content and "readiness" in content else None
+
+
 def command(*words: str, project: str) -> str:
     """A command to paste, its project named, each argument quoted by the one rule."""
     return " ".join(shlex.quote(each) for each in (*words, "--project", project))
@@ -198,13 +205,10 @@ async def since(connection: Any, theory: dict[str, Any]) -> dict[str, Any]:
         theory["project_id"],
         at,
     )
-    challenges = await _rows(
-        connection,
-        "SELECT challenge_id::text AS challenge, state, revised_at FROM ingest_challenges "
-        "WHERE project_id = %s AND revised_at > %s ORDER BY revised_at",
-        theory["project_id"],
-        at,
-    )
+    from relay.ingest import challenges as challenging
+
+    # Each with the claim it applies to and what it would do to the assessment (I-9-B2.12).
+    challenges = await challenging.since_publication(connection, theory)
     return {
         "note": "recorded after this publication was built; it does not hold these",
         "reviews": reviews,
@@ -317,7 +321,7 @@ async def overview(
 async def claims_of(
     connection: Any, chosen: dict[str, Any], component: str | None, query: dict[str, str]
 ) -> list[dict[str, Any]]:
-    content = (chosen["theory"] or {}).get("content")
+    content = complete(chosen)
     if content is None:
         return []
     standing = content.get("review_standing", {})
@@ -335,9 +339,9 @@ async def claim(
     connection: Any, project: str, chosen: dict[str, Any], identity: str
 ) -> dict[str, Any]:
     """One claim, with everything AC-10 names, as the publication holds it."""
-    content = (chosen["theory"] or {}).get("content")
+    content = complete(chosen)
     if content is None:
-        raise Missing("this publication has no such claim")
+        raise Missing("this publication has no such claim: it holds no theory")
     found = next(
         (each for each in (content or {}).get("claims", []) if each["claim"] == identity), None
     )
@@ -384,6 +388,10 @@ async def claim(
         "standing": content.get("review_standing", {}).get(identity, []),
         "review_history": history,
         "review_history_kept": "review_history" in content,
+        "challenges": [
+            each for each in content.get("challenge_history", []) if each["applies_to"] == identity
+        ],
+        "challenges_kept": "challenge_history" in content,
         "provenance": provenance[0] if provenance else None,
         "questions": [
             each for each in content["questions"]
@@ -411,7 +419,7 @@ async def claim(
 
 
 def behaviours_of(chosen: dict[str, Any], component: str | None) -> list[dict[str, Any]]:
-    content = (chosen["theory"] or {}).get("content")
+    content = complete(chosen)
     if content is None:
         return []
     return [
@@ -421,7 +429,7 @@ def behaviours_of(chosen: dict[str, Any], component: str | None) -> list[dict[st
 
 
 def verification_of(chosen: dict[str, Any], component: str | None) -> list[dict[str, Any]]:
-    content = (chosen["theory"] or {}).get("content")
+    content = complete(chosen)
     if content is None:
         return []
     from relay.ingest import readiness
@@ -446,13 +454,31 @@ def verification_of(chosen: dict[str, Any], component: str | None) -> list[dict[
     return said
 
 
-def questions_of(chosen: dict[str, Any], project: str) -> list[dict[str, Any]]:
-    content = (chosen["theory"] or {}).get("content")
+def questions_of(
+    chosen: dict[str, Any], project: str, component: str | None = None
+) -> list[dict[str, Any]]:
+    """The publication's questions; with a component, those that hold it up, by the
+    scopes readiness gives them (I-9-B2.10)."""
+    content = complete(chosen)
     if content is None:
         return []
+    from relay.ingest import readiness
+
+    by_claim = {each["claim"]: each for each in content["claims"]}
+
+    def of_component(question: dict[str, Any]) -> bool:
+        if component is None:
+            return True
+        scopes = readiness.question_scopes(
+            {"holds_up": [], **question}, by_claim, content["behaviours"],
+            content.get("verification", []),
+        )  # fmt: skip
+        return any(readiness.affects(scope, component) for scope in scopes)
+
     said = []
     for each in sorted(
-        content["questions"], key=lambda q: (q["decision"] is not None, -q["priority"])
+        (each for each in content["questions"] if of_component(each)),
+        key=lambda q: (q["decision"] is not None, -q["priority"]),
     ):
         said.append({
             **each,

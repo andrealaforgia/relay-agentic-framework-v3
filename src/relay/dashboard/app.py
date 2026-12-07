@@ -196,9 +196,12 @@ def create(
         except understanding.Missing as missing_what:
             text = understanding.mask(f"relay dashboard: {missing_what}\n", names)
             return PlainTextResponse(text, 404)
+        # Links keep the publication this page resolved to, by its identity, whatever is
+        # accepted by the time one is followed; and the component (I-9-B2.10).
+        theory = chosen["theory"]
         selection = {
             name: value for name, value in
-            (("version", query.get("version")), ("publication", query.get("publication")),
+            (("publication", None if theory is None else str(theory["theory_id"])),
              ("component", component)) if value
         }  # fmt: skip
         # The selection is shown too, in the page and in its links: masked like the rest.
@@ -247,7 +250,9 @@ def create(
     async def understanding_questions(request: Request) -> Response:
         return await understood(
             request, "understanding_questions.html",
-            lambda c, chosen, component: _now(understanding.questions_of(chosen, project_id)),
+            lambda c, chosen, component: _now(
+                understanding.questions_of(chosen, project_id, component)
+            ),
         )  # fmt: skip
 
     async def understanding_runs(request: Request) -> Response:

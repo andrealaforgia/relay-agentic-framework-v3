@@ -500,7 +500,8 @@ async def _with_subject(pool: Pool, conversation: uuid.UUID, said: str) -> str:
     may not be the one it read before (I-9-B1.15)."""
     from relay.ingest import understanding
 
-    async with pool.connection() as connection:
+    # In one transaction with the turn's binding to its version (I-9-B2.14).
+    async with pool.connection() as connection, connection.transaction():
         now = await understanding.subject_now(connection, conversation)
     if not now:
         return said

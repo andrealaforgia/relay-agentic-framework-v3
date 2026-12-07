@@ -124,6 +124,7 @@ SHIPPED = {
     "0076_ingest_response_revisions.sql": "dee0c6c55b8db2bba84a0531280cbc312b5e508d54fef6240077b77ffcbc2e85",
     "0077_ingest_challenges.sql": "f6e32b544bf19d5180171f90b86966a530ec5eb793a9be91aac3eecdcce2199d",
     "0078_ingest_explain.sql": "f09d472066fb8dd82d9fd4b2e1b93ac7cd807bf30bb5ea15bce9c85389e31095",
+    "0079_ingest_explain_admission.sql": "c5407ccfe3476e44b8af15f7b3eaa84d618ebe41873014eef4d275560feb2f92",
 }
 
 

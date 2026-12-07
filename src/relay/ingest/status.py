@@ -77,14 +77,23 @@ def next_of(project: str, run: str, said: dict[str, Any]) -> str | None:
         return f"relay ingest verify recover --run {run}{where}"
     if blockers["questions_open"]:
         return f"relay ingest questions --run {run}{where}"
-    if blockers["calls_left"] == 0:
-        return f"relay ingest limit --calls N{where}"
+    # An allowance only where what comes next makes calls: publishing makes none, and
+    # `limit` names its run (I-9-B2.13).
+    more = f"relay ingest limit {run} --calls N{where}"
     if said["state"] == "inventoried":
-        return f"relay ingest resume {run}{where}"
+        return more if blockers["calls_left"] == 0 else f"relay ingest resume {run}{where}"
     if blockers["plan_operations_owed"]:
-        return f"relay ingest refresh --resume {run}{where}"
+        return (
+            more if blockers["calls_left"] == 0 else f"relay ingest refresh --resume {run}{where}"
+        )
     theory = said["theory"]
-    if theory["of_this_run"] is None and said["state"] == "published" and said["claims"]:
+    # Publish where the run has something no publication of it was built from: never
+    # published, or its inputs changed since, a newly settled execution included.
+    if (
+        said["state"] == "published"
+        and said["claims"]
+        and (theory["of_this_run"] is None or theory["of_this_run"]["inputs_changed"])
+    ):
         return f"relay ingest publish --run {run}{where}"
     if said["trunk"]["behind"]:
         return f"relay ingest refresh{where}"
@@ -113,8 +122,8 @@ async def read(
     )[0]
     mine = (
         await rows(
-            "SELECT theory_id, version, state, reasons, content FROM ingest_theories "
-            "WHERE run_id = %s ORDER BY made_at DESC LIMIT 1",
+            "SELECT theory_id, version, state, reasons, content, input_identity FROM "
+            "ingest_theories WHERE run_id = %s ORDER BY made_at DESC LIMIT 1",
             run,
         )
         or [None]  # type: ignore[list-item]
@@ -191,15 +200,22 @@ async def read(
             "components": [_level(each) for each in assessed["components"]],
             "applies_now": "`relay ingest readiness` says, from the trunk as observed",
         }
-        baseline = [
-            {
-                "command": each.get("command"),
-                "directory": each.get("directory"),
-                "history": history_of(each)["history"],
-                "operable_now": history_of(each)["operable_now"],
-            }
-            for each in content.get("verification", [])
-        ]
+    # The baseline as the run's settled executions make it now, as a publication now
+    # would: not only as the last one kept it (I-9-B2.13).
+    from relay.ingest import theory as theories
+
+    inputs = await theories._inputs(connection, run)
+    baseline = [
+        {
+            "command": each.get("command"),
+            "directory": each.get("directory"),
+            "history": history_of(each)["history"],
+            "operable_now": history_of(each)["operable_now"],
+            "as": "as the run's settled executions stand now",
+        }
+        for each in inputs["commands"]
+    ]
+    inputs_changed = mine is not None and theories.identity_of(inputs) != mine["input_identity"]
     calls_left = (
         None
         if found["call_limit"] is None
@@ -233,6 +249,7 @@ async def read(
                 "version": mine["version"],
                 "state": mine["state"],
                 "why_not": mine["reasons"],
+                "inputs_changed": inputs_changed,
             },
         },
         "claims": claimed[0]["n"],

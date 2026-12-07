@@ -40,7 +40,7 @@
 {% for each in facts.since.publications %}<li>publication {{ each.publication }}: {{ each.state | replace("_", " ") }}{% if each.version %}, version {{ each.version }}{% endif %}, {{ each.made_at }}</li>{% endfor %}
 {% for each in facts.since.reviews %}<li>review {{ each.review }}: {{ each.state }}, {{ each.made_at }}</li>{% endfor %}
 {% for each in facts.since.decisions %}<li>decision on question {{ each.question }}: {{ each.kind }}, {{ each.decided_at }}</li>{% endfor %}
-{% for each in facts.since.challenges %}<li>challenge {{ each.challenge }}: {{ each.state }}, {{ each.revised_at }}</li>{% endfor %}
+{% for each in facts.since.challenges %}<li>challenge {{ each.challenge }} of claim <a href="/understanding/claim/{{ each.claim }}?{{ keep }}">{{ each.claim }}</a>: {{ each.state }}, {{ each.revised_at }}. {{ each.consequence }}; {{ each.note }}.</li>{% endfor %}
 </ul>
 
 <h2>The trunk</h2>

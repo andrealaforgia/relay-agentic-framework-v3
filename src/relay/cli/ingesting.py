@@ -1194,8 +1194,12 @@ async def _theory(
     )  # fmt: skip
     # What the theory would hold stale at the trunk as observed, before any refresh
     # (failure condition 13).
+    from relay.ingest import challenges
+
     async with pool.connection() as connection:
         since = await refresh.live(connection, accepted, observed["commit"], observed.get("why"))
+        # What the Product Owner's challenges since would do to it (I-9-B2.12).
+        challenged = await challenges.since_publication(connection, accepted)
     assessed = accepted["content"]["readiness"]
     components = [
         each
@@ -1221,12 +1225,15 @@ async def _theory(
                           f"stale, {len(since['unknown'])} of unknown impact"
                           + ("; `relay ingest refresh` brings the theory up to date" if since["changed"] else "")))
         )  # fmt: skip
+        for each in challenged:
+            print(_line("", f"Since this theory, challenge {each['challenge']} of claim "
+                            f"{each['claim']} ({each['state']}): {each['consequence']}"))  # fmt: skip
         for each in components:
             for line in _readiness_text(each):
                 print(line)
     return ended(0, "shown", None, version=accepted["version"], theory=str(accepted["theory_id"]),
                  assessed_at=assessed["assessed_at"], applies_now=now, since_accepted=since,
-                 components=components)  # fmt: skip
+                 challenges_since=challenged, components=components)  # fmt: skip
 
 
 def _review_text(view: dict[str, Any]) -> str:

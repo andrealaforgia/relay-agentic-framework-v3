@@ -117,25 +117,51 @@ async def test_an_explanation_reads_its_scope_uses_one_tool_and_is_checked(
     async with database.connection() as connection:
         accepted = await theory.accepted_of(connection, "shop")
     assert accepted is not None and accepted["version"] == 1
-    # What it drew on is kept, and decides whether it may be shown again (I-9-B1.3): of
-    # committed source only, it is shown under a committed-only approval; one that drew
-    # on uncommitted source is not.
-    assert kept["drew_on_uncommitted_source"] is False
-    async with database.connection() as connection:
-        await connection.execute(
-            "UPDATE ingest_explanations SET result = result || "
-            "'{\"drew_on_uncommitted_source\": true}' WHERE explanation_id = %s",
-            (uuid.UUID(done["explanation"]),),
-        )
-    [narrowed] = await explain.history(database, "shop", done["explanation"])
-    assert narrowed["result"] == explain.WITHHELD and "answer" not in narrowed
-    assert "question" not in narrowed and "components" not in narrowed
+    # What it drew on is kept, as the supplies of its turn, which decide whether it may
+    # be shown again (I-9-B2.1).
+    assert kept["drew_on_uncommitted_source"] is False and kept["supplies"]
     # Withdrawn, nothing of it is shown but that it was made.
     async with database.connection() as connection, connection.transaction():
         await approvals.disallow(connection, "shop", "claude", "product-owner")
     [withheld] = await explain.history(database, "shop", done["explanation"])
     assert withheld["result"] == explain.WITHHELD and "answer" not in withheld
     assert "How is VAT added?" not in json.dumps(withheld)
+    del world
+
+
+async def test_an_explanation_is_shown_again_only_while_what_its_turn_was_given_may_be(
+    database: AsyncConnectionPool, broker: redis.Redis, shop: Path, shell: dict[str, str],
+    means: calls.Means, runner_image: str,
+) -> None:  # fmt: skip
+    """I-9-B2.1: a claim citing only committed source, by an author who was given a
+    working file. Its explanation is shown under the approval that allowed that, and
+    withheld once the approval no longer allows uncommitted source."""
+    (shop / "billing" / "notes.py").write_text("# zq-working-notes\nRATE = 1.2\n")
+    world = World(database, await a_run(database, shell, shop, "--include-dirty"), means)
+    await world.allow("claude", uncommitted=True)
+    made = await world.authored(claim("adds", CODE, [1, 2], statement="VAT is added."))
+    first = await theory.publish(database, "shop", world.identity)
+    assert first["state"] == "accepted", first
+    await configure(database, workspaces=str(shop.parent / "w"), mirrors=str(shop.parent / "m"),
+                    image=runner_image)  # fmt: skip
+    relay = await assemble(database, broker)
+
+    async def interpreter(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        server = Server(relay, "shop", conversation)
+        turn = await conversations.begin_turn(database, conversation, "q", "m")
+        await server.call("understanding", {"component": "billing", "section": "claims"})
+        await conversations.settle_turn(database, turn.turn_id, "applied", reply="kept elsewhere")
+        return reply(("VAT is added.", [made["adds"]])), "applied", None
+
+    done = await explain.ask(database, "shop", "How?", ["billing"], interpreter)
+    assert done["state"] == "checked" and done["drew_on_uncommitted_source"] is False
+    [shown] = await explain.history(database, "shop", done["explanation"])
+    assert shown["answer"] == done["answer"]
+    async with database.connection() as connection, connection.transaction():
+        await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
+    [narrowed] = await explain.history(database, "shop", done["explanation"])
+    assert narrowed["result"] == explain.WITHHELD and "answer" not in narrowed
+    assert "question" not in narrowed and "components" not in narrowed
     del world
 
 
@@ -170,11 +196,49 @@ async def test_an_explanation_not_in_the_form_asked_for_is_unchecked_masked_and_
     grown = explain.checked(many, set(), ())
     assert grown[0] == "unchecked" and "too large once checked" in grown[1]["note"]
 
+    # The bound is of the answer as it is stored, escaped: a reply of quotation marks
+    # doubles as it is serialised (I-9-B2.4).
+    async def quoting(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        return '"' * (64 * 1024), "applied", None
+
+    quoted = await explain.ask(database, "shop", "Why?", [], quoting)
+    async with database.connection() as connection:
+        stored = await (
+            await connection.execute(
+                "SELECT result FROM ingest_explanations WHERE explanation_id = %s",
+                (uuid.UUID(quoted["explanation"]),),
+            )
+        ).fetchone()
+    assert stored is not None and quoted["state"] == "unchecked"
+    answer = {name: stored["result"][name] for name in ("unchecked", "note")}
+    assert len(json.dumps(answer).encode()) <= explain.LARGEST
+    assert stored["result"]["unchecked"]["bytes_not_shown"] > 0
+    # A known value written as an identity is masked as any other.
+    as_identity = str(uuid.uuid4())
+    named = explain.checked(reply(("s", [as_identity])), set(), (as_identity,))
+    assert as_identity not in json.dumps(named)
+
     async def lost(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
-        return None, "uncertain", "the call was ended"
+        return None, "uncertain", f"the call was ended near {SECRET}"
 
     gone = await explain.ask(database, "shop", "Why?", [], lost)
     assert gone["state"] == "did not end" and gone["turn"]["state"] == "uncertain"
+    assert SECRET not in json.dumps(gone)
+
+    # On record as asked before its call, and settled on the same row when the call is
+    # lost: it is in the history either way (I-9-B2.5).
+    async def dies(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        await conversations.begin_turn(database, conversation, "q", "m")
+        newest = (await explain.history(database, "shop"))[0]
+        assert newest["state"] == "asked" and newest["question"] == "And then?"
+        assert newest["turn"] == {"state": "intended"}
+        raise RuntimeError(f"lost near {SECRET}")
+
+    with pytest.raises(RuntimeError):
+        await explain.ask(database, "shop", "And then?", [], dies)
+    newest = (await explain.history(database, "shop"))[0]
+    assert newest["state"] == "did not end" and newest["question"] == "And then?"
+    assert SECRET not in json.dumps(newest)
 
 
 async def test_an_explanation_is_refused_before_any_call_without_a_theory_scope_or_approval(
@@ -195,8 +259,27 @@ async def test_an_explanation_is_refused_before_any_call_without_a_theory_scope_
     # briefing or anywhere else (I-9-B1.4).
     with pytest.raises(explain.ExplainRefused, match="may not be named to claude"):
         await explain.ask(database, "shop", "Why?", ["deploy"], never)
-    async with database.connection() as connection, connection.transaction():
-        await approvals.disallow(connection, "shop", "claude", "product-owner")
+
+    # Withdrawn after the briefing was prepared: its turn is not admitted, and nothing is
+    # drawn from the budget (I-9-B2.3).
+    async def withdrawn(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        async with database.connection() as connection, connection.transaction():
+            await approvals.disallow(connection, "shop", "claude", "product-owner")
+        with pytest.raises(conversations.TurnRefused, match="approval for claude has changed"):
+            await conversations.begin_turn(database, conversation, "q", "m")
+        return None, "not_started", "refused"
+
+    refused = await explain.ask(database, "shop", "Why?", [], withdrawn)
+    assert refused["state"] == "did not end"
+    async with database.connection() as connection:
+        turns = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM conversation_turns t JOIN ingest_explanations e "
+                "USING (conversation_id) WHERE e.explanation_id = %s",
+                (uuid.UUID(refused["explanation"]),),
+            )
+        ).fetchone()
+    assert turns is not None and turns["n"] == 0
     with pytest.raises(explain.NeedsApproval):
         await explain.ask(database, "shop", "Why?", [], never)
     assert called == []
@@ -248,7 +331,9 @@ async def test_the_behaviour_a_session_was_opened_for_is_carried_to_the_feature(
     async with database.connection() as connection:
         said = await understanding.subject_now(connection, talk)
     assert said["started_from_behaviour"]["behaviour"] == ids[0]
-    assert said["started_from_behaviour"]["now"] == "the version selected is the one accepted now"
+    assert (
+        said["started_from_behaviour"]["now"] == "the version selected is the one this turn reads"
+    )
 
     # A newer version is accepted before a later turn: the session says how the
     # behaviour stands in it.
@@ -257,13 +342,28 @@ async def test_the_behaviour_a_session_was_opened_for_is_carried_to_the_feature(
     assert second["state"] == "accepted" and second["version"] == 2
     async with database.connection() as connection:
         now = await understanding.subject_now(connection, talk)
-    assert now["started_from_behaviour"]["now"] == "unchanged in version 2, accepted now"
+    assert now["started_from_behaviour"]["now"] == "unchanged in version 2, which this turn reads"
     # A continued provider session is told so too, before what the person typed: it
     # has no fresh briefing to read it in (I-9-B1.15).
     from relay.session import host
 
     told = await host._with_subject(database, talk, "And now?")
-    assert told.endswith("\n\nAnd now?") and "unchanged in version 2, accepted now" in told
+    assert told.endswith("\n\nAnd now?") and "unchanged in version 2, which this turn reads" in told
+    # What a later turn is told and what it reads are of one version: the turn is bound
+    # as it is told, and a version accepted before its first page changes neither
+    # (I-9-B2.14).
+    opening = await conversations.begin_turn(database, talk, "q", "m")
+    await conversations.settle_turn(database, opening.turn_id, "applied", reply="ok")
+    later = await conversations.begin_turn(database, talk, "q", "m")
+    told = await host._with_subject(database, talk, "And now?")
+    assert "unchanged in version 2, which this turn reads" in told
+    await ran(handing)
+    third = await theory.publish(database, "shop", handing.identity)
+    assert third["state"] == "accepted" and third["version"] == 3, third
+    async with database.connection() as connection, connection.transaction():
+        _, reads = await understanding._bound(connection, "shop", talk)
+    assert reads is not None and reads["version"] == 2
+    await conversations.settle_turn(database, later.turn_id, "applied", reply="ok")
     unbound = await conversations.open_conversation(database, "shop")
     assert await host._with_subject(database, unbound, "And now?") == "And now?"
 

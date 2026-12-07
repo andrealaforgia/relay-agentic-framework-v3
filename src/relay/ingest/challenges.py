@@ -76,6 +76,57 @@ def standing(found: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return said
 
 
+def history(found: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every challenge of the run's claims' lineages, whatever became of it, as a
+    publication keeps it for its claim pages: its identity, the claim it applies to, its
+    resolution and the counterevidence as it was checked. A resolved one leaves the
+    claim's standing, and stays here (I-9-B2.11)."""
+    return [
+        {"challenge": str(each["challenge_id"]), "applies_to": str(each["applies_to"]),
+         "of_claim": str(each["claim_id"]), "run": str(each["run_id"]), "version": each["version"],
+         "state": each["state"], "revision": each["revision"], "made_at": each["made_at"].isoformat(),
+         "because": each["reason"], "resolution": each["resolution"],
+         "counterevidence": [{name: cited.get(name) for name in ("path", "lines", "version", "content")}
+                             for cited in each["counterevidence"]]}
+        for each in found.get("challenges", [])
+    ]  # fmt: skip
+
+
+async def since_publication(connection: Connection, theory: dict[str, Any]) -> list[dict[str, Any]]:
+    """The Product Owner's challenges made or resolved since a publication was built, of
+    claims its components' gates rest on, with what each would do to the assessment
+    the publication keeps, which it does not change (I-9-B2.12)."""
+    made_at = theory["made_at"]
+    components = ((theory.get("content") or {}).get("readiness") or {}).get("components", [])
+    said = []
+    for each in await of_run(connection, theory["run_id"]):
+        if each["revised_at"] <= made_at:
+            continue
+        claim = str(each["applies_to"])
+        resting = [
+            one["component"] for one in components if claim in one.get("rests_on_claims", [])
+        ]
+        kept = all("rests_on_claims" in one for one in components)
+        consequence = (
+            f"while it is open, `verified` would not hold for {', '.join(resting)}: the gate "
+            "\"no claim it rests on is in dispute\" would fail"
+            if each["state"] == OPEN and resting
+            else f"the claim is rejected now: what {', '.join(resting)} rests on of it would earn nothing"
+            if each["state"] == UPHELD and resting
+            else f"resolved as {each['state']}: a publication now would assess {', '.join(resting)} again"
+            if resting
+            else "no gate of this version rests on the claim" if kept
+            else "which gates rest on the claim is not recorded in this version"
+        )  # fmt: skip
+        said.append({
+            "challenge": str(each["challenge_id"]), "claim": claim, "state": each["state"],
+            "revised_at": each["revised_at"].isoformat(), "components": resting,
+            "consequence": consequence,
+            "note": "the published assessment is kept as it was: `relay ingest publish` assesses again",
+        })  # fmt: skip
+    return said
+
+
 def rejected(found: dict[str, Any]) -> set[str]:
     return {
         str(each["applies_to"]) for each in found.get("challenges", []) if each["state"] == UPHELD
@@ -133,15 +184,15 @@ async def cited(
 
 async def occurrence(
     connection: Connection, project: str, claim: str, run: str | None,
-    version: int | None = None,
+    version: int | None = None, derive: bool = True,
 ) -> dict[str, Any]:  # fmt: skip
     """The claim challenged: of `run`, of the publication `version` (as a page selected
     it), or of the accepted theory's run, with the version selected where there is one.
     A version names its own run, and must show the claim (I-9-B1.13)."""
     accepted = await _rows(
         connection,
-        "SELECT t.run_id, t.version FROM ingest_accepted_theory a JOIN ingest_theories t "
-        "USING (theory_id) WHERE a.project_id = %s",
+        "SELECT t.run_id, t.version, t.content FROM ingest_accepted_theory a JOIN "
+        "ingest_theories t USING (theory_id) WHERE a.project_id = %s",
         project,
     )
     selected = None
@@ -179,10 +230,15 @@ async def occurrence(
     # A refresh records supersession as stale, of impact `superseded` (I-9-B1.13).
     if (rows[0]["impact"] or {}).get("state") == "superseded":
         raise Refused(f"claim {claim} is superseded: challenge the claim that superseded it")
-    if selected is None:
+    if selected is None and derive:
+        # The accepted version is named only where it shows this claim: a claim added to
+        # its run since is of the run alone (I-9-B2.8).
         version = (
-            accepted[0]["version"] if accepted and str(accepted[0]["run_id"]) == of_run else None
-        )
+            accepted[0]["version"]
+            if accepted and str(accepted[0]["run_id"]) == of_run
+            and claim.lower() in {each["claim"] for each in accepted[0]["content"]["claims"]}
+            else None
+        )  # fmt: skip
     return {**rows[0], "version": version}
 
 
@@ -192,7 +248,11 @@ async def make(
     """Record a challenge, as it was shown. The caller holds the project's ingest lock."""
     from relay.ingest import runs
 
-    found = await occurrence(connection, project, said["claim"], said["run"], said.get("version"))
+    # The occurrence as the preview showed it: its version was worked out there, and is
+    # not worked out again (I-9-B2.8).
+    found = await occurrence(
+        connection, project, said["claim"], said["run"], said.get("version"), derive=False
+    )
     run = await runs.read_in(connection, str(found["run_id"]))
     assert run is not None
     counterevidence = await cited(connection, run, said["cites"])

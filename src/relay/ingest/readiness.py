@@ -424,6 +424,9 @@ def assess(
                 },
                 "contrary_results": [each["command"] for each, _ in contrary],
                 "held_up_by": holding,
+                # Every claim its gates rest on: what a challenge made since would put in
+                # dispute (I-9-B2.12).
+                "rests_on_claims": sorted(rests_on_claims),
             }
         )  # fmt: skip
     return {

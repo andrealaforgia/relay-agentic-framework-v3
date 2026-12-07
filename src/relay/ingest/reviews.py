@@ -716,6 +716,27 @@ async def attempt(
         if now["rounds_settled"] + 1 != round_:
             # Prepared for a round that has been settled since: it is not asked again.
             raise Refused(f"round {round_} of this review was settled meanwhile: nothing was sent")
+        if decision is not None and decision.get("challenge"):
+            # The Product Owner's challenge goes only to the counterpart they named, while
+            # it is open at the revision this attempt carries: on every attempt, as it is
+            # admitted (I-9-B2.2).
+            held = await (
+                await connection.execute(
+                    "SELECT state, revision, provider, review_id FROM ingest_challenges "
+                    "WHERE challenge_id::text = %s FOR UPDATE",
+                    (decision["challenge"],),
+                )
+            ).fetchone()
+            if held is None or held["state"] != "open" or held["revision"] != decision["revision"]:
+                raise Refused(
+                    f"challenge {decision['challenge']} was resolved or revised since this was "
+                    "prepared: nothing was sent"
+                )
+            if held["provider"] != reviewer or held["review_id"] != review["review_id"]:
+                raise Refused(
+                    f"challenge {decision['challenge']} is to be put to {held['provider']}, "
+                    f"as the Product Owner said, and not to {reviewer}: nothing was sent"
+                )
         owed = await (
             await connection.execute(
                 "SELECT attempt_id FROM ingest_review_attempts WHERE review_id = %s AND owed",
@@ -822,13 +843,35 @@ async def settle(
             )
         ).fetchall()
     }
+    revisions: dict[str, list[tuple[int, str | None]]] = {}
+    for each in await (
+        await connection.execute(
+            "SELECT item_id, revision, response FROM ingest_review_item_responses "
+            "WHERE item_id::text = ANY(%s) ORDER BY revision",
+            (list(current),),
+        )
+    ).fetchall():
+        revisions.setdefault(str(each["item_id"]), []).append(
+            (each["revision"], _response_digest(each["response"]))
+        )
+
+    def shown_now(item: dict[str, Any]) -> bool:
+        """Whether the item's response now is the one the reviewer was shown: by its
+        revision where the manifest records one; by its digest where only one revision
+        has it. A digest several revisions share establishes nothing (I-9-B2.7)."""
+        now = current[item["item"]]
+        if not item["known"] or _response_digest(now["response"]) != item["response"]:
+            return False
+        kept = revisions.get(item["item"], [])
+        if not kept:
+            return now["response"] is None
+        if item.get("revision") is not None:
+            return bool(item["revision"] == kept[-1][0])
+        return [digest for _, digest in kept].count(item["response"]) == 1
+
     shown_with: dict[str, list[tuple[dict[str, Any], bool]]] = {
         claim: [
-            (
-                current[each["item"]],
-                each["known"]
-                and _response_digest(current[each["item"]]["response"]) == each["response"],
-            )
+            (current[each["item"]], shown_now(each))
             for each in (_item_of(entry) for entry in about["items"])
             if each["item"] in current
         ]
@@ -906,6 +949,28 @@ async def settle(
         )
         outcomes.append({"claim": claim, "verdict": verdict, "outcome": outcome})
     strays = sorted(set(said) - set(given))
+    challenge = (manifest.get("decision") or {}).get("challenge")
+    challenged = (manifest.get("decision") or {}).get("claim")
+    if challenge and not any(
+        each["claim"] == challenged and each["outcome"] == "taken" for each in outcomes
+    ):
+        # A challenge is answered only by a taken verdict of its claim: a reply without
+        # one settles no round, and the attempt stays owed, to be tried again by
+        # `relay challenge investigate` (I-9-B2.6).
+        receipt = {
+            "attempt": str(row["attempt_id"]), "review": str(row["review_id"]),
+            "round": row["round"], "reviewer": row["reviewer"], "settled": False,
+            "verdicts": outcomes, "verdicts_for_claims_not_given": strays,
+            "unanswered_challenge": challenge,
+            "why": "it gave no verdict of the challenged claim that could be taken: the round "
+                   "is still owed, and `relay challenge investigate` tries it again",
+            "review_stands": {"state": "open", "ended_as": None}, "replayed": False,
+        }  # fmt: skip
+        await connection.execute(
+            "UPDATE ingest_review_attempts SET receipt = %s WHERE attempt_id = %s",
+            (Jsonb(receipt), row["attempt_id"]),
+        )
+        return receipt
     settled = review["rounds_settled"] + 1
     still_open = await _open_items(connection, row["review_id"])
     ended_as = None
@@ -1683,7 +1748,9 @@ async def again(
     if retry:
         if owed is None:
             raise Refused("no attempt of this review is owed: there is nothing to try again")
-        if owed["call_state"] not in NO_REPLY:
+        if owed["call_state"] not in NO_REPLY and not (owed["receipt"] or {}).get(
+            "unanswered_challenge"
+        ):
             raise Refused(
                 f"the attempt that is owed has a call that is {owed['call_state']}: it is "
                 "tried again only once that call has ended with no usable reply"

@@ -103,6 +103,33 @@ async def begin_turn(
             )
         ).fetchone()
         assert of is not None
+        explaining = await (
+            await connection.execute(
+                "SELECT approval_revision FROM conversation_bindings WHERE conversation_id = %s "
+                "AND kind = 'explain'",
+                (conversation,),
+            )
+        ).fetchone()
+        if explaining is not None:
+            # An explanation's briefing was prepared under one revision of the approval
+            # for Claude: its turn is admitted only while that one is in force (I-9-B2.3).
+            standing = await (
+                await connection.execute(
+                    "SELECT revision, standing = 'in_force' AND until > clock_timestamp() "
+                    "AS in_force FROM ingest_source_approvals WHERE project_id = %s AND "
+                    "provider = 'claude' ORDER BY revision DESC LIMIT 1 FOR SHARE",
+                    (of["project_id"],),
+                )
+            ).fetchone()
+            if (
+                standing is None
+                or not standing["in_force"]
+                or standing["revision"] != explaining["approval_revision"]
+            ):
+                raise TurnRefused(
+                    "the approval for claude has changed since this explanation was prepared: "
+                    "nothing was sent"
+                )
         used_up = await budgets.exhausted_for(connection, of["project_id"], None, None)
         if used_up is not None:
             raise TurnRefused(
@@ -688,7 +715,7 @@ async def context(
     )  # fmt: skip
     subject: dict[str, Any] = {}
     if conversation is not None:
-        async with pool.connection() as connection:
+        async with pool.connection() as connection, connection.transaction():
             subject = await understanding.subject_now(connection, conversation)
     return {
         "project": project_id,

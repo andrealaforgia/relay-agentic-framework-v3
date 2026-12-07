@@ -700,7 +700,9 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                 )
                 action = "ingest_challenge"
                 payload = {"asked": asked or "", "claim": str(found["claim_id"]),
-                           "run": str(found["run_id"]), "body": json.dumps(wanted),
+                           "run": str(found["run_id"]),
+                           # The version as shown, which the challenge records (I-9-B2.8).
+                           "body": json.dumps({**wanted, "version": found["version"]}),
                            "as_shown": f"{found['claim_id']}:{found['lifecycle']}"}  # fmt: skip
                 to = f"challenge claim {found['claim_id']} of {project_id}"
                 basis = f"ingest:challenge:{found['claim_id']}:{found['lifecycle']}"
