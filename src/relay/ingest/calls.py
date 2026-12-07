@@ -263,6 +263,27 @@ async def release(
     return row
 
 
+async def next_owed(pool: Pool, run: str) -> dict[str, Any] | None:
+    """The first discovery of a run that was asked for and is still owed: refused before
+    admission (budget, say), or whose last attempt gave nothing usable. Its stage and
+    selection, from its key, and why it is owed. A kept attempt is not here: only
+    `--retry` follows one (C-3, C-8)."""
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT key, state, why FROM ingest_operations WHERE run_id = %s "
+                "AND kind = 'discovery' AND state IN ('requested', 'owed') ORDER BY made_at LIMIT 1",
+                (uuid.UUID(run),),
+            )
+        ).fetchone()
+    if row is None:
+        return None
+    stage, selection = row["key"].split(":", 1)
+    scopes = () if selection == "." else tuple(selection.split(","))
+    return {"key": row["key"], "stage": stage, "scopes": scopes, "state": row["state"],
+            "why": row["why"]}  # fmt: skip
+
+
 async def _requested(pool: Pool, run: dict[str, Any], key: str, why: str) -> None:
     """A discovery asked for and refused before anything was admitted: on record as
     requested, with why, so that a resume knows it is owed (C-1, C-8)."""

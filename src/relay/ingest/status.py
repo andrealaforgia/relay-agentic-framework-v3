@@ -104,6 +104,52 @@ def next_of(project: str, run: str, said: dict[str, Any]) -> str | None:
     return None
 
 
+def component_of(path: str) -> str:
+    """The component a path is counted under here: its top directory, or `.`."""
+    return path.split("/", 1)[0] if "/" in path else "."
+
+
+async def not_analysed(connection: AsyncConnection[Any], found: dict[str, Any]) -> dict[str, Any]:
+    """What of a run no model was given, by component and why (I-10, C-8): discovery
+    asked for and not done (refused for budget, say, or given nothing usable); files
+    every applied call of the run left out, by the reason the package gave; and
+    directories the inventory did not list. A file no discovery asked about is in
+    none of these: only what was asked for is said."""
+    run = found["run_id"]
+    operations = [
+        {"key": each["key"], "state": each["state"], "why": each["why"]}
+        for each in await (
+            await connection.execute(
+                "SELECT key, state, why FROM ingest_operations WHERE run_id = %s "
+                "AND state <> 'done' ORDER BY made_at",
+                (run,),
+            )
+        ).fetchall()
+    ]
+    left = await (
+        await connection.execute(
+            "SELECT DISTINCT f.path, f.reason FROM ingest_call_files f JOIN ingest_calls c "
+            "USING (call_id) WHERE c.run_id = %s AND c.state = 'applied' AND NOT f.given "
+            "AND NOT EXISTS (SELECT 1 FROM ingest_call_files g JOIN ingest_calls d USING (call_id) "
+            "WHERE d.run_id = c.run_id AND d.state = 'applied' AND g.given AND g.path = f.path) "
+            "ORDER BY f.path",
+            (run,),
+        )
+    ).fetchall()  # fmt: skip
+    by_component: dict[str, dict[str, int]] = {}
+    for each in left:
+        reasons = by_component.setdefault(component_of(each["path"]), {})
+        reasons[each["reason"]] = reasons.get(each["reason"], 0) + 1
+    return {
+        "discovery_owed": operations,
+        "left_out": dict(sorted(by_component.items())),
+        "not_listed": [
+            {"directory": each["directory"], "reason": each["reason"]}
+            for each in found.get("gaps", [])
+        ],
+    }
+
+
 async def read(
     connection: AsyncConnection[Any], found: dict[str, Any], trunk_head: str | None = None
 ) -> dict[str, Any]:
@@ -299,6 +345,7 @@ async def read(
         "what a command did, not which behaviour it exercised",
         "spend": spend_of(calls),
         "trunk": {"head": trunk_head, "behind": behind},
+        "not_analysed": await not_analysed(connection, found),
     }
     said["next"] = next_of(project, str(run), said)
     return said

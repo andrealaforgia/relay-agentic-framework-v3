@@ -285,3 +285,32 @@ async def test_a_reply_waiting_from_before_operations_existed_is_applied_once(
     assert proposals is not None and proposals["n"] == 1
     [operation] = await operations(database)
     assert operation["state"] == "done"
+
+
+async def test_what_no_model_was_given_is_said_by_component_and_why(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
+) -> None:
+    """C-8 (AC-12): a discovery that completed still says what its package left out, by
+    component and reason; a discovery refused for budget is owed; and `status` and
+    `report` say both."""
+    from relay.ingest import package
+    from tests.integration.person import with_no_terminal
+
+    identity = await a_run(database, shell, shop)
+    await allowed(database, identity, calls_allowed=1)
+    provider = StandIn(replying(claim("adds")))
+    await calls.discover(database, provider, means, project="shop", run=identity)
+    with pytest.raises(calls.NoAllowance):
+        await calls.discover(
+            database, provider, means, project="shop", run=identity, scopes=("web",)
+        )
+    said = (await runs.status(database, identity))["not_analysed"]
+    assert said["left_out"]["deploy"] == {package.SENSITIVE: 1}
+    assert [(each["key"], each["state"]) for each in said["discovery_owed"]] == [
+        ("architecture:web", "requested")
+    ]
+    text = with_no_terminal(["ingest", "status", "--run", identity], shell, shop).printed
+    assert f"not analysed: deploy: 1 file(s) that {package.SENSITIVE}" in text
+    assert "not analysed: discovery architecture:web, requested" in text
+    reported = with_no_terminal(["ingest", "report", "--run", identity], shell, shop).printed
+    assert "## Not analysed" in reported and "discovery architecture:web" in reported

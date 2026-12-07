@@ -1251,3 +1251,98 @@ async def test_a_word_a_command_does_not_take_is_refused_before_the_database_is_
         ran = with_no_terminal(["ingest", *words, "--json"], nowhere, shop)
         assert ran.code == 2, (words, ran.printed)
     assert with_no_terminal(["ingest", "status", "--json"], nowhere, shop).code == 4
+
+
+async def test_discovery_refused_at_the_cost_cap_is_continued_by_resume(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-10, C-8 (AC-12), through the commands: a discovery applied reaches the run's
+    cost cap by its known usage; the next is refused, and is on record as requested;
+    `resume RUN` continues it, one call, only once the Product Owner has raised the
+    limit; and then has nothing to continue."""
+    import shutil
+
+    from relay.application.boundaries import Boundaries
+    from relay.providers.boundary_suite import Observation, SuiteResult, runtime_now
+    from relay.providers.confinement import boundary_digest, confinement_for
+    from relay.runtime import configure, stated_policy
+    from tests.integration.person import at_a_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+    from tests.integration.test_processes import ACTING
+
+    agents = tmp_path / "home" / ".claude" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "alf-atdd-developer.md").write_text(
+        "---\nname: alf-atdd-developer\ndescription: Reads.\n---\nYou read.\n"
+    )
+    shell = {**shell, "HOME": str(tmp_path / "home")}
+    root = make_repository(tmp_path).resolve()
+    run(tmp_path, "clone", "-q", "--bare", str(root), str(tmp_path / "shop.git"))
+    run(root, "remote", "add", "origin", str(tmp_path / "shop.git"))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    identity = await standing.a_run(database, shell, root)
+    assert at_a_terminal(["ingest", "allow", "claude"], [PASSPHRASE], shell, root).code == 0
+    stating = ["policy", "state", "no managed policy applies to this host"]
+    assert at_a_terminal(stating, [PASSPHRASE], shell, root).code == 0
+    async with database.connection() as connection, connection.transaction():
+        # Five calls, and at most what one call of the stand-in says it cost.
+        await approvals.set_limit(connection, "shop", identity, "5", "0.001", "product-owner")
+        policy = await stated_policy(connection)
+    cli = tmp_path / "cli" / "claude"
+    cli.parent.mkdir()
+    shutil.copy(ACTING, cli)
+    reply = {
+        "claims": [cited("adds", TEST), cited("code", CODE)],
+        "behaviours": [behaviour("vat", [part("VAT is added.", "adds", "code")])],
+    }
+    (cli.parent / "script.json").write_text(
+        json.dumps({"You are asked for BEHAVIOUR": [reply, reply]})
+    )
+    await configure(database, cli=str(cli))
+    runtime = runtime_now(policy, str(cli))
+    digest = boundary_digest(
+        confinement_for("behaviour-archaeologist", tmp_path / "anywhere"), runtime
+    )
+    await Boundaries(database).record(
+        SuiteResult(
+            "behaviour-archaeologist", digest, dict(runtime), (Observation("held", True, ""),), None
+        )
+    )
+
+    def launches() -> int:
+        made = cli.parent / "launched.jsonl"
+        return len(made.read_text().splitlines()) if made.exists() else 0
+
+    first = ["ingest", "discover", "--stage", "behaviour", "--scope", "billing"]
+    assert with_no_terminal(first, shell, root).code == 0
+    assert launches() == 1
+    capped = with_no_terminal(["ingest", "discover", "--stage", "behaviour", "--json"], shell, root)
+    assert capped.code == 6, capped.printed
+    assert launches() == 1
+    async with database.connection() as connection:
+        owed = await (
+            await connection.execute("SELECT key, state FROM ingest_operations ORDER BY made_at")
+        ).fetchall()
+    assert [(each["key"], each["state"]) for each in owed] == [
+        ("behaviour:billing", "done"), ("behaviour:.", "requested"),
+    ]  # fmt: skip
+
+    # Resumed before the limit is raised: refused again, and nothing launched.
+    still = with_no_terminal(["ingest", "resume", identity], shell, root)
+    assert still.code == 6 and "continuing discovery behaviour:., requested" in still.printed, (
+        still.printed
+    )
+    assert launches() == 1
+    raised = at_a_terminal(
+        ["ingest", "limit", identity, "--budget", "1"], [PASSPHRASE], shell, root
+    )
+    assert raised.code == 0, raised.printed
+    resumed = with_no_terminal(["ingest", "resume", identity], shell, root)
+    assert resumed.code == 0, resumed.printed
+    assert "continuing discovery behaviour:." in resumed.printed and launches() == 2
+    # The first discovery's receipt and charge are left as they were.
+    rows = await standing.call_rows(database)
+    assert [each["state"] for each in rows] == ["applied", "applied"]
+    done = with_no_terminal(["ingest", "resume", identity], shell, root)
+    assert done.code == 0 and "continuing" not in done.printed and launches() == 2

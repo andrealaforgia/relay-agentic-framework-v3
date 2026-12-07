@@ -467,13 +467,30 @@ async def _trunk_of(pool: Pool, run: str) -> str | None:
     return head
 
 
+def _not_analysed_text(said: dict[str, Any]) -> list[str]:
+    """What no model was given, as `status` and `report` say it (I-10, C-8)."""
+    lines = [
+        _line("not analysed: ", f"discovery {each['key']}, {each['state']}"
+              + (f": {each['why']}" if each["why"] else ""))
+        for each in said["discovery_owed"]
+    ]  # fmt: skip
+    for component, reasons in said["left_out"].items():
+        lines.append(
+            _line(f"not analysed: {component}: ",
+                  "; ".join(f"{count} file(s) that {why}" for why, count in reasons.items()))
+        )  # fmt: skip
+    for each in said["not_listed"]:
+        lines.append(_line("not analysed: ", f"{each['directory']}, not listed: {each['reason']}"))
+    return lines
+
+
 def _status_text(said: dict[str, Any]) -> str:
     """`relay ingest status`, as the brief asks it be said: status, the last published
     version, what holds the run up, model spend, the baseline and the next action."""
     plain = {
         name: value for name, value in said.items()
         if name not in ("theory", "readiness", "blockers", "baseline", "spend", "trunk", "next",
-                        "observed_behaviours_why")
+                        "observed_behaviours_why", "not_analysed")
     }  # fmt: skip
     lines = [_text(plain)]
     theory = said["theory"]
@@ -514,6 +531,7 @@ def _status_text(said: dict[str, Any]) -> str:
         lines.append(
             _line("baseline: ", f"{each['command']} in {each['directory']}: {each['history']}")
         )
+    lines.extend(_not_analysed_text(said["not_analysed"]))
     lines.append(f"behaviours observed: {said['observed_behaviours']} "
                  f"({said['observed_behaviours_why']})")  # fmt: skip
     spend = said["spend"]
@@ -2306,6 +2324,11 @@ async def run(
                 return ended(0, found["state"], None, **found)
             if doing == "report":
                 text = await runs.report(pool, identity)
+                analysed = (await runs.status(pool, identity))["not_analysed"]
+                if any(analysed.values()):
+                    text += "\n## Not analysed\n\n" + "".join(
+                        f"- {line}\n" for line in _not_analysed_text(analysed)
+                    )
                 if not asked.json:
                     print(text, end="")
                 return ended(0, "reported", None, run=identity, report=text)
@@ -2333,7 +2356,25 @@ async def run(
                     print(f"run {outcome.run}: published (it was {outcome.summary['was']})")
                     for note in outcome.notes:
                         print(f"relay: warning: {note}", file=sys.stderr)
-                return ended(0, "completed", None, run=outcome.run, warnings=outcome.notes)
+                from relay.ingest import calls as continued
+
+                owed = await continued.next_owed(pool, outcome.run)
+                if owed is None or resumed is None:
+                    return ended(0, "completed", None, run=outcome.run, warnings=outcome.notes)
+                # A discovery asked for and still owed is continued: one call, by the
+                # ordinary path, with everything that path checks (C-8).
+                if not asked.json:
+                    print(
+                        f"continuing discovery {owed['key']}, {owed['state']}"
+                        + (f": {owed['why']}" if owed["why"] else "")
+                    )
+                continuing = argparse.Namespace(**{
+                    **vars(asked), "stage": owed["stage"], "scope": list(owed["scopes"]),
+                    "finish": False, "dry_run": False, "request_id": None, "retry": None,
+                })  # fmt: skip
+                return await _discover(
+                    continuing, pool, broker, resumed["project_id"], outcome.run, ended
+                )
             if doing == "abandon":
                 # An operator's: it gives nothing away and decides nothing of the
                 # Product Owner's; it ends a run that never made an accepted theory.
