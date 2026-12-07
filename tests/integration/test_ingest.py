@@ -196,7 +196,7 @@ async def test_a_resume_checks_where_the_checkout_is_and_a_report_does_not(
     interrupted = await recorded_only(database, shop)
     assert (await runs.status(database, interrupted))[
         "next"
-    ] == f"relay ingest resume {interrupted}"
+    ] == f"relay ingest resume {interrupted} --project shop"
     (shop / "new.py").write_text("n = 1\n")
     run(shop, "add", "-A")
     run(shop, "commit", "-q", "-m", "second")

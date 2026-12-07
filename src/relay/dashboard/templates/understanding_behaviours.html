@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Behaviours · Understanding{% endblock %}
+{% block main %}
+<h1>Behaviours</h1>
+{% include "_understanding_nav.html" %}
+{% if not facts %}<p>None.</p>{% endif %}
+{% for each in facts %}
+<article class="story">
+  <h3>{{ each.behaviour }}{% if each.capability %} <span class="state">{{ each.capability }}</span>{% endif %}</h3>
+  <ul>
+  {% for part in each.parts %}
+    <li>{{ part.kind }} {{ part.position }}: {{ part.state }}{% if part.statement %}. {{ part.statement }}{% endif %}{% if part.claims %} ({% for cl in part.claims %}<a href="/understanding/claim/{{ cl.claim if cl.claim is defined else cl }}?{{ keep }}">claim</a>{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}</li>
+  {% endfor %}
+  </ul>
+  <p class="note">Start a feature from it: <code>relay session --behaviour {{ each.behaviour }}{% if chosen.theory and chosen.theory.version %} --version {{ chosen.theory.version }}{% endif %} --project {{ project }}</code></p>
+</article>
+{% endfor %}
+{% endblock %}

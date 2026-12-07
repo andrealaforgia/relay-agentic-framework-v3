@@ -223,13 +223,33 @@ class Stories:
             if "analysis" in action.payload:
                 # The feature keeps what its problem was written from: the theory its
                 # analysis's conversation had been supplied, as recorded then (I-7.8).
+                # And the behaviour it was started from, with the versions it read (I-9, C-7).
                 await connection.execute(
-                    "UPDATE features SET drew_on = (SELECT drew_on FROM analyses WHERE "
-                    "project_id = %s AND version::text = %s) WHERE project_id = %s "
-                    "AND feature_id = %s",
+                    "UPDATE features SET drew_on = a.drew_on, origin = CASE WHEN a.subject IS NULL "
+                    "THEN NULL ELSE jsonb_build_object('selected', a.subject, 'versions_read', "
+                    "coalesce(a.drew_on->'versions', '[]'::jsonb)) END FROM analyses a WHERE "
+                    "a.project_id = %s AND a.version::text = %s AND features.project_id = %s "
+                    "AND features.feature_id = %s",
                     (project_id, action.payload["analysis"], project_id, feature_id),
                 )
-            receipt = Receipt("effective", f"started {feature_id}")
+            origin = await (
+                await connection.execute(
+                    "SELECT origin FROM features WHERE project_id = %s AND feature_id = %s",
+                    (project_id, feature_id),
+                )
+            ).fetchone()
+            selected = (origin or {}).get("origin")
+            receipt = Receipt(
+                "effective",
+                f"started {feature_id}"
+                + (
+                    f", from behaviour {selected['selected']['behaviour']} of theory version "
+                    f"{selected['selected']['version']}; its analysis read version(s) "
+                    f"{', '.join(str(each) for each in selected['versions_read']) or 'none'}"
+                    if selected
+                    else ""
+                ),
+            )
             await _record(connection, action, receipt)
         return receipt
 
@@ -3047,6 +3067,8 @@ ON_INGEST = {
     "ingest_answer": frozenset(
         {"asked", "question", "kind", "text", "intended", "accepts", "as_shown"}
     ),
+    "ingest_challenge": frozenset({"asked", "claim", "run", "body", "as_shown"}),
+    "ingest_challenge_resolve": frozenset({"asked", "challenge", "kind", "text", "as_shown"}),
 }
 
 
@@ -3087,6 +3109,55 @@ async def set_ingest(pool: Pool, project_id: str, action: HumanAction) -> Receip
                         f"all, {now['calls_admitted']} admitted so far"
                         + ("" if cost is None else f"; and spend at most ${cost} at API prices"),
                     )
+            elif action.action in ("ingest_challenge", "ingest_challenge_resolve"):
+                import json as _json
+
+                from relay.ingest import challenges
+                from relay.ingest.runs import Refused as CannotChallenge
+                from relay.ingest.runs import _lock as lock_ingest
+
+                await lock_ingest(connection, project_id)
+                try:
+                    if action.action == "ingest_challenge":
+                        body = _json.loads(said["body"])
+                        claimed = await (
+                            await connection.execute(
+                                "SELECT lifecycle FROM ingest_claims WHERE claim_id::text = %s",
+                                (said["claim"],),
+                            )
+                        ).fetchone()
+                        if (
+                            claimed is None
+                            or f"{said['claim']}:{claimed['lifecycle']}" != said["as_shown"]
+                        ):
+                            receipt = Receipt(
+                                "stale", "nothing changed: the claim has changed since it was shown"
+                            )
+                        else:
+                            opened = await challenges.make(
+                                connection, project_id, {**body, "run": said["run"]},
+                                action.principal.identity, action.request_id,
+                            )  # fmt: skip
+                            receipt = Receipt(
+                                "effective",
+                                f"challenge {opened['challenge']} of claim {opened['claim']} is open"
+                                + ("; its investigation is owed" if opened["investigation"]["state"] == "owed"
+                                   else "") + ". It is not evidence of what the code does",
+                            )  # fmt: skip
+                    else:
+                        done = await challenges.resolve(
+                            connection, project_id, said["challenge"], said["kind"],
+                            None if said["text"] == "(none)" else said["text"],
+                            said["as_shown"], action.principal.identity,
+                        )  # fmt: skip
+                        receipt = (
+                            Receipt("stale", "nothing changed: this challenge has changed since it was shown")
+                            if done is None
+                            else Receipt("effective", f"challenge {said['challenge']} is {done['state']}, "
+                                                      f"as revision {done['revision']}")
+                        )  # fmt: skip
+                except CannotChallenge as refused:
+                    raise ActionRefused(str(refused)) from None
             elif action.action == "ingest_answer":
                 from relay.ingest import claims, questions
                 from relay.ingest.runs import Refused as CannotAnswer

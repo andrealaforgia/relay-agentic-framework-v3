@@ -255,6 +255,93 @@ def as_a_decision(asked: argparse.Namespace) -> str:
     return f"limit|{rest[0]}|{asked.calls or 'keep'}|{asked.budget or 'keep'}"
 
 
+def as_a_challenge(asked: argparse.Namespace) -> str:
+    """`relay challenge CLAIM …` or `relay challenge resolve CHALLENGE …`, as the deciding
+    path takes it: everything that was asked, as JSON after the verb. Raises `ValueError`,
+    saying why, if the command is not one of them as typed."""
+    import json
+
+    words = list(asked.words)
+    kinds = [each for each in ("uphold", "dismiss", "acknowledge") if getattr(asked, each)]
+    making = {"because": asked.because, "cite": asked.cite, "investigate": asked.investigate_text,
+              "settled-by": asked.settled_by, "provider": asked.provider, "run": asked.run}  # fmt: skip
+    if words[0] == "resolve":
+        if len(words) != 2:
+            raise ValueError("`relay challenge resolve` takes one challenge, by its identity")
+        if stray := [f"--{name}" for name, value in making.items() if value]:
+            raise ValueError(f"`relay challenge resolve` does not take {', '.join(stray)}")
+        if len(kinds) != 1:
+            raise ValueError("a resolution is one of: --uphold, --dismiss, --acknowledge")
+        return "challenge-resolve|" + json.dumps(
+            {"challenge": words[1], "kind": kinds[0], "text": asked.answer_text}
+        )
+    if len(words) != 1:
+        raise ValueError("`relay challenge` takes one claim, by its identity")
+    if kinds or asked.answer_text is not None:
+        raise ValueError(
+            "--uphold, --dismiss, --acknowledge and --text are for `relay challenge resolve`"
+        )
+    missing = [f"--{name}" for name in ("because", "investigate", "settled-by", "cite")
+               if not making[name]]  # fmt: skip
+    if missing:
+        raise ValueError(
+            f"a challenge names the claim, its counterevidence, what to investigate and what "
+            f"would settle it: {', '.join(missing)} not given"
+        )
+    return "challenge|" + json.dumps({
+        "claim": words[0], "run": asked.run, "because": asked.because, "cites": list(asked.cite),
+        "investigate": asked.investigate_text, "settled_by": asked.settled_by,
+        "provider": asked.provider,
+    })  # fmt: skip
+
+
+async def challenging(asked: argparse.Namespace, opened: Any) -> int:
+    """`relay challenge investigate CHALLENGE` and `relay challenges`: what needs no
+    passphrase. Investigating is a call to a counterpart, under its approval."""
+    import json
+
+    from relay.cli.selection import select_project
+    from relay.ingest import challenges
+
+    async with opened() as (pool, broker):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+            if asked.command == "challenges":
+                listed = await challenges.listed(pool, project, asked.open)
+                if asked.json:
+                    print(json.dumps({"schema": SCHEMA, "challenges": listed}, indent=2))
+                for each in [] if asked.json else listed:
+                    print(
+                        _line("", f"{each['challenge']}: {each['state']}, of claim {each['claim']}")
+                    )
+                    print(_line("  ", f"because: {each['because']}"))
+                    inquiry = each["investigation"]
+                    print(_line("  ", f"investigation: {inquiry['state']}"
+                                + (f" ({inquiry['why']})" if inquiry.get("why") else "")
+                                + (f": {inquiry['verdict']}" if inquiry.get("verdict") else "")))  # fmt: skip
+                if not listed and not asked.json:
+                    print("No challenge.")
+                return 0
+            if len(asked.words) != 2:
+                raise runs.Refused("`relay challenge investigate` takes one challenge")
+            providers = await _reviewers(pool, broker, project)
+            requires = bool(providers.pop("requires", False))
+            done = await challenges.investigate(
+                pool, providers, project=project, challenge=asked.words[1],
+                provider=asked.provider, installation_requires=requires,
+            )  # fmt: skip
+        except (runs.Refused, LookupError) as refused:
+            print(f"relay: {claims._plain(str(refused))}", file=sys.stderr)
+            return 2
+    inquiry = done["investigation"]
+    if asked.json:
+        print(json.dumps({"schema": SCHEMA, **done}, indent=2, default=str))
+    else:
+        print(_line("", f"investigation of challenge {done['challenge']}: {inquiry['state']}"
+                    + (f" ({inquiry['why']})" if inquiry.get("why") else "")))  # fmt: skip
+    return 0 if inquiry["state"] in ("bound", "answered") else 3
+
+
 def _an_answer(asked: argparse.Namespace) -> str:
     """`relay ingest answer QUESTION …`, as the deciding path takes it. The text is last,
     since it may hold anything."""
@@ -345,6 +432,88 @@ def _text(outcome: dict[str, Any]) -> str:
         if isinstance(value, dict) and value
     ]
     return "\n".join(said)
+
+
+async def _trunk_of(pool: Pool, run: str) -> str | None:
+    """The remote's trunk, observed now, where the run is the accepted theory's: the only
+    case in which `status` says whether a refresh is due. None where it is not, or where
+    it could not be read."""
+    from relay.ingest import theory
+
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT p.* FROM ingest_accepted_theory a JOIN ingest_theories t USING (theory_id) "
+                "JOIN projects p ON p.project_id = a.project_id WHERE t.run_id::text = %s",
+                (run,),
+            )
+        ).fetchone()
+    if row is None:
+        return None
+    observed = await theory.observe_trunk(dict(row), "")
+    head: str | None = observed["commit"]
+    return head
+
+
+def _status_text(said: dict[str, Any]) -> str:
+    """`relay ingest status`, as the brief asks it be said: status, the last published
+    version, what holds the run up, model spend, the baseline and the next action."""
+    plain = {
+        name: value for name, value in said.items()
+        if name not in ("theory", "readiness", "blockers", "baseline", "spend", "trunk", "next",
+                        "observed_behaviours_why")
+    }  # fmt: skip
+    lines = [_text(plain)]
+    theory = said["theory"]
+    now = theory["accepted_now"]
+    lines.append(
+        "theory accepted now: "
+        + ("none" if now is None else f"version {now['version']}, of {now['commit'][:12]}")
+    )
+    mine = theory["of_this_run"]
+    if mine is not None:
+        lines.append(
+            f"this run's latest publication: {mine['state']}"
+            + (f", version {mine['version']}" if mine["version"] is not None else "")
+            + (f" ({'; '.join(mine['why_not'])})" if mine["why_not"] else "")
+        )
+    readiness = said["readiness"]
+    if isinstance(readiness, str):
+        lines.append(f"readiness: {readiness}")
+    else:
+        lines.append(f"readiness, as assessed at {readiness['assessed_at']} "
+                     f"({readiness['applies_now']}):")  # fmt: skip
+        for each in readiness["components"]:
+            first = each["first_gate_not_held"]
+            lines.append(
+                _line("  ", f"{each['component']}: {each['level'].replace('_', ' ')}"
+                      + ("" if first is None else f"; not {each['next_level'].replace('_', ' ')}: "
+                         f"{first['gate']}"))
+            )  # fmt: skip
+    blockers = said["blockers"]
+    lines.append(
+        "holding it up: "
+        + (", ".join(f"{name.replace('_', ' ')} {value}" for name, value in blockers.items()
+                     if name not in ("calls_left", "approvals_in_force") and value) or "nothing")
+        + f"; calls left {'no limit' if blockers['calls_left'] is None else blockers['calls_left']}"
+        + f"; approvals in force: {', '.join(blockers['approvals_in_force']) or 'none'}"
+    )  # fmt: skip
+    for each in said["baseline"]:
+        lines.append(
+            _line("baseline: ", f"{each['command']} in {each['directory']}: {each['history']}")
+        )
+    lines.append(f"behaviours observed: {said['observed_behaviours']} "
+                 f"({said['observed_behaviours_why']})")  # fmt: skip
+    spend = said["spend"]
+    lines.append(
+        f"spend: observed {spend['observed_usd']} USD; estimated {spend['estimated_usd']} USD"
+        + (f" (from {', '.join(spend['estimated_from'])})" if spend["estimated_from"] else "")
+        + f"; {spend['calls_of_unknown_cost']} call(s) of unknown cost. {spend['note']}."
+    )
+    if said["trunk"]["behind"]:
+        lines.append(f"the trunk has moved to {said['trunk']['head'][:12]}")
+    lines.append(f"next: {said['next'] or 'nothing is owed'}")
+    return "\n".join(lines)
 
 
 def _line(indent: str, text: str) -> str:
@@ -2080,9 +2249,9 @@ async def run(
                     return ended(2, "refused", "which run is meant could not be told")
                 return await _verify(asked, pool, broker, project, identity, words, ended)
             if doing == "status":
-                found = await runs.status(pool, identity)
+                found = await runs.status(pool, identity, await _trunk_of(pool, identity))
                 if not asked.json:
-                    print(_text(found))
+                    print(_status_text(found))
                 return ended(0, found["state"], None, **found)
             if doing == "report":
                 text = await runs.report(pool, identity)

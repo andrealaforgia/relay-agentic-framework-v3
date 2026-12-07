@@ -1,0 +1,252 @@
+"""Ingest, slice I-9 (C-6): the Product Owner's challenges of claims, on stand-in
+providers. No real Codex or Claude call is made here (D-20)."""
+
+# ruff: noqa: F811 - the fixtures of the review tests are used here, by their names
+from __future__ import annotations
+
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from psycopg_pool import AsyncConnectionPool
+
+from relay.ingest import approvals, behaviours, challenges, claims, reviews, runs
+from tests.integration.test_ingest import count
+from tests.integration.test_ingest_calls import (  # noqa: F401 - fixtures
+    claim,
+    means,
+    shop,
+)
+from tests.integration.test_ingest_reviews import (  # noqa: F401 - fixtures
+    CODE,
+    TEST,
+    World,
+    saying,
+    verdict,
+    world,
+)
+
+PO = "product-owner"
+SECRET = "a-challenged-secret-0123456789"
+
+
+async def challenged(
+    world: World, of: str, *, cites: tuple[str, ...] = (f"{TEST}:1-1",), provider: str | None = None,
+    because: str = "The test says otherwise.",
+) -> dict[str, Any]:  # fmt: skip
+    async with world.database.connection() as connection, connection.transaction():
+        await runs._lock(connection, "shop")
+        return await challenges.make(
+            connection, "shop",
+            {"claim": of, "run": world.identity, "because": because, "cites": list(cites),
+             "investigate": "Whether VAT is added twice.", "settled_by": "A test that shows it.",
+             "provider": provider},
+            PO, str(uuid.uuid4()),
+        )  # fmt: skip
+
+
+async def resolved(world: World, challenge: str, kind: str, shown: str | None = None) -> Any:
+    async with world.database.connection() as connection, connection.transaction():
+        row = await challenges.row_of(connection, "shop", challenge)
+        return await challenges.resolve(
+            connection, "shop", challenge, kind, "Because.", shown or challenges.as_shown(row), PO
+        )
+
+
+async def shown_claim(world: World, identity: str) -> dict[str, Any]:
+    return next(each for each in claims.shown(await world.found()) if each["claim"] == identity)
+
+
+async def test_a_challenge_puts_a_claim_in_dispute_and_an_uphold_rejects_it(world: World) -> None:
+    by_key = await world.authored(claim("adds", CODE, [1, 2]))
+    adds = by_key["adds"]
+    # Counterevidence is checked against the run's snapshot.
+    for wrong in (("nowhere.py:1-1",), (f"{TEST}:1-99",), ("not a citation",), ()):
+        with pytest.raises(runs.Refused):
+            await challenged(world, adds, cites=wrong)
+    assert await count(world.database, "ingest_challenges") == 0
+
+    first = await challenged(world, adds)
+    assert first["state"] == "open" and first["investigation"]["state"] == "none"
+    assert first["lineage"] == adds  # a claim of a first run is its own lineage
+    found = await world.found()
+    assert reviews.standing(found)[adds][-1]["standing"] == challenges.CHALLENGED
+    before = challenges.as_identity(found)
+
+    # Two challenges compose: one upheld rejects the claim, whatever becomes of the other.
+    second = await challenged(world, adds, because="And the document says otherwise.")
+    assert (await resolved(world, second["challenge"], "dismiss"))["state"] == "dismissed"
+    assert not (await shown_claim(world, adds))["rejected"]
+    assert (await resolved(world, first["challenge"], "uphold"))["state"] == "upheld"
+    now = await shown_claim(world, adds)
+    assert now["rejected"] is True
+    assert behaviours._earned(now) == ([], [])
+    standing = [each["standing"] for each in reviews.standing(await world.found())[adds]]
+    assert standing == [challenges.REJECTED]
+    assert challenges.as_identity(await world.found()) != before
+
+    # A resolution is of the challenge as it was shown: a second from the same preview,
+    # or one of a challenge no longer open, changes nothing.
+    third = await challenged(world, adds)
+    async with world.database.connection() as connection:
+        shown = challenges.as_shown(await challenges.row_of(connection, "shop", third["challenge"]))
+    assert await resolved(world, third["challenge"], "uphold", shown) is not None
+    assert await resolved(world, third["challenge"], "dismiss", shown) is None
+
+
+async def test_a_challenge_is_put_to_a_counterpart_whole_and_bound_to_its_review(
+    world: World,
+) -> None:
+    by_key = await world.authored(claim("adds", CODE, [1, 2]))
+    adds = by_key["adds"]
+    made = await challenged(world, adds, provider="codex", because="VAT is added twice here.")
+    assert made["investigation"] == {"state": "owed", "why": "not asked yet"}
+    world.codex.results.append(saying(verdict(adds, "request_information", "Which document?")))
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    told = world.codex.requests[-1].briefing
+    assert f"The Product Owner challenges claim {adds}" in told
+    assert "VAT is added twice here." in told and "Whether VAT is added twice." in told
+    assert f'FILE "{TEST}"' in told  # the counterevidence's lines are given
+    assert done["investigation"]["state"] == "answered"
+    assert done["investigation"]["verdict"] == "request_information"
+    async with world.database.connection() as connection:
+        row = await challenges.row_of(connection, "shop", made["challenge"])
+    assert row["review_id"] is not None and row["state"] == "open"  # a verdict resolves nothing
+    with pytest.raises(runs.Refused, match="answered"):
+        await challenges.investigate(
+            world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+        )
+
+
+async def test_an_investigation_that_cannot_be_had_is_owed_and_makes_no_review(
+    world: World, broker: Any
+) -> None:
+    by_key = await world.authored(claim("adds", CODE, [1, 2]))
+    made = await challenged(world, by_key["adds"], provider="codex")
+    unavailable = world.reviewers(codex="the client is not installed")
+    for _ in range(2):
+        done = await challenges.investigate(
+            world.database, unavailable, project="shop", challenge=made["challenge"],
+            installation_requires=True,
+        )  # fmt: skip
+        assert done["investigation"]["state"] == "owed"
+        assert "Codex" in done["investigation"]["why"] or "codex" in done["investigation"]["why"]
+    assert await count(world.database, "ingest_reviews") == 0
+    assert world.codex.requests == []
+
+    # Without the approval, nothing either: it says which is needed.
+    async with world.database.connection() as connection, connection.transaction():
+        await approvals.disallow(connection, "shop", "codex", PO)
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    assert done["investigation"]["state"] == "owed"
+    assert "relay ingest allow codex" in done["investigation"]["why"]
+    assert await count(world.database, "ingest_reviews") == 0
+    # The doctor reports it, with the command that moves it, and does nothing.
+    from relay.cli import doctor
+
+    said = {each.what: each for each in await doctor.examine(world.database, broker)}
+    owed = said["challenge investigations"]
+    assert not owed.ok and made["challenge"] in owed.saw
+    assert f"relay challenge investigate {made['challenge']} --project shop" in owed.do
+
+
+async def test_a_challenge_of_a_working_file_is_sent_only_where_uncommitted_source_may_be(
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: Any
+) -> None:
+    from tests.integration.test_ingest_calls import a_run
+
+    (shop / "billing" / "notes.md").write_text("It is added twice.\nSo it says.\n")
+    (shop / "billing" / f"{SECRET}.md").write_text("It is added twice.\n")
+    world = World(database, await a_run(database, shell, shop, "--include-dirty"), means)
+    await world.allow("claude", "codex")  # committed source only
+    by_key = await world.authored(claim("adds", CODE, [1, 2]))
+    made = await challenged(
+        world, by_key["adds"], cites=("billing/notes.md:1-1",), provider="codex",
+        because="The notes say it is added twice.",
+    )  # fmt: skip
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    assert done["investigation"]["state"] == "owed"
+    assert "--with-uncommitted" in done["investigation"]["why"]
+    assert world.codex.requests == [] and await count(database, "ingest_reviews") == 0
+    # With no approval in force at all, it is that approval that is said to be needed.
+    async with database.connection() as connection, connection.transaction():
+        await approvals.disallow(connection, "shop", "codex", PO)
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=made["challenge"]
+    )
+    assert "`relay ingest allow codex`" in done["investigation"]["why"]
+
+    # Uncommitted source allowed, a file Relay may still not give, because its name holds
+    # a known secret: the review refuses before anything is made or sent.
+    await world.allow("codex", uncommitted=True)
+    world.means = replace(world.means, secrets=(SECRET,))
+    named = await challenged(
+        world, by_key["adds"], cites=(f"billing/{SECRET}.md:1-1",), provider="codex",
+        because="The file says so.",
+    )  # fmt: skip
+    done = await challenges.investigate(
+        world.database, world.reviewers(), project="shop", challenge=named["challenge"]
+    )
+    assert done["investigation"]["state"] == "owed"
+    assert "may not be given to codex" in done["investigation"]["why"]
+    assert world.codex.requests == [] and await count(database, "ingest_reviews") == 0
+
+
+async def test_a_challenge_resolved_while_a_theory_is_built_makes_it_another_version(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """An uphold before a candidate is built is in it; one between its build and its
+    acceptance supersedes it, and publishing again builds it with the rejection."""
+    from relay.ingest import theory
+    from tests.integration.test_ingest_behaviours import Handing  # noqa: F401
+    from tests.integration.test_ingest_dashboard import checked_out
+
+    _, _, mine = await checked_out(database, shell, tmp_path)
+    adds = mine.claims["adds"]  # type: ignore[attr-defined]
+    world = World(database, mine.identity, None)  # type: ignore[arg-type]
+    first = await challenged(world, adds, cites=("billing/vat.py:1-1",))
+    entry = mine.claims["entry"]  # type: ignore[attr-defined]
+    before = await resolved(
+        world,
+        (await challenged(world, entry, cites=("billing/vat.py:1-1",)))["challenge"],
+        "uphold",
+    )
+    assert before["state"] == "upheld"
+
+    async def upholding(point: str) -> None:
+        if point == "built":
+            await resolved(world, first["challenge"], "uphold")
+
+    raced = await theory.publish(database, "shop", mine.identity, hold=upholding)
+    assert raced["state"] == "superseded"
+    assert "changed before it was accepted" in " ".join(raced["reasons"])
+    again = await theory.publish(database, "shop", mine.identity)
+    assert again["state"] == "accepted"
+    async with database.connection() as connection:
+        content = (await theory.accepted_of(connection, "shop"))["content"]  # type: ignore[index]
+    [shown] = [each for each in content["claims"] if each["claim"] == adds]
+    assert shown["rejected"] is True
+    standing = [each["standing"] for each in content["review_standing"][adds]]
+    assert challenges.REJECTED in standing
+    # The interface claim upheld against before the build earns no gate.
+    [billing] = [
+        each for each in content["readiness"]["components"] if each["component"] == "billing"
+    ]
+    [mapped] = [
+        each
+        for each in billing["discovered"]["gates"]
+        if each["gate"] == "an interface of it is mapped"
+    ]
+    assert not mapped["holds"] and entry not in (mapped["rests_on"] or [])
+    # It earns nothing: the behaviour that rested on it has no inferred outcome now.
+    assert content["not_known"]["behaviours_with_no_inferred_outcome"] == [
+        each["behaviour"] for each in content["behaviours"]
+    ]

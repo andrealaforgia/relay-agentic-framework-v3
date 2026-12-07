@@ -209,6 +209,10 @@ def _check(tool: Tool, arguments: Any) -> dict[str, Any]:
     return arguments
 
 
+# The one tool an explanation's conversation may use.
+EXPLAINING = ("understanding",)
+
+
 class Server:
     """One project's reading tools and `prepare`, for one conversation."""
 
@@ -223,6 +227,26 @@ class Server:
 
     async def call(self, name: str, arguments: Any) -> Any:
         tool, do = self._tools[name]
+        if name not in EXPLAINING:
+            # An explanation's conversation reads its theory and does nothing else: held
+            # here, at dispatch, whatever it was told (I-9, C-5).
+            async with self._pool.connection() as connection:
+                bound = await (
+                    await connection.execute(
+                        "SELECT kind FROM conversation_bindings WHERE conversation_id = %s",
+                        (self._conversation,),
+                    )
+                ).fetchone()
+                refused = bound is not None and bound["kind"] == "explain"
+                if refused:
+                    # Counted, and committed before the refusal is raised.
+                    await connection.execute(
+                        "INSERT INTO conversation_tool_refusals (conversation_id, tool) "
+                        "VALUES (%s, %s)",
+                        (self._conversation, name),
+                    )
+            if refused:
+                raise Refused(f"an explanation may use `understanding` only, not {name!r}")
         done = await do(**_check(tool, {} if arguments is None else arguments))
         # One rule for everything given to the Interpreter (I-7-B1.1, I-7-B1.2).
         return await conversations.held(self._pool, self._project, self._conversation, done)

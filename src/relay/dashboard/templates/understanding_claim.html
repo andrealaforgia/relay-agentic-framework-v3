@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Claim · Understanding{% endblock %}
+{% block main %}
+{% set c = facts.claim %}
+<h1>Claim {{ c.claim }}</h1>
+{% include "_understanding_nav.html" %}
+<p><strong>{{ c.statement }}</strong></p>
+<p>{{ c.kind }}, scope <code>{{ c.scope }}</code>. Asserted {{ c.asserted_status }} by {{ c.asserted_by }}, confidence {{ c.confidence }}: {{ c.confidence_rationale }}. Lifecycle: {{ c.lifecycle }}{% if c.impact %}; impact {{ c.impact.state }} since {{ c.impact.since }}{% endif %}{% if c.disputed %}; disputed{% endif %}.</p>
+
+<h2>Evidence</h2>
+<p class="note">Where the evidence Relay checked is. Source text is not shown here.</p>
+<ul>
+{% for each in facts.locators %}
+  <li><code>{{ each.path }}</code>{% if each.lines %} lines {{ each.lines[0] }}-{{ each.lines[1] }}{% endif %}, {{ each.version }} version, <code>{{ each.content }}</code>, run {{ each.run }}{% if each.commit %} at <code>{{ each.commit }}</code>{% endif %}: <code>{{ each.how }}</code>{% if each.retention %}. {{ each.retention }}{% endif %}{% if c.citations[loop.index0].stale %}. History: {{ c.citations[loop.index0].stale }}{% endif %}. {{ c.citations[loop.index0].relationship }}: {{ c.citations[loop.index0].rationale }}</li>
+{% endfor %}
+</ul>
+
+<h2>Relations</h2>
+<ul>
+{% for each in facts.relations_out %}<li>{{ each.type }} <a href="/understanding/claim/{{ each.claim }}?{{ keep }}">{{ each.claim }}</a></li>{% endfor %}
+{% for each in facts.relations_in %}<li><a href="/understanding/claim/{{ each.claim }}?{{ keep }}">{{ each.claim }}</a> {{ each.type }} this</li>{% endfor %}
+</ul>
+
+<h2>Review</h2>
+<ul>{% for each in facts.standing %}<li>{{ each.standing }}{% if each.by %}, by {{ each.by }}{% endif %}{% if each.historical %} ({{ each.historical }}){% endif %}</li>{% else %}<li>not reviewed</li>{% endfor %}</ul>
+{% if not facts.review_history_kept %}<p class="note">This version did not keep its review rounds.</p>{% endif %}
+{% for review in facts.review_history %}
+<section class="review">
+  <h3>Review {{ review.review }}</h3>
+  {% for attempt in review.attempts %}
+  <p>Round {{ attempt.round }}, attempt {{ attempt.number }}, by {{ attempt.reviewer }}{% if not attempt.settled %} (not settled){% endif %}:
+  {% for v in attempt.verdicts %}{{ v.verdict or "no verdict" }} ({{ v.outcome }}){% if v.statement %}: {{ v.statement }}{% endif %}{% else %}nothing of this claim{% endfor %}</p>
+  {% endfor %}
+  {% for item in review.items %}
+  <article class="story">
+    <h4>{{ item.kind }} <span class="state">{{ item.state }}</span></h4>
+    <p>{{ item.statement }}</p>
+    {% for ce in item.counterevidence %}<p class="note">Counterevidence: <code>{{ ce.path }}</code>{% if ce.lines %} {{ ce.lines[0] }}-{{ ce.lines[1] }}{% endif %}</p>{% endfor %}
+    {% for r in item.responses %}
+    <p>Response {{ r.revision }} ({{ r.response.kind }}, by {{ r.response.by }}, {{ r.recorded_at }}): {{ r.response.statement }}{% if r.shown_to %} Shown to attempt(s) {{ r.shown_to | join(", ") }}.{% else %} Not shown to a reviewer.{% endif %}{% if r.earlier_unavailable %} Earlier responses of it were not kept.{% endif %}</p>
+    {% endfor %}
+  </article>
+  {% endfor %}
+</section>
+{% endfor %}
+
+<h2>Provenance</h2>
+{% if facts.provenance and facts.provenance.call %}<p>Call {{ facts.provenance.call }} ({{ facts.provenance.stage }}), {{ facts.provenance.provider }}{% if facts.provenance.model %}, {{ facts.provenance.model }}{% endif %}, run {{ facts.provenance.run }}.</p>{% else %}<p>Handed in by a person.</p>{% endif %}
+
+<h2>Questions and decisions</h2>
+<ul>{% for each in facts.questions %}<li>{{ each.prompt }}: {{ each.state }}{% if each.decision %}; decided {{ each.decision.kind }}{% endif %}</li>{% else %}<li>None.</li>{% endfor %}</ul>
+
+<h2>Verification in its component</h2>
+<p class="note">{{ facts.verification_note }}.</p>
+<ul>{% for each in facts.verification %}<li><code>{{ each.command }}</code> in <code>{{ each.directory }}</code>: {{ (each.history or {}).history }}</li>{% else %}<li>None.</li>{% endfor %}</ul>
+
+<h2>What you can do</h2>
+<p>Challenge it: <code>{{ facts.commands.challenge }}</code></p>
+<p>Have it reviewed: <code>{{ facts.commands.review }}</code></p>
+{% endblock %}

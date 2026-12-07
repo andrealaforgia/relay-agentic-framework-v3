@@ -366,6 +366,9 @@ async def turn(
     project_id: str,
     said: str,
     heard: Callable[[str], None],
+    *,
+    briefing: str | None = None,
+    kept: Callable[[str], str] | None = None,
 ) -> Ran:
     """One turn: recorded before its call, made, and settled once. Once the call has
     been made its outcome is recorded whatever becomes of this host: an interrupt ends
@@ -373,7 +376,7 @@ async def turn(
     obeyed."""
     abandon = Abandon()
     whole = asyncio.ensure_future(
-        _turn(pool, launch, config, conversation, project_id, said, heard, abandon)
+        _turn(pool, launch, config, conversation, project_id, said, heard, abandon, briefing, kept)
     )
     try:
         return await asyncio.shield(whole)
@@ -393,7 +396,11 @@ async def _turn(
     said: str,
     heard: Callable[[str], None],
     abandon: Abandon,
+    fresh: str | None = None,
+    kept: Callable[[str], str] | None = None,
 ) -> Ran:
+    """`fresh` is a briefing of its own, for a new provider session that continues
+    nothing; `kept` is what of the reply is recorded (I-9, C-5)."""
     try:
         made = await conversations.begin_turn(
             pool, conversation, said, launch.model, gives_up_after=launch.timeout + 60
@@ -401,7 +408,9 @@ async def _turn(
     except conversations.TurnRefused as refused:
         # Nothing was recorded and nothing called: said as a turn that did not start.
         return Ran("not_started", str(refused))
-    theirs = await conversations.provider_session_of(pool, conversation)
+    theirs = (
+        None if fresh is not None else await conversations.provider_session_of(pool, conversation)
+    )
     if theirs is not None and await conversations.withheld_from(pool, conversation) is not None:
         # The provider's session holds what may not be given now. It is not continued:
         # a new one is briefed from the record, under the approval as it is (I-7-R2.6).
@@ -430,6 +439,8 @@ async def _turn(
             # anything was started. The turn is made all the same, with a new one
             # (3C-3.8). Nothing else is a reason to make a second call for one turn.
             continued, ran = False, None
+    if ran is None and fresh is not None:
+        ran = await made_call(fresh, None)
     if ran is None:
         briefing = from_the_record(
             await conversations.held(
@@ -451,7 +462,11 @@ async def _turn(
         pool,
         made.turn_id,
         ran.state,
-        reply=ran.terminal.text if ran.terminal is not None and ran.accepted else None,
+        reply=(
+            (ran.terminal.text if kept is None else kept(ran.terminal.text or ""))
+            if ran.terminal is not None and ran.accepted
+            else None
+        ),
         reason=ran.reason,
         continued=continued,
         # Continued next time only if it is the session this call was, start to end.
@@ -515,6 +530,7 @@ async def converse(
     *,
     listen: Callable[[], str | None],
     say: Callable[[str], None],
+    subject: dict[str, Any] | None = None,
 ) -> int:
     """The conversation, until the person ends it. Returns how many turns were made."""
     async with pool.connection() as connection:
@@ -526,6 +542,11 @@ async def converse(
             )
     await conversations.give_up_on_turns_left_open(pool, project_id)
     conversation = await conversations.open_conversation(pool, project_id)
+    if subject is not None:
+        # Opened for a behaviour of a version the Product Owner selected (I-9, C-7).
+        from relay.ingest import understanding
+
+        await understanding.bind_behaviour(pool, conversation, subject)
     turns = 0
     launch.workdir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="relay-session-") as scratch:

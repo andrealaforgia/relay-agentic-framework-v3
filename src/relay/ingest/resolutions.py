@@ -109,7 +109,7 @@ async def targets_for(
     secrets: tuple[str, ...], stage: str = "behaviour",
 ) -> dict[str, Any]:  # fmt: skip
     """What a call on a refresh run is given to resolve. The claims in its scope that are
-    stale or of unknown impact, and not superseded or addressed, with their words as
+    stale, of unknown impact or rejected by the Product Owner, and not superseded or addressed, with their words as
     they may be given, which a reply may `address` (I-8-B1.10). And, to a behaviour call,
     the parts in its scope resting on such a claim, not yet resolved and not given to a
     call of this run that was applied; each with its words, redacted, only where
@@ -117,7 +117,11 @@ async def targets_for(
     rest deferred (I-8-R2.4, I-8-R3.1, I-8-B1.6, I-8-B1.9)."""
     found = await claims._read(connection, run["run_id"])
     shown = claims.shown(found)
-    doubtful = {each["claim"] for each in shown if each["lifecycle"] == "stale" or each["impact"]}
+    # And a claim the Product Owner rejected, to be replaced (I-9, C-6).
+    doubtful = {
+        each["claim"] for each in shown
+        if each["lifecycle"] == "stale" or each["impact"] or each.get("rejected")
+    }  # fmt: skip
     addressed = {
         each["subject_key"]
         for each in await (
@@ -172,7 +176,9 @@ async def targets_for(
         }  # fmt: skip
         addressable.append({"target": f"claim:{each['claim']}", "claim": each["claim"], "kind": each["kind"],
                             "scope": each["scope"], "statement": given["statement"],
-                            "state": "stale" if each["lifecycle"] == "stale" else "of unknown impact",
+                            "state": "stale" if each["lifecycle"] == "stale"
+                            else "rejected by the Product Owner" if each.get("rejected")
+                            else "of unknown impact",
                             # Where its words came from, through every refresh (I-8-B2.1).
                             "origins": await _origins_of(connection, authored)})  # fmt: skip
     candidates: list[dict[str, Any]] = []

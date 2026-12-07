@@ -334,7 +334,7 @@ def _earned(claim: dict[str, Any]) -> tuple[list[str], list[str]]:
     documentation. What its author asserted earns nothing either way (I-4.2). A stale
     claim earns nothing, whatever its own citations say: it went stale through what it
     rests on (I-8-B3.7)."""
-    if claim.get("lifecycle") == "stale":
+    if claim.get("lifecycle") == "stale" or claim.get("rejected"):
         return [], []
     supports = [
         each for each in claim["citations"]

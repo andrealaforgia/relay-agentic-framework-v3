@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from relay.application.redaction import Unclassifiable, redact_text
 from relay.ingest import (
     behaviours,
+    challenges,
     claims,
     projections,
     questions,
@@ -35,7 +36,7 @@ from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 
-SCHEMA = "relay.theory/2"
+SCHEMA = "relay.theory/3"
 # How the two files are made from a version: what changes them makes another (I-7-B2.5).
 RENDERING = "relay.theory-files/2"
 THEORY, OVERVIEW = "theory.json", "overview.md"
@@ -168,6 +169,8 @@ def identity_of(inputs: dict[str, Any]) -> str:
         "forgotten": run["forgotten_at"] is not None,
         "claims_revision": found["claims_revision"],
         "claims_digest": found["revisions"][-1]["digest"] if found["revisions"] else None,
+        # The Product Owner's challenges, each with its revision (I-9, C-6).
+        "challenges": challenges.as_identity(found),
         # Every fact a theory shows of a command and its executions: whatever of them
         # changes makes another version (I-7-B1.6).
         "commands": inputs["commands"],
@@ -198,6 +201,8 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
         for claim in everything:
             if claim["carried_from"] and claim["lifecycle"] == "current":
                 for each in old_standing.get(claim["carried_from"], []):
+                    if each.get("challenge"):
+                        continue  # a challenge is of the lineage, and read as it is now
                     # Of the snapshot it was given at: a standing already history keeps
                     # its own, through every refresh (I-8-B1.12).
                     standing.setdefault(claim["claim"], []).append(
@@ -260,6 +265,8 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
         "questions": asked,
         "review_standing": standing,
         "reviews": reviews.shown(found),
+        # Every round as it went, and every response revision (I-9, C-3).
+        "review_history": reviews.history(found),
         "verification": inputs["commands"],
         "readiness": {**assessed, "assessed_at": at.isoformat(), "handoff_check": handoff,
                       "integration": inputs["acknowledged"]},

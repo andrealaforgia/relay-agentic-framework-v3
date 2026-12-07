@@ -617,26 +617,28 @@ async def report(pool: Pool, run: str) -> str:
     return projections.render(found)[projections.REPORT].decode()
 
 
-async def status(pool: Pool, run: str) -> dict[str, Any]:
+async def status(pool: Pool, run: str, trunk_head: str | None = None) -> dict[str, Any]:
+    """How a run stands: its inventory, and what `status.read` says beyond it, in one
+    snapshot (I-9, C-4). `trunk_head` is the remote's trunk as the caller observed it."""
+    from relay.ingest import status as standing
+    from relay.ingest.calls import spent_by
+
     found = await read(pool, run)
     if found is None:
         raise Refused(f"there is no ingestion run {run}")
     states: dict[str, int] = {}
     for row in found["rows"]:
         states[row["state"]] = states.get(row["state"], 0) + 1
-    async with pool.connection() as connection:
+    async with pool.connection() as connection, connection.transaction():
+        await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         kept = await (
             await connection.execute(
                 "SELECT count(*) AS n FROM ingest_kept_of WHERE run_id = %s", (found["run_id"],)
             )
         ).fetchone()
-    assert kept is not None
-    from relay.ingest.calls import spent_by
-
-    async with pool.connection() as connection:
+        assert kept is not None
         # By the rule the project's budget settles by: one account, said the same way.
         spent, unknown = await spent_by(connection, found["run_id"])
-    async with pool.connection() as connection:
         ran = await (
             await connection.execute(
                 "SELECT (SELECT count(*) FROM ingest_verify_proposals WHERE run_id = %s) AS "
@@ -646,7 +648,8 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
                 (found["run_id"], found["run_id"]),
             )
         ).fetchone()
-    assert ran is not None
+        assert ran is not None
+        beyond = await standing.read(connection, found, trunk_head)
     verification = {
         "commands_proposed": ran["proposed"], "executions": ran["executions"],
         "ran_to_an_exit": ran["ran_to_an_exit"], "unfinished": ran["unfinished"],
@@ -665,7 +668,6 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
         "not_listed": len(found["gaps"]),
         "files_kept": kept["n"],
         "forgotten": found["forgotten_at"] is not None,
-        "readiness": "not assessed",
         # What the run may spend on calls to a model, and what it has.
         "calls_allowed": found["call_limit"],
         "calls_admitted": found["calls_admitted"],
@@ -674,7 +676,7 @@ async def status(pool: Pool, run: str) -> dict[str, Any]:
         "calls_of_unknown_cost": unknown,
         # What has been run of the project's own commands, in the sandbox (I-5).
         "verification": verification,
-        "next": (f"relay ingest resume {run}" if found["state"] == "inventoried" else None),
+        **{name: value for name, value in beyond.items() if name != "state"},
     }
 
 

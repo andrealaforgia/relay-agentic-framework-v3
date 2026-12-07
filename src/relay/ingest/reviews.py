@@ -68,7 +68,61 @@ async def read(connection: Connection, run: uuid.UUID) -> dict[str, list[dict[st
             "SELECT i.* FROM ingest_review_items i JOIN ingest_reviews r USING (review_id) "
             "WHERE r.run_id = %s ORDER BY i.review_id, i.item_id"
         ),
+        "review_responses": await rows(
+            "SELECT x.* FROM ingest_review_item_responses x JOIN ingest_review_items i "
+            "USING (item_id) JOIN ingest_reviews r USING (review_id) WHERE r.run_id = %s "
+            "ORDER BY x.item_id, x.revision"
+        ),
     }  # fmt: skip
+
+
+def history(found: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each review as it went, round by round: every attempt with the verdicts it gave,
+    and every item with each response revision and which attempts were shown it (I-9,
+    C-3). A revision kept before revisions were kept says that earlier ones are not."""
+    said = []
+    revisions = found.get("review_responses", [])
+    for review in found.get("reviews", []):
+        attempts = [e for e in found["review_attempts"] if e["review_id"] == review["review_id"]]
+        shown_to: dict[tuple[str, str], list[str]] = {}
+        for attempt in attempts:
+            for entry in (
+                i for sent in attempt["manifest"]["claims"] for i in sent.get("items", [])
+            ):
+                listed = _item_of(entry)
+                if listed["response"] is not None:
+                    shown_to.setdefault((listed["item"], listed["response"]), []).append(
+                        str(attempt["attempt_id"])
+                    )
+        items = [e for e in found["review_items"] if e["review_id"] == review["review_id"]]
+        said.append({
+            "review": str(review["review_id"]),
+            "attempts": [
+                {"attempt": str(each["attempt_id"]), "round": each["round"], "number": each["attempt"],
+                 "reviewer": each["reviewer"], "settled": each["settled"],
+                 "verdicts": [
+                     {"claim": str(v["claim_id"]), "verdict": v["verdict"], "statement": v["statement"],
+                      "outcome": v["outcome"]}
+                     for v in found["review_verdicts"] if v["attempt_id"] == each["attempt_id"]
+                 ]}
+                for each in attempts
+            ],
+            "items": [
+                {"item": str(item["item_id"]), "claim": str(item["claim_id"]), "kind": item["kind"],
+                 "raised_by": str(item["raised_by"]), "statement": item["statement"],
+                 "counterevidence": item["counterevidence"], "state": item["state"],
+                 "responses": [
+                     {"revision": r["revision"], "response": r["response"],
+                      "recorded_at": r["recorded_at"].isoformat(),
+                      "earlier_unavailable": r["earlier_unavailable"],
+                      "shown_to": shown_to.get(
+                          (str(item["item_id"]), _response_digest(r["response"]) or ""), [])}
+                     for r in revisions if r["item_id"] == item["item_id"]
+                 ]}
+                for item in items
+            ],
+        })  # fmt: skip
+    return said
 
 
 def selected(
@@ -237,6 +291,10 @@ async def material(
         needed |= {each["path"] for each in by_claim[identity]["citations"]}
         if origin.get(identity) is not None:
             needed |= {each["path"] for each in scopes[origin[identity]]}
+    owners = (decision or {}).get("challenge") and decision
+    if owners:
+        # The Product Owner's counterevidence: it is sent whole or not at all (I-9, C-6).
+        needed |= {each["path"] for each in owners["cites"]}
     for item in items:
         needed |= {each["path"] for each in item["counterevidence"]}
         needed |= {each["path"] for each in (item["response"] or {}).get("evidence", [])}
@@ -256,6 +314,16 @@ async def material(
             with_uncommitted=approval["with_uncommitted"], secrets=secrets,
         )  # fmt: skip
         given = {each.path: each for each in may.files}
+
+    if owners:
+        for each in owners["cites"]:
+            if each["path"] not in given or given[each["path"]].identity != each["content"]:
+                raise Refused(
+                    f"the challenge cites a file that may not be given to {reviewer} under the "
+                    "approval as it stands: nothing was sent"
+                    + (f"; it needs `relay ingest allow {reviewer} --with-uncommitted`"
+                       if each["version"] == "working" else "")
+                )  # fmt: skip
 
     def may_be_given(scope: list[dict[str, Any]]) -> bool:
         return all(
@@ -323,6 +391,9 @@ async def material(
         # The decision as it is sent: its identity and revision, and the redacted text.
         if decision is not None:
             decision = {**decision, "text": clean(decision["text"])}
+            if owners:
+                decision = {**decision, "investigate": clean(decision["investigate"]),
+                            "settled_by": clean(decision["settled_by"])}  # fmt: skip
         header = _instructions(round_, decision)
     except Unclassifiable:
         raise Refused(
@@ -412,6 +483,8 @@ async def material(
                             for path, lines in answering
                         ]
                     cited += [*against, *answering]
+                if owners and owners["claim"] == identity:
+                    cited += [(each["path"], each["lines"]) for each in owners["cites"]]
             except Unclassifiable:
                 why = "something said of it could not be classified by redaction"
         if why is not None:
@@ -451,6 +524,11 @@ async def material(
         for each in mine:
             raised = str(each["raised_by"])
             inherits |= {raised, *earlier.get(raised, {}).get("manifest", {}).get("inherits", [])}
+    if owners and owners["claim"] not in [each["claim"] for each in sent]:
+        why = next(each["reason"] for each in not_sent if each["claim"] == owners["claim"])
+        raise Refused(
+            f"the challenged claim cannot be sent to {reviewer}: it {why}. Nothing was sent"
+        )
     body, supplied_files = _evidence(given, files)
     briefing = header + "\n".join(blocks) + "\n" + body
     made = package.Package(files=[given[path] for path in sorted(files)])
@@ -521,7 +599,22 @@ def _instructions(round_: int, decision: dict[str, Any] | None) -> str:
             f"This is round {round_}: each claim is shown with what was said of it before.",
             "",
         ]
-    if decision is not None:
+    if decision is not None and decision.get("challenge"):
+        said += [
+            (
+                f"The Product Owner challenges claim {decision['claim']} (challenge "
+                f"{decision['challenge']}, revision {decision['revision']}): {decision['text']}"
+            ),
+            f"What they ask to be investigated: {decision['investigate']}",
+            f"What would settle it: {decision['settled_by']}",
+            (
+                "Their counterevidence is among the lines that claim cites below. Give your "
+                "verdict of the claim against all of it. Their word is not evidence: only the "
+                "lines are."
+            ),
+            "",
+        ]
+    elif decision is not None:
         said += [
             (
                 f"The Product Owner answered a question about this (decision {decision['decision']}, "
@@ -1088,6 +1181,13 @@ async def respond(
                 uuid.UUID(identity),
             ),
         )
+        # Kept as a revision: a later response does not overwrite this one (I-9, C-3).
+        await connection.execute(
+            "INSERT INTO ingest_review_item_responses (item_id, revision, response) "
+            "SELECT %s, coalesce(max(revision), 0) + 1, %s FROM ingest_review_item_responses "
+            "WHERE item_id = %s",
+            (uuid.UUID(identity), Jsonb(response), uuid.UUID(identity)),
+        )
         decided.append({"item": identity, "kind": kind, "sent_to": response["sent_to"]})
     receipt = {
         "schema": "relay.ingest.response-receipt/1", "review": str(review["review_id"]),
@@ -1184,6 +1284,11 @@ def standing(found: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
                     ],
                 }
             )  # fmt: skip
+    from relay.ingest import challenges
+
+    # And the Product Owner's challenges, beside any reviewer's (I-9, C-6).
+    for claim, entries in challenges.standing(found).items():
+        said.setdefault(claim, []).extend(entries)
     return said
 
 
@@ -1412,8 +1517,10 @@ async def start(
     installation_requires: bool = False, send_authored: bool = False,
     informed_by: str | None = None, by: str = "operator",
     created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
+    challenge: dict[str, Any] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
-    """Make a review and its first round. `reviewers` has, for each provider, the means
+    """Make a review and its first round. `challenge` is the Product Owner's challenge
+    of the one claim named, put to the reviewer with its counterevidence (I-9, C-6). `reviewers` has, for each provider, the means
     of a review by it, or why it cannot be had before a launch. `created` is called with
     the review's identity in the transaction that creates it and its first attempt: a
     caller binds it there, so that it is made once (I-8-B1.8)."""
@@ -1438,6 +1545,10 @@ async def start(
             raise Refused("--informed-by is for a review of the one claim its decision is about")
         async with pool.connection() as connection:
             decision = await _decision_for(connection, found_run, chosen[0], informed_by)
+    if challenge is not None:
+        if chosen != [challenge["claim"]]:
+            raise Refused("a challenge is investigated in a review of the one claim it is of")
+        decision = challenge
     review_id = uuid.uuid7()
 
     async def record_in(connection: Connection, state: str, ended_as: str | None) -> None:
@@ -1449,7 +1560,8 @@ async def start(
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (review_id, found_run["run_id"], project, rounds,
              "required" if required else "optional", Jsonb(chosen),
-             None if decision is None else uuid.UUID(decision["decision"]), state,
+             None if decision is None or "decision" not in decision
+             else uuid.UUID(decision["decision"]), state,
              ended_as, by),
         )  # fmt: skip
         await append_event(

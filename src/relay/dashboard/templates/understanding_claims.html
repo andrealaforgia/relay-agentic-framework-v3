@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Claims · Understanding{% endblock %}
+{% block main %}
+<h1>Claims</h1>
+{% include "_understanding_nav.html" %}
+<p class="note">Filter with <code>?status=</code>, <code>?lifecycle=</code> or <code>?disputed=yes</code>.</p>
+{% if not facts %}<p>None.</p>{% endif %}
+{% for each in facts %}
+<article class="story">
+  <h3><a href="/understanding/claim/{{ each.claim }}?{{ keep }}">{{ each.claim }}</a> <span class="state">{{ each.kind }}, {{ each.lifecycle }}</span></h3>
+  <p>{{ each.statement }}</p>
+  <p class="note">Scope <code>{{ each.scope }}</code>; asserted {{ each.asserted_status }}{% if each.disputed %}; disputed{% endif %}{% if each.standing %}; {{ each.standing | join("; ") }}{% endif %}. Cites: {% for c in each.citations %}<code>{{ c.path }}</code>{% if c.lines %} {{ c.lines[0] }}-{{ c.lines[1] }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</p>
+</article>
+{% endfor %}
+{% endblock %}

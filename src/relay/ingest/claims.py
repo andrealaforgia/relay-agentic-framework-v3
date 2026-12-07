@@ -810,6 +810,10 @@ async def _read(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
     found.update(await behaviours.read(connection, run))
     found.update(await questions.read(connection, run))
     found.update(await reviews.read(connection, run))
+    from relay.ingest import challenges
+
+    # The Product Owner's challenges of each claim's lineage (I-9, C-6).
+    found["challenges"] = await challenges.of_run(connection, run)
     return found
 
 
@@ -857,6 +861,9 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
     for each in found["support"]:
         by_claim.setdefault(each["claim_id"], []).append(each)
     keys = {each["claim_id"]: each["key"] for each in found["claims"]}
+    from relay.ingest import challenges
+
+    rejected = challenges.rejected(found)
     said = []
     for claim in found["claims"]:
         identity = claim["claim_id"]
@@ -890,6 +897,9 @@ def shown(found: dict[str, Any]) -> list[dict[str, Any]]:
                 # None where the claim did not say what it is a claim about.
                 "basis": claim["basis"],
                 "disputed": bool(disputes),
+                # Rejected by the Product Owner, upholding a challenge: it earns nothing
+                # (I-9, C-6, D-40).
+                "rejected": str(identity) in rejected,
                 "disputed_by": disputes,
                 "citations": [
                     {

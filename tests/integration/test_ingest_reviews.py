@@ -1609,3 +1609,33 @@ async def test_words_raised_on_a_response_go_only_where_that_response_was_design
     world.codex.results.append(saying(verdict(by_key["one"])))
     third = await world.again(review["review"])
     assert third["rounds_settled"] == 3 and "It is so." in world.codex.requests[-1].briefing
+
+
+async def test_every_response_is_kept_and_which_one_a_reviewer_was_shown(world: World) -> None:
+    """I-9, C-3: a rebuttal replaced after a round keeps both, each saying whether a
+    reviewer was shown it, and a theory's content keeps the rounds as they went."""
+    by_key = await world.authored(claim("disputed", CODE, [1, 2]))
+    disputed = by_key["disputed"]
+    world.codex.results.append(saying(verdict(
+        disputed, "challenge", "Wrong.", (CODE, 1, 1), investigation="Look.", resolution="Say.",
+    )))  # fmt: skip
+    review = await world.start(disputed, rounds=3)
+    item = review["claims"][0]["items"][0]["item"]
+    first = {"item": item, "kind": "rebut", "statement": "The first rebuttal.",
+             "evidence": [{"path": CODE, "lines": [1, 1]}]}  # fmt: skip
+    await world.respond(review["review"], first)
+    world.codex.results.append(saying(verdict(disputed, "maintain", "Still wrong.")))
+    second_round = await world.again(review["review"])
+    shown_attempt = second_round["attempts"][-1]["attempt"]
+    await world.respond(review["review"], {**first, "statement": "The second rebuttal."})
+
+    [history] = reviews.history(await world.found())
+    [kept] = history["items"]
+    assert [each["response"]["statement"] for each in kept["responses"]] == [
+        "The first rebuttal.", "The second rebuttal.",
+    ]  # fmt: skip
+    assert kept["responses"][0]["shown_to"] == [shown_attempt]
+    assert kept["responses"][1]["shown_to"] == []
+    assert not any(each["earlier_unavailable"] for each in kept["responses"])
+    verdicts = [v["verdict"] for each in history["attempts"] for v in each["verdicts"]]
+    assert verdicts == ["challenge", "maintain"]

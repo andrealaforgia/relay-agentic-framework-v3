@@ -1,0 +1,267 @@
+"""Ingest, slice I-9: what `relay ingest status` says, and the Understanding section of the
+dashboard. No model is called here."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from psycopg_pool import AsyncConnectionPool
+
+from relay.ingest import runs
+from relay.ingest import status as standing
+from tests.integration.test_ingest_behaviours import Handing
+from tests.integration.test_ingest_theory import understood
+
+
+async def checked_out(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> tuple[Path, Path, Handing]:
+    """A project with a remote, ingested and understood, through the commands."""
+    from tests.ingest_repository import make_repository
+    from tests.ingest_repository import run as git
+    from tests.integration.person import at_a_terminal, with_no_terminal
+    from tests.integration.test_commands import init
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    root = make_repository(tmp_path).resolve()
+    remote = tmp_path / "shop.git"
+    git(tmp_path, "clone", "-q", "--bare", str(root), str(remote))
+    git(root, "remote", "add", "origin", str(remote))
+    assert at_a_terminal(init(tmp_path), [PASSPHRASE, PASSPHRASE], shell, root).code == 0
+    made = json.loads(with_no_terminal(["ingest", ".", "--json"], shell, root).out)
+    found = await runs.read(database, made["run"])
+    assert found is not None
+    mine = Handing(
+        database,
+        made["run"],
+        found["commit_hash"],
+        {each["path"]: each["content"] for each in found["rows"]},
+    )
+    mine.claims = await understood(mine)  # type: ignore[attr-defined]
+    return root, remote, mine
+
+
+async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_next(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    from tests.ingest_repository import run as git
+    from tests.integration.person import with_no_terminal
+
+    root, _, mine = await checked_out(database, shell, tmp_path)
+
+    def status() -> dict[str, Any]:
+        said = with_no_terminal(["ingest", "status", "--json"], shell, root)
+        assert said.code == 0, said.printed
+        return dict(json.loads(said.out))
+
+    before = status()
+    assert before["theory"] == {"accepted_now": None, "of_this_run": None}
+    assert before["readiness"] == "not assessed"
+    assert before["next"] == "relay ingest publish --run " + mine.identity + " --project shop"
+
+    assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
+    after = status()
+    assert after["theory"]["accepted_now"]["version"] == 1
+    assert after["theory"]["of_this_run"] == {"version": 1, "state": "accepted", "why_not": []}
+    billing = next(e for e in after["readiness"]["components"] if e["component"] == "billing")
+    assert billing["level"] == "discovered" and billing["next_level"] == "verified"
+    assert billing["first_gate_not_held"]["gate"]
+    assert after["blockers"]["questions_open"] == 0
+    assert after["trunk"] == {"head": mine.commit, "behind": False}
+    assert after["next"] is None
+    assert (
+        after["observed_behaviours"] == 0
+        and "not which behaviour" in after["observed_behaviours_why"]
+    )
+    printed = with_no_terminal(["ingest", "status"], shell, root).printed
+    assert "theory accepted now: version 1" in printed and "next: nothing is owed" in printed
+    assert "billing: discovered; not verified:" in printed
+
+    # A question with no decision holds the run up, and is what comes next.
+    async with database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_questions (question_id, run_id, project_id, subject_kind, "
+            "subject_key, subject, prompt, reason, consequence, scopes, priority, asked_by) "
+            "VALUES (%s, %s, 'shop', 'request', 'r', '{}', 'p', 'r', 'c', '[]', 1, 'operator')",
+            (uuid.uuid7(), mine.identity),
+        )
+    asked = status()
+    assert asked["blockers"]["questions_open"] == 1
+    assert asked["next"] == "relay ingest questions --project shop"
+    async with database.connection() as connection:
+        await connection.execute("DELETE FROM ingest_questions WHERE run_id = %s", (mine.identity,))
+
+    # The trunk moves on: a refresh is what comes next.
+    (root / "NEWS.md").write_text("news\n")
+    git(root, "add", "NEWS.md")
+    git(root, "commit", "-q", "-m", "news")
+    git(root, "push", "-q", "origin", "HEAD")
+    moved = status()
+    assert moved["trunk"]["behind"] is True
+    assert moved["next"] == "relay ingest refresh --project shop"
+    assert "the trunk has moved to" in with_no_terminal(["ingest", "status"], shell, root).printed
+
+
+def test_spend_keeps_observed_estimated_and_unknown_apart() -> None:
+    said = standing.spend_of(
+        [
+            {
+                "state": "applied",
+                "usage": {"input_tokens": 1},
+                "provider_cost_usd": Decimal("0.5"),
+                "estimated_cost_usd": Decimal("0.4"),
+                "price_table": "2026-11",
+            },
+            {
+                "state": "applied",
+                "usage": {"input_tokens": 1},
+                "provider_cost_usd": None,
+                "estimated_cost_usd": Decimal("0.25"),
+                "price_table": "2026-11",
+            },
+            {
+                "state": "uncertain",
+                "usage": None,
+                "provider_cost_usd": None,
+                "estimated_cost_usd": None,
+                "price_table": None,
+            },
+        ]
+    )
+    assert said["observed_usd"] == "0.5" and said["estimated_usd"] == "0.25"
+    assert said["estimated_from"] == ["2026-11"] and said["calls_of_unknown_cost"] == 1
+    assert "neither is a bill" in said["note"]
+
+
+def browser(database: AsyncConnectionPool) -> Any:
+    from tests.integration.test_dashboard import local
+
+    return local(database, "shop")
+
+
+async def test_the_understanding_pages_show_a_version_and_where_its_evidence_is(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path, monkeypatch: Any
+) -> None:
+    """AC-10 through the dashboard: a claim's evidence as locations, never as source."""
+    from tests.integration.person import with_no_terminal
+
+    root, _, mine = await checked_out(database, shell, tmp_path)
+    async with browser(database) as reader:
+        nothing = await reader.get("/understanding")
+        assert (
+            nothing.status_code == 200 and "No theory of this project is accepted" in nothing.text
+        )
+    assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
+    adds = mine.claims["adds"]  # type: ignore[attr-defined]
+    async with browser(database) as reader:
+        overview = await reader.get("/understanding")
+        assert overview.status_code == 200
+        assert "theory version 1" in overview.text and "billing" in overview.text
+        assert "relay ingest readiness" in overview.text and "not known here" in overview.text
+        listed = await reader.get("/understanding/claims?component=billing")
+        assert adds in listed.text
+        page = await reader.get(f"/understanding/claim/{adds}?version=1")
+        assert page.status_code == 200
+        assert f"git show {mine.commit}:billing/vat.py" in page.text
+        assert "lines 1-2" in page.text
+        # Never the source.
+        assert "net * 1.2" not in page.text and "def vat" not in page.text
+        assert "does not establish which behaviour it exercised" in page.text
+        assert "relay challenge" in page.text and "--project shop" in page.text
+        # A version that is not there, or a component the version does not have.
+        unknown = await reader.get("/understanding?version=9")
+        assert unknown.status_code == 404 and "there are: 1" in unknown.text
+        assert (await reader.get("/understanding?component=nowhere")).status_code == 404
+        assert (await reader.get("/understanding/claim/nothing")).status_code == 404
+        for name in ("behaviours", "verification", "questions", "runs"):
+            shown = await reader.get(f"/understanding/{name}?version=1")
+            assert shown.status_code == 200, name
+        runs_page = await reader.get("/understanding/runs")
+        assert (
+            mine.identity in runs_page.text and "never of the codebase understood" in runs_page.text
+        )
+
+    # A known secret is masked wherever it would appear, an error page included (D-39).
+    monkeypatch.setenv("SHOP_API_TOKEN", "a-distinctive-secret-0123456789")
+    async with browser(database) as reader:
+        echoed = await reader.get("/understanding?version=a-distinctive-secret-0123456789")
+        assert echoed.status_code == 404
+        assert "a-distinctive-secret-0123456789" not in echoed.text
+
+
+def test_a_command_to_paste_quotes_what_it_names() -> None:
+    from relay.dashboard.understanding import command
+
+    said = command("relay", "ingest", "answer", "q1", "--text", "it's $HOME `x`", project="a b")
+    import shlex
+
+    assert shlex.split(said) == [
+        "relay", "ingest", "answer", "q1", "--text", "it's $HOME `x`", "--project", "a b",
+    ]  # fmt: skip
+    assert "$HOME" in said and "'a b'" in said
+
+
+def test_a_working_files_evidence_says_whether_its_bytes_are_kept() -> None:
+    """C-2: working evidence is a digest; once its run is forgotten, the page says so."""
+    from relay.dashboard.understanding import locator
+
+    cited = {"path": "billing/notes.md", "lines": [1, 1], "version": "working",
+             "content": "sha256:" + "0" * 64, "run": "r1", "commit": "c1"}  # fmt: skip
+    kept = locator(cited, {"r1": False})
+    assert kept["retention"] == "kept by the run that read it"
+    assert "no command returns them" in kept["how"]
+    gone = locator(cited, {"r1": True})
+    assert "removed by `relay ingest forget`" in gone["retention"]
+    committed = locator({**cited, "version": "commit", "content": "git:abc"}, {"r1": True})
+    assert committed["how"] == "git show c1:billing/notes.md" and "retention" not in committed
+
+
+async def test_a_challenge_through_the_commands_with_the_passphrase(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-9, C-6: `relay challenge`, `relay challenges` and `relay challenge resolve`, as the
+    Product Owner types them."""
+    from tests.integration.person import at_a_terminal, with_no_terminal
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    root, _, mine = await checked_out(database, shell, tmp_path)
+    assert with_no_terminal(["ingest", "publish"], shell, root).code == 0
+    adds = mine.claims["adds"]  # type: ignore[attr-defined]
+    # All four of the brief's elements are asked for, before anything else is.
+    short = with_no_terminal(["challenge", adds, "--because", "x"], shell, root)
+    assert short.code == 2 and "--investigate" in short.printed
+    made = at_a_terminal(
+        ["challenge", adds, "--because", "It adds VAT twice.", "--cite", "billing/vat.py:2-2",
+         "--investigate", "Whether it is added twice.", "--settled-by", "A test that shows it."],
+        [PASSPHRASE], shell, root,
+    )  # fmt: skip
+    assert made.code == 0, made.printed
+    shown = " ".join(made.shown.split())
+    assert "you are about to challenge claim" in shown
+    assert "No counterpart is named: nothing is sent anywhere" in shown
+    listed = json.loads(with_no_terminal(["challenges", "--json"], shell, root).out)
+    [one] = listed["challenges"]
+    assert (one["claim"], one["state"], one["version"]) == (adds, "open", 1)
+    assert one["counterevidence"][0]["lines"] == [2, 2]
+    said = json.loads(with_no_terminal(["ingest", "status", "--json"], shell, root).out)
+    assert said["blockers"]["challenges_open"] == 1
+    async with browser(database) as reader:
+        overview = await reader.get("/understanding")
+        assert one["challenge"] in overview.text  # since the version was built
+    resolved = at_a_terminal(
+        ["challenge", "resolve", one["challenge"], "--dismiss", "--text", "It is right."],
+        [PASSPHRASE], shell, root,
+    )  # fmt: skip
+    assert resolved.code == 0, resolved.printed
+    [after] = json.loads(with_no_terminal(["challenges", "--json"], shell, root).out)["challenges"]
+    assert after["state"] == "dismissed" and after["resolution"]["text"] == "It is right."
+    assert (
+        json.loads(with_no_terminal(["challenges", "--open", "--json"], shell, root).out)[
+            "challenges"
+        ]
+        == []
+    )

@@ -76,6 +76,7 @@ from relay.runtime import (
     wake,
 )
 from relay.session import host
+from relay.session.server import NAME as SERVER_NAME
 from relay.session.server import Server, serve
 
 
@@ -1456,6 +1457,143 @@ async def _watch(asked: argparse.Namespace) -> int:
     return 0
 
 
+async def _behaviour_selected(
+    pool: Pool, project: str, behaviour: str | None, version: int | None
+) -> dict[str, Any]:
+    """The behaviour a session is opened for, of the version it was selected from: both
+    named, and the behaviour in that version's content (I-9, C-7)."""
+    if behaviour is None or version is None:
+        raise LookupError("a session for a behaviour names both --behaviour and --version")
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT theory_id, content FROM ingest_theories WHERE project_id = %s "
+                "AND version = %s",
+                (project, version),
+            )
+        ).fetchone()
+    if row is None:
+        raise LookupError(f"{project} has no theory version {version}")
+    if not any(each["behaviour"] == behaviour for each in row["content"]["behaviours"]):
+        raise LookupError(f"theory version {version} has no behaviour {behaviour}")
+    return {"project": project, "version": version, "behaviour": behaviour,
+            "theory_id": row["theory_id"]}  # fmt: skip
+
+
+async def _explain(asked: argparse.Namespace) -> int:
+    """`relay explain`: one question, answered by the Interpreter from the accepted theory,
+    checked against what Relay included before anything of it is shown (I-9, C-5)."""
+    import tempfile
+
+    from relay.application.redaction import known_secrets
+    from relay.ingest import explain
+
+    async with _opened() as (pool, broker):
+        try:
+            project = await select_project(pool, asked.project, os.environ, Path.cwd())
+            if asked.history or asked.show:
+                if asked.question or asked.scope:
+                    raise LookupError("--history and --show take no question and no --scope")
+                kept = await explain.history(pool, project, asked.show)
+                if asked.show and not kept:
+                    raise LookupError(f"{project} has no explanation {asked.show}")
+                if asked.json:
+                    print(json.dumps({"explanations": kept}, indent=2, default=str))
+                else:
+                    for each in kept:
+                        print(_explained(each))
+                return 0
+            if not (asked.question or "").strip():
+                raise LookupError('say what you want explained: `relay explain "How does …?"`')
+            relay = await assemble(pool, broker)
+            async with pool.connection() as connection:
+                if await stated_policy(connection) is None:
+                    raise host.NotLaunched(
+                        "no statement of this host's remote policy has been made, and without "
+                        "one no call is launched: state it with `relay policy state`"
+                    )
+            profile = profile_of(relay.settings, "interpreter")
+            launch = host.Launch(
+                binary=str(relay.settings.get("cli", "claude")),
+                model=profile.model,
+                budget_usd=profile.budget_usd or DEFAULT_BUDGET_USD,
+                timeout=profile.timeout,
+                server=host.server_command(project),
+                server_environment=host.for_the_server(os.environ, Path.cwd()),
+                workdir=journal.journal_file().parent / "session",
+            )
+            secrets = known_secrets(os.environ)
+            if not asked.json:
+                terminal.say(
+                    "relay explain: one call to the Interpreter, through your Claude login, "
+                    "which reads the accepted theory and nothing else. Nothing is shown until "
+                    "its answer has been checked.\n"
+                )
+
+            async def call(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+                launch.workdir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="relay-explain-") as scratch:
+                    config = Path(scratch) / "servers.json"
+                    config.write_text(json.dumps({"mcpServers": {SERVER_NAME: {
+                        **host.servers(launch)["mcpServers"][SERVER_NAME],
+                        "args": [*launch.server[1:], "--conversation", str(conversation)],
+                    }}}))  # fmt: skip
+                    ran = await host.turn(
+                        pool, launch, config, conversation, project, asked.question,
+                        lambda _: None, briefing=brief,
+                        kept=lambda text: explain.bounded(text, secrets)["text"],
+                    )  # fmt: skip
+                text = ran.terminal.text if ran.terminal is not None and ran.accepted else None
+                return text, ran.state, ran.reason
+
+            done = await explain.ask(
+                pool, project, asked.question, list(asked.scope), call, secrets
+            )
+        except explain.NeedsApproval as needed:
+            print(f"relay: {needed}", file=sys.stderr)
+            return 3
+        except (
+            NoProject,
+            NotConfigured,
+            host.NotLaunched,
+            LookupError,
+            explain.ExplainRefused,
+        ) as no:
+            print(f"relay: {no}", file=sys.stderr)
+            return 2
+    if asked.json:
+        print(json.dumps(done, indent=2, default=str))
+    else:
+        print(_explained(done))
+    return 0 if done["state"] == "checked" else 4
+
+
+def _explained(said: dict[str, Any]) -> str:
+    """An explanation for a terminal: each sentence with its claims and their labels,
+    every word of it shown as nothing that could move the cursor."""
+    lines = [
+        f"explanation {said['explanation']}, of theory version {said['version']}"
+        + (f", components {', '.join(said['components'])}" if said["components"] else "")
+        + f": {said['state']}"
+    ]
+    if "result" in said:
+        lines.append(f"  {said['result']}")
+    for each in said.get("answer", []):
+        lines.append("  " + terminal.visible(each["text"]))
+        lines.append(f"    ({each['label']})")
+        for claim in each["claims"]:
+            lines.append(f"    claim {terminal.visible(claim['claim'])}: {claim['label']}")
+    for each in said.get("not_known", []):
+        lines.append("  not known: " + terminal.visible(each))
+    if "unchecked" in said:
+        lines.append("  " + terminal.visible(said["unchecked"]["text"]))
+        lines.append(f"  ({said['note']})")
+    if said.get("tools_refused"):
+        lines.append(f"  tools refused: {', '.join(said['tools_refused'])}")
+    lines.append("  " + (said.get("not_evidence") or "An explanation is not evidence."))
+    return "\n".join(lines)
+
+
 async def _session(asked: argparse.Namespace) -> int:
     """The Product Owner's conversation with Relay (PO-3), hosted by Relay: a line from the
     person at their terminal, one call with Relay's own server and no other tool, and so
@@ -1474,6 +1612,9 @@ async def _session(asked: argparse.Namespace) -> int:
                 server_environment=host.for_the_server(os.environ, Path.cwd()),
                 workdir=journal.journal_file().parent / "session",
             )
+            subject = None
+            if asked.behaviour is not None or asked.version is not None:
+                subject = await _behaviour_selected(pool, project, asked.behaviour, asked.version)
             terminal.say(
                 f"relay session: {project}. The Interpreter reads Relay's record and can "
                 "prepare an action for you to confirm; it decides nothing. End with Ctrl-D "
@@ -1489,8 +1630,9 @@ async def _session(asked: argparse.Namespace) -> int:
                 say=lambda text: print(
                     "\n".join(terminal.visible(line) for line in text.splitlines()), flush=True
                 ),
+                subject=subject,
             )
-        except (NoProject, NotConfigured, host.NotLaunched, terminal.NoTerminal) as no:
+        except (NoProject, NotConfigured, host.NotLaunched, terminal.NoTerminal, LookupError) as no:
             print(f"relay: {no}", file=sys.stderr)
             return 1
         except BrokenPipeError:
@@ -1861,6 +2003,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             acting.add_argument("text", metavar="TEXT")
         if "--reason" in takes or "--reason?" in takes:
             acting.add_argument("--reason", required="--reason" in takes)
+    challenging = commands.add_parser(
+        "challenge", help="challenge a claim of the theory, investigate it, or resolve it"
+    )
+    challenging.add_argument(
+        "words", nargs="+", help="CLAIM; or investigate CHALLENGE; or resolve CHALLENGE"
+    )
+    challenging.add_argument("--because", help="why you challenge it")
+    challenging.add_argument(
+        "--cite", action="append", default=[], help="counterevidence, as PATH:FIRST-LAST"
+    )
+    challenging.add_argument("--investigate", dest="investigate_text", help="what to look into")
+    challenging.add_argument("--settled-by", help="what would settle it")
+    challenging.add_argument(
+        "--provider", choices=("codex", "claude"), help="the counterpart that investigates it"
+    )
+    challenging.add_argument("--run", help="a run's claim, instead of the accepted theory's")
+    for kind in ("uphold", "dismiss", "acknowledge"):
+        challenging.add_argument(f"--{kind}", action="store_true", help=f"for resolve: {kind} it")
+    challenging.add_argument("--text", dest="answer_text", help="for resolve: why")
+    challenging.add_argument("--project", help=which)
+    challenging.add_argument("--request-id", help=repeat)
+    challenging.add_argument("--json", action="store_true", help="the same facts, as JSON")
+    listing = commands.add_parser("challenges", help="the Product Owner's challenges")
+    listing.add_argument("--open", action="store_true", help="only those still open")
+    listing.add_argument("--project", help=which)
+    listing.add_argument("--json", action="store_true", help="the same facts, as JSON")
     costing = commands.add_parser("costs", help="what calls have used, as known now")
     costing.add_argument("feature", nargs="?", help="one feature's (default: the project's)")
     costing.add_argument(
@@ -1899,6 +2067,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     talking.add_argument("--project")
     talking.add_argument("--model", help="the model for this session, instead of the profile's")
+    talking.add_argument(
+        "--behaviour", help="a behaviour of the theory to start from, by its identity"
+    )
+    talking.add_argument("--version", type=int, help="with --behaviour: the theory version")
+    explaining = commands.add_parser(
+        "explain", help="ask how something in the project works, answered from its theory"
+    )
+    explaining.add_argument("question", nargs="?", help="what you want explained")
+    explaining.add_argument(
+        "--scope", action="append", default=[], help="a component to read (repeatable)"
+    )
+    explaining.add_argument("--history", action="store_true", help="the explanations so far")
+    explaining.add_argument("--show", metavar="EXPLANATION", help="one explanation, as kept")
+    explaining.add_argument("--project", help=which)
+    explaining.add_argument("--json", action="store_true", help="the same facts, as JSON")
     # Started by a session's own calls, not by a person: it speaks a protocol.
     serving = commands.add_parser("session-server")
     serving.add_argument("--project", required=True)
@@ -2027,6 +2210,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_doctor(asked, given))
         if asked.command in ("status", "inbox", "show", "roadmap", "ledger"):
             return asyncio.run(_read(asked))
+        if asked.command == "challenge" and asked.words[0] != "investigate":
+            # The Product Owner's: shown, confirmed with the passphrase, and answered with
+            # a receipt, as every decision is (I-9, C-6).
+            try:
+                decided = ingesting.as_a_challenge(asked)
+            except ValueError as wrong:
+                print(f"relay: {wrong}", file=sys.stderr)
+                return 2
+            asked.verb, asked.target, asked.text, asked.reason = "ingest", "", decided, None
+            return asyncio.run(_decide(asked, given))
+        if asked.command in ("challenge", "challenges"):
+            return asyncio.run(ingesting.challenging(asked, _opened))
         if asked.command == "costs":
             return asyncio.run(_costs(asked))
         if asked.command == "watch":
@@ -2035,6 +2230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_prepare(asked))
         if asked.command == "session":
             return asyncio.run(_session(asked))
+        if asked.command == "explain":
+            return asyncio.run(_explain(asked))
         if asked.command == "session-server":
             return asyncio.run(_session_server(asked))
         if asked.command == "confirm":

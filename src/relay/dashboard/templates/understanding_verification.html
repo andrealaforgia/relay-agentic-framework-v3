@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Verification · Understanding{% endblock %}
+{% block main %}
+<h1>Verification</h1>
+{% include "_understanding_nav.html" %}
+<p class="note">What the project's commands did, in the sandbox. A baseline says what a command did; it does not establish which behaviour it exercised. Captured output is never shown here.</p>
+{% if not facts %}<p>None.</p>{% endif %}
+<ul>
+{% for each in facts %}
+  <li><code>{{ each.command }}</code> in <code>{{ each.directory }}</code>: {{ (each.history or {}).history }}{% if (each.history or {}).why %}. {{ each.history.why }}{% endif %}</li>
+{% endfor %}
+</ul>
+{% endblock %}

@@ -1786,3 +1786,47 @@ async def test_a_snapshot_with_no_export_still_carries_what_it_knows(
     assert "one name" in commands["unavailable"] and commands["detected_anew"] == 0
     shown = await shown_of(handing, done["run"])
     assert shown["app"]["lifecycle"] == "current"
+
+
+async def test_a_claim_the_product_owner_rejected_is_given_to_be_replaced(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-9, C-6: a rejected claim, carried current, is a target of the next reanalysis of
+    its component, marked rejected; its challenge stays with its lineage."""
+    from relay.ingest import challenges
+
+    await standing.allowed(handing.database, handing.identity)
+    first = await calls.discover(
+        handing.database, standing.StandIn(answering([cited("adds", CODE)], [])), means,
+        project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert first["state"] == "applied", first
+    [adds] = [each["claim"] for each in first["receipt"]["recorded"]]
+    await accepted_after(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        await runs._lock(connection, "shop")
+        made = await challenges.make(
+            connection, "shop",
+            {"claim": adds, "run": handing.identity, "because": "It is wrong.",
+             "cites": [f"{CODE}:1-1"], "investigate": "Look.", "settled_by": "A test.",
+             "provider": None},
+            "product-owner", "r1",
+        )  # fmt: skip
+        row = await challenges.row_of(connection, "shop", made["challenge"])
+        assert await challenges.resolve(
+            connection, "shop", made["challenge"], "uphold", None, challenges.as_shown(row),
+            "product-owner",
+        )  # fmt: skip
+    # A file no author was given: the claim is current and of no unknown impact, so it is
+    # given only because it was rejected.
+    (shop / "NOTES.md").write_text("A new file no author was given.\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    await standing.allowed(handing.database, run)
+    copy = (await shown_of(handing, run))["adds"]
+    assert copy["lifecycle"] == "current" and copy["rejected"] is True and not copy["impact"]
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        given = await resolutions.targets_for(connection, found, ("billing",), "claude", ())
+    [target] = given["claims"]
+    assert target["state"] == "rejected by the Product Owner"

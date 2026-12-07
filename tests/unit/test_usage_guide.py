@@ -30,7 +30,8 @@ def test_every_command_the_guide_names_is_one_relay_has() -> None:
     named = set(re.findall(r"(?:`|^)relay ([a-z][a-z-]*)", GUIDE, re.MULTILINE))
     known = {*deciding.VERBS, "feature", "up", "worker", "init", "passphrase", "policy",
              "requests", "doctor", "status", "inbox", "show", "roadmap", "ledger", "costs",
-             "watch", "prepare", "confirm", "session", "counterpart", "budget", "autonomy", "dashboard", "logs", "ingest"}  # fmt: skip
+             "watch", "prepare", "confirm", "session", "counterpart", "budget", "autonomy", "dashboard", "logs", "ingest",
+             "challenge", "challenges", "explain"}  # fmt: skip
     assert named - known == set(), named - known
     assert {"init", "doctor", "policy", "up", "worker", "feature", "inbox", "show", "approve",
             "answer", "watch", "costs", "session", "confirm"} <= named  # fmt: skip

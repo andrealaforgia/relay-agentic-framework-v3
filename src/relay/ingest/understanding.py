@@ -127,6 +127,8 @@ class Rule:
             # and, for one of an earlier snapshot, which (I-8-B3.8).
             "review_standing": [
                 {"review": each["review"], "standing": each["standing"], "by": each["by"],
+                 # A challenge of the Product Owner's: its identity and state, never its words.
+                 **({"challenge": each["challenge"]} if each.get("challenge") else {}),
                  **({"historical": each["historical"]} if each.get("historical") else {})}
                 for each in standing or []
             ],
@@ -340,6 +342,21 @@ async def _bound(connection: Connection, project: str, conversation: uuid.UUID) 
             (conversation,),
         )
     ).fetchone()
+    if turn is not None and turn["theory_id"] is None:
+        # A bound conversation's first turn reads the version it was bound to; an
+        # explanation's every turn does (I-9, C-5, C-7).
+        bound = await binding_of(connection, conversation)
+        number = await (
+            await connection.execute(
+                "SELECT number FROM conversation_turns WHERE turn_id = %s", (turn["turn_id"],)
+            )
+        ).fetchone()
+        if bound is not None and (bound["kind"] == "explain" or (number and number["number"] == 1)):
+            await connection.execute(
+                "UPDATE conversation_turns SET theory_id = %s WHERE turn_id = %s",
+                (bound["theory_id"], turn["turn_id"]),
+            )
+            turn = {**dict(turn), "theory_id": bound["theory_id"]}
     if turn is not None and turn["theory_id"] is not None:
         row = await (
             await connection.execute(
@@ -354,6 +371,63 @@ async def _bound(connection: Connection, project: str, conversation: uuid.UUID) 
             (accepted["theory_id"], turn["turn_id"]),
         )
     return (None if turn is None else turn["turn_id"]), accepted
+
+
+async def binding_of(connection: Connection, conversation: uuid.UUID) -> dict[str, Any] | None:
+    row = await (
+        await connection.execute(
+            "SELECT * FROM conversation_bindings WHERE conversation_id = %s", (conversation,)
+        )
+    ).fetchone()
+    return dict(row) if row else None
+
+
+async def bind_behaviour(pool: Pool, conversation: uuid.UUID, subject: dict[str, Any]) -> None:
+    """Bind a conversation, as it is opened, to a behaviour of a selected version."""
+    async with pool.connection() as connection:
+        await connection.execute(
+            "INSERT INTO conversation_bindings (conversation_id, project_id, kind, theory_id, "
+            "version, subject) VALUES (%s, %s, 'behaviour', %s, %s, %s)",
+            (conversation, subject["project"], subject["theory_id"], subject["version"],
+             Jsonb({name: subject[name] for name in ("project", "version", "behaviour")})),
+        )  # fmt: skip
+
+
+async def subject_now(connection: Connection, conversation: uuid.UUID) -> dict[str, Any]:
+    """For a session opened for a behaviour (I-9, C-7): which, of which version, and how
+    it stands in the version accepted now: the same version, unchanged, revised or absent,
+    by its identity in that version's content. Nothing where the session was not."""
+    bound = await binding_of(connection, conversation)
+    if bound is None or bound["kind"] != "behaviour":
+        return {}
+    selected = bound["subject"]
+    now = await theory.accepted_of(connection, bound["project_id"])
+    chosen = await (
+        await connection.execute(
+            "SELECT content FROM ingest_theories WHERE theory_id = %s", (bound["theory_id"],)
+        )
+    ).fetchone()
+    assert chosen is not None
+
+    def parts(content: dict[str, Any] | None) -> Any:
+        return next(
+            (each["parts"] for each in (content or {}).get("behaviours", [])
+             if each["behaviour"] == selected["behaviour"]), None,
+        )  # fmt: skip
+
+    if now is None:
+        standing = "no theory is accepted now"
+    elif now["theory_id"] == bound["theory_id"]:
+        standing = "the version selected is the one accepted now"
+    elif parts(now["content"]) is None:
+        standing = f"absent from version {now['version']}, accepted now"
+    elif parts(now["content"]) == parts(chosen["content"]):
+        standing = f"unchanged in version {now['version']}, accepted now"
+    else:
+        standing = f"revised in version {now['version']}, accepted now"
+    return {"started_from_behaviour": {**selected, "now": standing,
+            "note": "the first turn reads the version selected; each later turn, the one "
+                    "accepted when it begins"}}  # fmt: skip
 
 
 async def _observed(connection: Connection, turn: uuid.UUID | None, accepted: dict[str, Any]) -> dict[str, Any]:  # fmt: skip
@@ -408,6 +482,18 @@ async def supply(
             )
         rule = await rule_of(connection, accepted, secrets)
         content = accepted["content"]
+        bound = await binding_of(connection, conversation)
+        # An explanation reads its components and nothing else: every part of what is
+        # sent is held to them (I-9, C-5).
+        scope = (
+            list((bound or {}).get("components") or [])
+            if (bound or {}).get("kind") == "explain"
+            else []
+        )
+
+        def in_scope(path: str) -> bool:
+            return not scope or any(rule.inside(path, each) for each in scope)
+
         observed = await _observed(connection, turn, accepted)
         # As assessed, and whether that still applies: what can be told without asking the
         # remote or the installation is told; the rest is said to be not known here.
@@ -462,8 +548,15 @@ async def supply(
             "claims_stale": len(live.get("stale", [])), "claims_of_unknown_impact": len(live.get("unknown", [])),
             "changed": {}, "changed_not_named": 0, "changed_not_shown_for_size": 0,
         }  # fmt: skip
+        if scope:
+            # Counted within the scope only: what is outside it is one figure.
+            in_it = {each["claim"] for each in content["claims"] if in_scope(each["scope"])}
+            overlay["claims_stale"] = len([c for c in live.get("stale", []) if c in in_it])
+            overlay["claims_of_unknown_impact"] = len(
+                [c for c in live.get("unknown", []) if c in in_it]
+            )
         for path, how in sorted((live.get("changed") or {}).items()):
-            if not nameable(path, how):
+            if (scope and not in_scope(path)) or not nameable(path, how):
                 overlay["changed_not_named"] += 1
             elif _size({**overlay, "changed": {**overlay["changed"], path: how}}) > limit // 4:
                 # The overlay takes at most a quarter of a page: what it cannot name is
@@ -473,20 +566,28 @@ async def supply(
                 overlay["changed"][path] = how
         head["since_accepted"] = overlay
         every = content["readiness"]["components"]
-        named = [each for each in every if rule.component(each["component"])]
+        named = [
+            each for each in every
+            if rule.component(each["component"]) and (not scope or each["component"] in scope)
+        ]  # fmt: skip
         files: list[list[str]] = []
         records: list[tuple[Any, list[list[str]]]]
         if component is None:
             records = [(_summary(each), []) for each in named]
+            inside_scope = [each for each in content["claims"] if in_scope(each["scope"])]
             head |= {
-                "counts": {"components": len(every), "claims": len(content["claims"]),
-                           "behaviours": len(content["behaviours"]),
-                           "questions": len(content["questions"])},
+                "counts": {"components": len(every) if not scope else len(named),
+                           "claims": len(inside_scope),
+                           "behaviours": len([b for b in content["behaviours"] if in_scope(b["component"])]),
+                           "questions": len(content["questions"]) if not scope else None},
+                **({"outside_the_scope": len(content["claims"]) - len(inside_scope)} if scope else {}),
                 "components_not_named": len(every) - len(named),
                 "ask": "`understanding` with `component` for one of them, and then with a "
                        f"`section`: {', '.join(SECTIONS[1:])}",
             }  # fmt: skip
         else:
+            if scope and component not in scope:
+                raise Refused(f"{component!r} is outside what this explanation may read")
             found = [each for each in named if each["component"] == component]
             if not found:
                 raise Refused(f"the theory has no component {component!r} that can be named")
@@ -534,6 +635,14 @@ async def supply(
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (uuid.uuid7(), conversation, turn, project, accepted["theory_id"], accepted["version"],
              Jsonb(components), Jsonb([list(each) for each in unique]), rule.approval["revision"], Jsonb(observed)),
+        )  # fmt: skip
+        # What this response includes: each claim whose complete record is in it (I-9, C-5).
+        await connection.execute(
+            "INSERT INTO conversation_inclusions (inclusion_id, conversation_id, turn_id, what, "
+            "claims) VALUES (%s, %s, %s, 'page', %s)",
+            (uuid.uuid7(), conversation, turn,
+             Jsonb(sorted({each["claim"] for each in page
+                           if isinstance(each, dict) and "claim" in each and "statement" in each}))),
         )  # fmt: skip
     return whole
 

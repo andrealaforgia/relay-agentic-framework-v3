@@ -30,7 +30,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from relay.application import tail
 from relay.application.leadership import installation_of
 from relay.dashboard import access as rules
-from relay.dashboard import operations, reads
+from relay.dashboard import operations, reads, understanding
 from relay.dashboard.access import Access
 
 HERE = Path(__file__).parent
@@ -178,6 +178,77 @@ def create(
                         "streams": [],
                     }
         return page(request, "operations.html", operating=facts, queues=queues)
+
+    async def understood(request: Request, name: str, build: Any) -> Response:
+        """A page of the Understanding section (I-9): one publication, chosen by the query,
+        read in one transaction, masked whole before it is rendered (D-39)."""
+        query = request.query_params
+        component = query.get("component") or None
+        try:
+            async with reading() as connection:
+                chosen = await understanding.selected(
+                    connection, project_id, query.get("version"), query.get("publication")
+                )
+                facts = await build(connection, chosen, component)
+        except understanding.Missing as missing_what:
+            text = understanding.mask(f"relay dashboard: {missing_what}\n")
+            return PlainTextResponse(text, 404)
+        selection = {
+            name: value for name, value in
+            (("version", query.get("version")), ("publication", query.get("publication")),
+             ("component", component)) if value
+        }  # fmt: skip
+        return page(
+            request, name, facts=understanding.mask(facts), chosen=understanding.mask(chosen),
+            component=component, keep=urlencode(selection),
+        )  # fmt: skip
+
+    async def understanding_overview(request: Request) -> Response:
+        return await understood(
+            request, "understanding.html",
+            lambda c, chosen, component: understanding.overview(c, project_id, chosen, component),
+        )  # fmt: skip
+
+    async def understanding_claims(request: Request) -> Response:
+        query = dict(request.query_params)
+        return await understood(
+            request, "understanding_claims.html",
+            lambda c, chosen, component: understanding.claims_of(c, chosen, component, query),
+        )  # fmt: skip
+
+    async def understanding_claim(request: Request) -> Response:
+        identity = request.path_params["claim"]
+        return await understood(
+            request, "understanding_claim.html",
+            lambda c, chosen, component: understanding.claim(c, project_id, chosen, identity),
+        )  # fmt: skip
+
+    async def _now(value: Any) -> Any:
+        return value
+
+    async def understanding_behaviours(request: Request) -> Response:
+        return await understood(
+            request, "understanding_behaviours.html",
+            lambda c, chosen, component: _now(understanding.behaviours_of(chosen, component)),
+        )  # fmt: skip
+
+    async def understanding_verification(request: Request) -> Response:
+        return await understood(
+            request, "understanding_verification.html",
+            lambda c, chosen, component: _now(understanding.verification_of(chosen, component)),
+        )  # fmt: skip
+
+    async def understanding_questions(request: Request) -> Response:
+        return await understood(
+            request, "understanding_questions.html",
+            lambda c, chosen, component: _now(understanding.questions_of(chosen, project_id)),
+        )  # fmt: skip
+
+    async def understanding_runs(request: Request) -> Response:
+        return await understood(
+            request, "understanding_runs.html",
+            lambda c, chosen, component: understanding.progress(c, project_id),
+        )  # fmt: skip
 
     narrowing = ("role", "worker", "call", "search")
 
@@ -349,6 +420,13 @@ def create(
         Route("/review/{exchange}", review),
         Route("/session/{conversation}", session),
         Route("/usage", usage),
+        Route("/understanding", understanding_overview),
+        Route("/understanding/claims", understanding_claims),
+        Route("/understanding/claim/{claim}", understanding_claim),
+        Route("/understanding/behaviours", understanding_behaviours),
+        Route("/understanding/verification", understanding_verification),
+        Route("/understanding/questions", understanding_questions),
+        Route("/understanding/runs", understanding_runs),
         Route("/operations", operating),
         Route("/logs", logs),
         Route("/logs/stream", logs_stream),

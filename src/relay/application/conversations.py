@@ -262,17 +262,21 @@ async def record_analysis(
         # version of their own, and neither is refused the other's.
         await connection.execute("SELECT 1 FROM projects WHERE project_id = %s FOR UPDATE", (of,))
         await _feature_of(connection, of, feature_id)
+        # The behaviour the session was opened for, whatever was supplied of it (I-9, C-7).
+        bound = await understanding.binding_of(connection, conversation)
+        subject = (bound or {}).get("subject") if (bound or {}).get("kind") == "behaviour" else None
         row = await (
             await connection.execute(
                 "INSERT INTO analyses (project_id, version, feature_id, text, conversation_id, "
-                "drew_on) SELECT %s, coalesce(max(version), 0) + 1, %s, %s, %s, %s FROM analyses "
-                "WHERE project_id = %s RETURNING version",
+                "drew_on, subject) SELECT %s, coalesce(max(version), 0) + 1, %s, %s, %s, %s, %s "
+                "FROM analyses WHERE project_id = %s RETURNING version",
                 (
                     of,
                     feature_id,
                     text.strip(),
                     conversation,
                     _json(await understanding.drawn_on(connection, conversation, components)),
+                    _json(subject),
                     of,
                 ),
             )
@@ -285,7 +289,7 @@ async def analysis_of(pool: Pool, project_id: str, version: int) -> dict[str, An
     async with pool.connection() as connection:
         row = await (
             await connection.execute(
-                "SELECT version, feature_id, text, recorded_at, drew_on FROM analyses "
+                "SELECT version, feature_id, text, recorded_at, drew_on, subject FROM analyses "
                 "WHERE project_id = %s AND version = %s",
                 (project_id, version),
             )
@@ -682,9 +686,14 @@ async def context(
         else {"understanding": await understanding.supply(
             pool, project_id, conversation, limit=understanding.BRIEFING)}
     )  # fmt: skip
+    subject: dict[str, Any] = {}
+    if conversation is not None:
+        async with pool.connection() as connection:
+            subject = await understanding.subject_now(connection, conversation)
     return {
         "project": project_id,
         **understood,
+        **subject,
         # Each roadmap review under way, with whose turn it is (slice 4).
         "reviews": reviews,
         "features": [

@@ -199,6 +199,7 @@ def assess(
             each for each in claim["citations"]
             if each["relationship"] == "supports" and each["file_kind"] in STATIC
             and not each.get("stale") and claim["lifecycle"] != "stale"
+            and not claim.get("rejected")
         ]  # fmt: skip
 
     # A question blocks while the decision in force does not clear it. A failing

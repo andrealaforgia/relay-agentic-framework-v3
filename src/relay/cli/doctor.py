@@ -139,6 +139,41 @@ async def examine(pool: Pool, broker: redis.Redis) -> list[Finding]:
             ),
         )
     )
+    # The Product Owner's challenges whose investigation is owed or under way: reported,
+    # each with the command that moves it, and nothing done (I-9, C-6).
+    from relay.ingest import challenges
+
+    async with pool.connection() as connection:
+        named = await (
+            await connection.execute(
+                "SELECT * FROM ingest_challenges WHERE state = 'open' AND provider IS NOT NULL "
+                "ORDER BY project_id, made_at"
+            )
+        ).fetchall()
+        waiting = [
+            (dict(each), await challenges.investigation_of(connection, dict(each)))
+            for each in named
+        ]
+    waiting = [(row, now) for row, now in waiting if now["state"] in ("owed", "bound")]
+    found.append(
+        Finding(
+            "challenge investigations",
+            not any(now["state"] == "owed" for _, now in waiting),
+            "none is owed or under way"
+            if not waiting
+            else "; ".join(
+                f"challenge {row['challenge_id']} of {row['project_id']}: {now['state']}"
+                + (f" ({now['why']})" if now.get("why") else "")
+                for row, now in waiting
+            ),
+            "; ".join(
+                f"relay challenge investigate {row['challenge_id']} --project {row['project_id']}"
+                if now["state"] == "owed" or "end is not known" not in str(now.get("why"))
+                else f"relay ingest discover --finish --project {row['project_id']}"
+                for row, now in waiting
+            ),
+        )
+    )
     settings = await settings_of(pool)
     async with pool.connection() as connection:
         installation = await installation_of(connection)

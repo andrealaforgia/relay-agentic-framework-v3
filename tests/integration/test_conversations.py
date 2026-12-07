@@ -196,6 +196,7 @@ async def test_an_analysis_is_kept_in_versions_and_decides_nothing(world: Decisi
         "feature_id": None,
         "text": "VAT is added twice.",
         "drew_on": None,  # nothing of the project's theory had been supplied (I-7)
+        "subject": None,  # not opened for a behaviour (I-9, C-7)
         "recorded_at": (await rows(world, "SELECT recorded_at FROM analyses ORDER BY version"))[0][
             "recorded_at"
         ],

@@ -650,6 +650,82 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
                        "as_shown": question["held_to"]}  # fmt: skip
             to = f"{answering} question {named.lower()} of {project_id}"
             basis = f"ingest:answer:{named.lower()}:{question['held_to']}"
+        elif doing in ("challenge", "challenge-resolve"):
+            from relay.ingest import challenges, claims, runs
+
+            wanted = json.loads((asked or "").split("|", 1)[1])
+            if doing == "challenge":
+                async with relay.pool.connection() as connection:
+                    found = await challenges.occurrence(
+                        connection, project_id, wanted["claim"], wanted["run"]
+                    )
+                    run_record = await runs.read_in(connection, str(found["run_id"]))
+                    assert run_record is not None
+                    cites = await challenges.cited(connection, run_record, wanted["cites"])
+                for name in ("because", "investigate", "settled_by"):
+                    if not str(wanted.get(name) or "").strip():
+                        raise CannotDecide(
+                            "a challenge says --because, --investigate and --settled-by"
+                        )
+                shown = (
+                    f"In {project_id}, you are about to challenge claim {found['claim_id']} of "
+                    f"run {found['run_id']}"
+                    + (f" (theory version {found['version']})" if found["version"] else "")
+                    + f":\n\n  {visible(found['statement'])}\n\n"
+                    f"Because: {visible(wanted['because'])}\n"
+                    + "".join(
+                        f"Counterevidence: {claims.quoted(each['path'])} lines "
+                        f"{each['lines'][0]}-{each['lines'][1]} ({each['version']}, "
+                        f"{each['content'][:20]})\n"
+                        for each in cites
+                    )
+                    + f"To be investigated: {visible(wanted['investigate'])}\n"
+                    f"What would settle it: {visible(wanted['settled_by'])}\n\n"
+                    "While it is open, the claim is in dispute: no `verified` gate that rests "
+                    "on it holds. The Interpreter is told the challenge's identity and state, "
+                    "never your words.\n"
+                    + (
+                        f"\nIT IS THEN PUT TO {wanted['provider'].upper()}: your words above, the "
+                        "claim, and the lines on both sides, as a review of it. That is a paid "
+                        "call under the run's allowance and the provider's approval. Where they "
+                        "cannot all be given, nothing is sent and the investigation is owed.\n"
+                        if wanted["provider"]
+                        else "\nNo counterpart is named: nothing is sent anywhere.\n"
+                    )
+                    + f"\n{challenges.NOT_EVIDENCE}\n"
+                )
+                action = "ingest_challenge"
+                payload = {"asked": asked or "", "claim": str(found["claim_id"]),
+                           "run": str(found["run_id"]), "body": json.dumps(wanted),
+                           "as_shown": f"{found['claim_id']}:{found['lifecycle']}"}  # fmt: skip
+                to = f"challenge claim {found['claim_id']} of {project_id}"
+                basis = f"ingest:challenge:{found['claim_id']}:{found['lifecycle']}"
+            else:
+                async with relay.pool.connection() as connection:
+                    row = await challenges.row_of(connection, project_id, wanted["challenge"])
+                if row["state"] != challenges.OPEN:
+                    raise CannotDecide(f"challenge {wanted['challenge']} is {row['state']}")
+                held = challenges.as_shown(row)
+                effect = {
+                    "uphold": "UPHOLD it: the claim is rejected, and earns nothing. The next "
+                    "refresh of its component gives it to be replaced",
+                    "dismiss": "dismiss it: the claim stands as it did; the challenge is kept",
+                    "acknowledge": "acknowledge it: the claim stands, and the disagreement is "
+                    "kept beside it",
+                }[wanted["kind"]]
+                shown = (
+                    f"In {project_id}, you are about to {effect}.\n\n"
+                    f"Challenge {row['challenge_id']} (revision {row['revision']}) of claim "
+                    f"{row['claim_id']}: {visible(row['reason'])}\n"
+                    + (f"\nYou say: {visible(wanted['text'])}\n" if wanted.get("text") else "")
+                    + f"\n{challenges.NOT_EVIDENCE}\n"
+                )
+                action = "ingest_challenge_resolve"
+                payload = {"asked": asked or "", "challenge": str(row["challenge_id"]),
+                           "kind": wanted["kind"], "text": wanted.get("text") or "(none)",
+                           "as_shown": held}  # fmt: skip
+                to = f"{wanted['kind']} challenge {row['challenge_id']} of {project_id}"
+                basis = f"ingest:challenge-resolve:{held}"
         elif doing in ("verify-allow", "verify-disallow") and len(typed) == (
             5 if doing == "verify-allow" else 2
         ):
@@ -765,9 +841,14 @@ async def _on_ingest(relay: Relay, project_id: str, asked: str | None) -> Decisi
         raise CannotDecide(str(refused)) from None
 
     async def carry_out(request_id: str) -> Receipt:
-        return await relay.features.ingest(
+        receipt: Receipt = await relay.features.ingest(
             project_id, HumanAction(PRODUCT_OWNER, request_id, "ingest", action, payload)
         )
+        if action == "ingest_challenge" and receipt.disposition == "effective":
+            # Recorded first, with its receipt; then, where a counterpart was named, put
+            # to it. That fails apart from the challenge, which stays open (I-9, C-6).
+            await _investigate_after(relay, project_id, request_id)
+        return receipt
 
     return Decision("ingest", shown, f"{project_id}:ingest:{asked}", basis, carry_out, "ingest", to)
 
@@ -857,6 +938,30 @@ async def _on_logs(relay: Relay, project_id: str, asked: str | None) -> Decision
         "logs", shown, f"{project_id}:logs:{asked}", f"logs:{shown_as}", carry_out, "logs",
         f"turn the log tail {'on' if turning_on else 'off'} in {project_id}",
     )  # fmt: skip
+
+
+async def _investigate_after(relay: Relay, project_id: str, request_id: str) -> None:
+    from relay.cli.ingesting import _reviewers
+    from relay.ingest import challenges
+
+    async with relay.pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT challenge_id, provider FROM ingest_challenges WHERE project_id = %s "
+                "AND request_id = %s",
+                (project_id, request_id),
+            )
+        ).fetchone()
+    if row is None or row["provider"] is None:
+        return
+    providers = await _reviewers(relay.pool, relay.streams.client, project_id)
+    requires = bool(providers.pop("requires", False))
+    done = await challenges.investigate(
+        relay.pool, providers, project=project_id, challenge=str(row["challenge_id"]),
+        installation_requires=requires,
+    )  # fmt: skip
+    print(f"investigation: {done['investigation']['state']}"
+          + (f" ({done['investigation']['why']})" if done["investigation"].get("why") else ""))  # fmt: skip
 
 
 def _minutes(typed: str) -> int | None:
