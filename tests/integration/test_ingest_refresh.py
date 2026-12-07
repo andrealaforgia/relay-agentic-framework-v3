@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from relay.ingest import claims, questions, refresh, runs, theory
+from relay.ingest import claims, inventory, questions, refresh, runs, theory
 from relay.persistence.ledger import read_events
 from tests.ingest_repository import run as git
 from tests.integration.test_ingest import count
@@ -322,7 +322,7 @@ class StandIn:
             raise RuntimeError("the process died after its call was applied")
         return {"state": self.state, "call": str(call)}
 
-    async def review(self, run: str, claims_chosen: list[str]) -> dict[str, Any]:
+    async def review(self, run: str, claims_chosen: list[str], created: Any) -> dict[str, Any]:
         self.reviews.append(claims_chosen)
         return {"skipped": True, "why": "no counterpart in a test"}
 
@@ -406,14 +406,16 @@ async def test_partial_knowledge_is_published_only_when_asked(handing: Handing, 
 
 
 async def test_an_empty_scope_plans_no_call(handing: Handing, shop: Path) -> None:
-    """I-8-R1.7, I-8-R3.7: a change that touches no claim and no component of one."""
+    """I-8-R1.7, I-8-R3.7, I-8-B1.4: a change that touches no claim and no component of
+    one. The scope is recorded when the refresh is pinned, and a later walk's own is not
+    what plans it."""
     await understood(handing)
     await accepted_after(handing)
     (shop / "web" / "app.ts").write_text("export const app = 1;\n// a comment\n")
     commit(shop)
-    run = (await refreshed(handing, shop))["run"]
+    run = (await refreshed(handing, shop, scope=("billing",)))["run"]
     bounded = StandIn(handing.database)
-    walked = await refresh_flow.advance(handing.database, run, bounded, bound=("billing",))
+    walked = await refresh_flow.advance(handing.database, run, bounded, bound=("web",))
     assert walked["state"] == "published" and bounded.calls == []
 
 
@@ -467,7 +469,10 @@ async def test_a_refresh_through_the_command_stops_for_what_only_a_person_can_gi
         ["ingest", "refresh", "--resume", run, "--publish-partial"], shell, root
     )
     assert partial.code == 0, partial.printed
-    assert "published: accepted, version 2" in partial.printed
+    # As `relay ingest publish` says it: the version accepted now, and the checkout's
+    # files written at it, with exit 0 (I-8-B1.7).
+    assert "published: theory version 2 is accepted" in partial.printed
+    assert ".relay/knowledge/theory.json: at this version" in partial.printed
     # History, newest first: what each version refreshed, and which is accepted now.
     told = with_no_terminal(["ingest", "history"], shell, root)
     assert told.code == 0 and "* version 2 (accepted)" in told.printed
@@ -500,6 +505,8 @@ async def test_a_displaced_refresh_is_reconciled_from_the_version_accepted_now(
     assert (await theory.publish(handing.database, "shop", other))["version"] == 2
     stopped = await refresh_flow.advance(handing.database, displaced, StandIn(handing.database))
     assert stopped["theory"]["state"] == "baseline_displaced"
+    # Said as it came out: not published (I-8-B1.7).
+    assert stopped["state"] == "baseline_displaced"
     with pytest.raises(runs.Refused, match="is not a refresh run"):
         await refresh.reconcile(handing.database, other, runs.Asked(shop))
     made = await refresh.reconcile(handing.database, displaced, runs.Asked(shop))
@@ -928,6 +935,13 @@ async def test_where_a_component_was_verified_is_shown_and_earns_nothing(
     assert billing["verified_at"]["executions"] and billing["verified_at"]["earns"].startswith(
         "nothing at this snapshot"
     )
+    # And through the next refresh: still where it was last verified (I-8-B1.12).
+    (shop / "web" / "app.ts").write_text("export const app = 10;\n")
+    commit(shop)
+    later = (await refreshed(handing, shop))["run"]
+    assert (await theory.publish(handing.database, "shop", later))["state"] == "accepted"
+    billing = of((await accepted(handing))["content"], "billing")  # type: ignore[index]
+    assert billing["verified_at"]["snapshot"]["commit"] == handing.commit
 
 
 async def test_a_resolution_rests_on_claims_its_reply_recorded(
@@ -966,3 +980,288 @@ async def test_a_resolution_rests_on_claims_its_reply_recorded(
         }  # fmt: skip
     assert reasons["b:outcome:1"] == "it rests on no claim of this reply that was recorded"
     assert reasons["elsewhere:outcome:1"] == "it is not one of the parts this call was given"
+
+
+# What Astra's first review of slice I-8 as built found (I-8-B1).
+
+
+async def test_two_proposals_with_the_same_key_are_carried_each_in_its_own(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B1.1: a key is its proposal's own; the carry keeps the grouping."""
+    await handing.hand_in([handing.claim("c1", CODE, [1, 1], scope="billing")], [])
+    await handing.hand_in(
+        [handing.claim("c1", TEST, [1, 1], scope="billing", statement="Another.")], []
+    )
+    await accepted_after(handing)
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")
+    commit(shop)
+    done = await refreshed(handing, shop)
+    carried = [
+        each
+        for each in claims.shown(await claims.read(handing.database, done["run"]))
+        if each["key"] == "c1"
+    ]
+    assert len(carried) == 2 and len({each["proposal"] for each in carried}) == 2
+
+
+def test_a_line_is_compared_with_its_own_bytes() -> None:
+    """I-8-B1.2: I-2's lines, a newline ending each; a carriage return is part of one."""
+    assert refresh.span(b"a\rb\nc\n", b"a\rX\nc\n", [1, 1]) is None
+    assert refresh.span(b"a\r\nc\n", b"a\nc\n", [1, 1]) is None
+    assert refresh.span(b"a\nc\n", b"x\na\nc\n", [1, 2]) == [2, 3]
+
+
+async def test_a_path_a_limit_left_out_is_not_deleted(handing: Handing, shop: Path) -> None:
+    """I-8-B1.3: what the new run did not list is of unknown impact, never deleted."""
+    by_key = await understood(handing)
+    await accepted_after(handing)
+    done = await refresh.start(handing.database, runs.Asked(shop, limits=inventory.Limits(files=1)))
+    assert done["changed"][WEB] == "not listed"
+    assert by_key["app"] in done["unknown"] and by_key["app"] not in done["stale"]
+    [app] = [
+        each
+        for each in claims.shown(await claims.read(handing.database, done["run"]))
+        if each["key"] == "app"
+    ]
+    assert app["lifecycle"] == "current" and app["citations"][0]["stale"] == refresh.NOT_LISTED
+
+
+async def test_full_and_a_nested_scope_are_planned_as_asked(handing: Handing, shop: Path) -> None:
+    """I-8-B1.4: `--full` reanalyses an unchanged project; a bound inside a component is
+    what of it is reanalysed."""
+    await understood(handing)
+    await accepted_after(handing)
+
+    async def planned(run: str) -> list[dict[str, Any]]:
+        async with handing.database.connection() as connection, connection.transaction():
+            await refresh_flow.make_plan(connection, await runs.read_in(connection, run))
+            return await refresh_flow.operations_of(connection, uuid.UUID(run))
+
+    whole = await planned((await refreshed(handing, shop, full=True))["run"])
+    assert whole[0]["kind"] == "reanalyse" and "billing" in whole[0]["target"]["scopes"]
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    nested = await planned((await refreshed(handing, shop, scope=("billing/tests",)))["run"])
+    assert nested[0]["target"]["scopes"] == ["billing/tests"]
+
+
+async def test_a_rename_to_a_sensitive_name_is_not_named_to_the_interpreter(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B1.5: both ends of a rename are checked; what cannot be named is counted."""
+    from relay.application import conversations
+    from relay.ingest import approvals, understanding
+
+    await understood(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
+    await accepted_after(handing)
+    git(shop, "mv", TEST, "billing/tests/credentials_test.py")
+    commit(shop)
+    talk = await conversations.open_conversation(handing.database, "shop")
+    await conversations.begin_turn(handing.database, talk, "What changed?", "m")
+    page = await understanding.supply(handing.database, "shop", talk, secrets=())
+    since = page["since_accepted"]
+    assert TEST not in since["changed"] and since["changed_not_named"] >= 1
+    assert "credentials_test" not in json.dumps(page)
+
+
+async def discovered_then_refreshed(handing: Handing, shop: Path, means: calls.Means) -> str:
+    """A baseline whose claim and part a call made, so that their words may be given;
+    then its test file changed, and a refresh of it, approved."""
+    await standing.allowed(handing.database, handing.identity)
+    first = await calls.discover(
+        handing.database,
+        standing.StandIn(answering([cited("adds", TEST)], [behaviour("vat", [part("VAT is added.", "adds")])])),
+        means, project="shop", run=handing.identity,
+    )  # fmt: skip
+    assert first["state"] == "applied", first
+    await accepted_after(handing)
+    (shop / "billing" / "tests" / "test_vat.py").write_text("def test_vat_is_added():\n    pass\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    await standing.allowed(handing.database, run)
+    return run
+
+
+async def test_a_targets_words_are_redacted_and_a_part_is_given_once(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-8-B1.6, I-8-B1.9: what is known to be secret is masked in a part's words; a
+    target given to an applied call is not given again."""
+    run = await discovered_then_refreshed(handing, shop, means)
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        made = await resolutions.targets_for(
+            connection, found, ("billing",), "claude", ("is added",)
+        )
+        [target] = made["given"]
+        assert "is added" not in target["words"] and "redacted" in target["words"]
+        await connection.execute(
+            "INSERT INTO ingest_calls (call_id, run_id, project_id, stage, role, state, scopes, "
+            "provider, model, definition, approval_revision, boundary_pass, boundary_digest, "
+            "remote_policy, briefing_digest, package_digest, package_bytes, gives_up_at, ended_at, "
+            "targets) VALUES (%s, %s, 'shop', 'behaviour', 'r', 'applied', '[]', 'claude', 'm', '{}', "
+            "1, %s, 'd', 'p', 'b', 'k', 0, clock_timestamp(), clock_timestamp(), %s)",
+            (uuid.uuid7(), uuid.UUID(run), uuid.uuid7(), json.dumps(made)),
+        )  # fmt: skip
+        again = await resolutions.targets_for(connection, found, ("billing",), "claude", ())
+    assert again["given"] == [] and again["deferred"] == []
+
+
+async def test_a_stage_ends_with_its_last_call_or_not_at_all(
+    handing: Handing, shop: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-8-B1.9: a crash while a stage ends leaves the operation undone, and a resumer
+    ends it."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    ending = resolutions.end_stage
+
+    async def lost(*_: Any) -> Any:
+        raise RuntimeError("lost while the stage ended")
+
+    monkeypatch.setattr(resolutions, "end_stage", lost)
+    with pytest.raises(RuntimeError):
+        await refresh_flow.advance(handing.database, run, StandIn(handing.database))
+    async with handing.database.connection() as connection:
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert first["state"] == "planned" and first["call_id"] is not None
+    monkeypatch.setattr(resolutions, "end_stage", ending)
+    resumer = StandIn(handing.database)
+    walked = await refresh_flow.advance(handing.database, run, resumer)
+    assert walked["state"] == "published" and resumer.calls[0][0] == "behaviour"
+
+
+async def test_a_resolution_needs_a_claim_with_evidence(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-8-B1.10: an uncited claim confirms, revises or retires nothing; and an
+    architecture call is told which claims it may replace."""
+    run = await discovered_then_refreshed(handing, shop, means)
+    found_run = await runs.read(handing.database, run)
+    assert found_run is not None
+    on_new = Handing(handing.database, run, found_run["commit_hash"], handing.content)
+    receipt = await on_new.hand_in([on_new.claim("bare", scope="billing")], [])
+    [bare] = receipt["recorded"]
+    call = {"call_id": uuid.uuid7(), "stage": "behaviour", "scopes": ["billing"],
+            "targets": {"given": [{"target": "b:outcome:1", "behaviour": "b", "kind": "outcome",
+                                   "position": 1}]}}  # fmt: skip
+    reply = {"claims": [], "resolutions": [
+        {"target": "b:outcome:1", "action": "retire", "rests_on": ["bare"]}]}  # fmt: skip
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, run)
+        assert await resolutions.record(
+            connection, found, call, reply, {"bare": bare["claim"]}
+        ) == {
+            "staged": 0,
+            "rejected": 1,
+        }
+        given = await resolutions.targets_for(
+            connection, found, ("billing",), "claude", (), "architecture"
+        )
+    assert given["given"] == [] and [each["statement"] for each in given["claims"]]
+    assert "`addresses`" in resolutions.claims_section(given["claims"])
+
+
+async def test_reconciliation_is_onto_the_displaced_runs_own_snapshot(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B1.11: what was pinned, path for path, or nothing is recorded."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    displaced = await runs.read(handing.database, (await refreshed(handing, shop))["run"])
+    assert displaced is not None
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")
+    commit(shop)
+    with pytest.raises(runs.Refused, match="is not that snapshot now"):
+        await refresh.start(handing.database, runs.Asked(shop), full=True, expect=displaced)
+
+
+async def test_what_a_refresh_superseded_stays_superseded_through_the_next(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B1.12: A to B to C; a superseded claim is never current again."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    second = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, second)
+        shown = {
+            each["key"]: each
+            for each in claims.shown(await claims._read(connection, uuid.UUID(second)))
+        }
+        await connection.execute(
+            "INSERT INTO ingest_resolutions (resolution_id, run_id, call_id, stage, kind, subject, "
+            "subject_key, action, claims) VALUES (%s, %s, %s, 'architecture', 'claim', %s, %s, "
+            "'replace', %s)",
+            (uuid.uuid7(), uuid.UUID(second), uuid.uuid7(), json.dumps({"claim": shown["rate"]["claim"]}),
+             f"claim:{shown['rate']['claim']}", json.dumps([shown["entry"]["claim"]])),
+        )  # fmt: skip
+        await resolutions.end_stage(connection, found, "architecture")
+    assert (await theory.publish(handing.database, "shop", second))["state"] == "accepted"
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")
+    commit(shop)
+    third = await shown_of(handing, (await refreshed(handing, shop))["run"])
+    assert third["rate"]["lifecycle"] == "stale"
+    assert third["rate"]["impact"]["state"] == "superseded"
+    assert third["rate"]["impact"]["by"] == third["entry"]["claim"]
+
+
+async def test_a_proposal_added_after_publication_is_not_carried(
+    handing: Handing, shop: Path
+) -> None:
+    """I-8-B1.13: what is carried is what the accepted theory shows."""
+    from relay.ingest import verify
+
+    await understood(handing)
+    await accepted_after(handing)
+    async with handing.database.connection() as connection, connection.transaction():
+        found = await runs.read_in(connection, handing.identity)
+        later, _ = await verify.propose_in(
+            connection, found, verify.export_of(found), ["true"], ".", "operator"
+        )
+    (shop / "web" / "app.ts").write_text("export const app = 9;\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    async with handing.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM ingest_verify_proposals WHERE run_id = %s AND carried_from = %s",
+                (uuid.UUID(run), later["proposal_id"]),
+            )
+        ).fetchone()
+    assert row is not None and row["n"] == 0
+
+
+class LostAfterTheReview(Reanalysing):
+    """Makes the review, bound in the transaction that creates it, and is lost before the
+    workflow says so."""
+
+    async def review(self, run: str, claims_chosen: list[str], created: Any) -> dict[str, Any]:
+        async with self.database.connection() as connection, connection.transaction():
+            await created(connection, uuid.uuid7())
+        raise RuntimeError("lost after the review was made")
+
+
+async def test_a_review_is_made_once_whoever_resumes(
+    handing: Handing, shop: Path, means: calls.Means
+) -> None:
+    """I-8-B1.8: bound where it is created, a review is never started again."""
+    run = await discovered_then_refreshed(handing, shop, means)
+    with pytest.raises(RuntimeError):
+        await refresh_flow.advance(
+            handing.database, run, LostAfterTheReview(handing.database, means)
+        )
+    resumer = Reanalysing(handing.database, means)
+    walked = await refresh_flow.advance(handing.database, run, resumer)
+    assert walked["state"] == "published", walked
+    assert resumer.reviews == [] and resumer.calls == []

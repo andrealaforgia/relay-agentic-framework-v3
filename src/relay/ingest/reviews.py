@@ -1406,9 +1406,12 @@ async def start(
     named: list[str], with_: str | None = None, rounds: int = DEFAULT_ROUNDS,
     installation_requires: bool = False, send_authored: bool = False,
     informed_by: str | None = None, by: str = "operator",
+    created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Make a review and its first round. `reviewers` has, for each provider, the means
-    of a review by it, or why it cannot be had before a launch."""
+    of a review by it, or why it cannot be had before a launch. `created` is called with
+    the review's identity in the transaction that creates it and its first attempt: a
+    caller binds it there, so that it is made once (I-8-B1.8)."""
     from relay.ingest import behaviours, claims, runs
 
     found_run = await runs.read(pool, run)
@@ -1464,15 +1467,21 @@ async def start(
     reviewer = reviewers.get(provider, f"no means of a review by {provider} were given")
     if isinstance(reviewer, str):
         raise Refused(f"{provider} cannot review: {reviewer}. Nothing was sent")
+
     # The review as it will be recorded, with its first attempt and not before: a
     # caller lost before that leaves no review, and one refused leaves none (I-6-B3.7).
+    async def creating(connection: Connection) -> None:
+        await record_in(connection, "open", None)
+        if created is not None:
+            await created(connection, review_id)
+
     review = {"review_id": review_id, "run_id": found_run["run_id"], "project_id": project,
               "round_cap": rounds, "requirement": "required" if required else "optional",
               "claims": chosen, "state": "open", "rounds_settled": 0}  # fmt: skip
     made = await _one_attempt(
         pool, reviewer, run=found_run, review=review, round_=1, number=1, chosen=chosen,
         send_authored=send_authored, by=by, decision=decision,
-        creating=lambda connection: record_in(connection, "open", None),
+        creating=creating,
     )  # fmt: skip
     return {**await view_of(pool, run, str(review_id)), "call": made.get("call"),
             "call_state": made["state"], "note": note, "passed_over_for_the_limit": passed_over}  # fmt: skip

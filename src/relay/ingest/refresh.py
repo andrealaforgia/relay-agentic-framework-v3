@@ -9,16 +9,18 @@ model, and nothing here changes the baseline or its theory."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import difflib
 import hashlib
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from relay.ingest import claims, git, inventory, runs, theory, verify
+from relay.ingest import claims, classify, git, inventory, runs, theory, verify
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -27,13 +29,18 @@ from relay.persistence.ledger import append_event
 WIDE = ("manifest", "lockfile", "build", "ci", "configuration")
 # Relations along which doubt travels: a claim resting on another, or narrowing it.
 CARRIES_DOUBT = ("depends_on", "refines")
-DELETED, RETYPED, LINES, FORGOTTEN = (
+DELETED, RETYPED, LINES, FORGOTTEN, NOT_LISTED = (
     "its file was deleted",
     "its file changed type",
     "its lines changed",
     "its bytes at the baseline were forgotten: it cannot be compared",
+    "its file was not listed at the new snapshot: a limit or a gap left it out",
 )
 STALE, UNKNOWN = "stale", "unknown"
+# A citation whose file the new run did not list: not shown to have changed, nor to hold.
+UNLISTED = "unlisted"
+# A line as I-2 counts them: a newline ends one, and its bytes are kept, `\r` with them.
+_LINE = re.compile(rb"[^\n]*\n|[^\n]+$")
 
 
 def component_of(path: str) -> str:
@@ -60,8 +67,10 @@ def span(old: bytes, new: bytes, lines: list[int]) -> list[int] | None:
     the diff maps one for one from the old range, with nothing inserted inside it. None
     where there is no such run (I-8-R1.2)."""
     first, last = lines
-    before = old.decode("utf-8", "surrogateescape").splitlines()
-    after = new.decode("utf-8", "surrogateescape").splitlines()
+    # Lines as I-2 counts them, each with its own bytes: a carriage return, or a change
+    # from CRLF to LF, is a change to that line (I-8-B1.2).
+    before = _LINE.findall(old)
+    after = _LINE.findall(new)
     for tag, i1, i2, j1, _ in difflib.SequenceMatcher(
         None, before, after, autojunk=False
     ).get_opcodes():
@@ -138,6 +147,16 @@ async def compare(
         for path, how in by_git.items()
         if how.startswith("renamed:")
     }
+    git_deleted = {path for path, how in by_git.items() if how == "deleted"}
+    gaps = new.get("gaps") or []
+
+    def unlisted(path: str) -> bool:
+        """Absent from the new inventory without being shown deleted: Git does not say
+        it was, and the new run left something unlisted (a limit stops at a path and
+        leaves out every path after it, in whichever directory), so its absence says
+        nothing of the file (I-8-B1.3)."""
+        return path not in git_deleted and bool(gaps)
+
     changed: dict[str, str] = {}
     for path in set(old_rows) | set(new_rows):
         if path == inventory.OURS or path.startswith(inventory.OURS + "/"):
@@ -145,6 +164,8 @@ async def compare(
         was, now = old_rows.get(path), new_rows.get(path)
         if path in renamed:
             changed[path] = f"renamed to {renamed[path]}"
+        elif now is None and unlisted(path):
+            changed[path] = "not listed"
         elif now is None or now["state"] == "absent":
             changed[path] = "deleted"
         elif was is None or was["state"] == "absent":
@@ -184,6 +205,9 @@ async def compare(
                 continue
             now = new_rows.get(target)
             why = None
+            if changed.get(path) == "not listed":
+                outcomes.append({**cited, "outcome": UNLISTED, "why": NOT_LISTED})
+                continue
             if changed.get(path) == "deleted" and path not in renamed:
                 why = DELETED
             elif changed.get(path) == "changed type":
@@ -230,8 +254,18 @@ async def compare(
         verdict: dict[str, Any] = (
             {"state": STALE, "causes": causes} if causes else {"state": "current", "causes": []}
         )
+        if claim.get("lifecycle") == STALE:
+            # Stale at the baseline, superseded or not: it stays as it was recorded, and
+            # never becomes current again by being carried (I-8-B1.12).
+            kept = claim.get("impact") or {}
+            verdict = {"state": STALE, "causes": sorted({*kept.get("causes", []), *causes})
+                       or ["stale at the baseline"], "kept": kept}  # fmt: skip
         if verdict["state"] == "current":
             doubts = list((outstanding.get(claim["claim"]) or {}).get("causes", []))
+            doubts += [
+                f"{each['path']}: {each['why']}" for each in outcomes
+                if each["outcome"] == UNLISTED and each["relationship"] in ("supports", "contradicts")
+            ]  # fmt: skip
             home = scope_component(claim["scope"], root_files)
             if wide_everywhere or home in wide:
                 doubts.append(
@@ -268,7 +302,11 @@ async def compare(
                     if rank[behind["state"]] > rank[here["state"]]
                     else here["state"]
                 )
-                verdicts[source] = {"state": state, "causes": sorted({*here["causes"], cause})}
+                verdicts[source] = {
+                    **here,
+                    "state": state,
+                    "causes": sorted({*here["causes"], cause}),
+                }
                 spreading = True
 
     affected = sorted(
@@ -360,41 +398,83 @@ async def carry(
     I-8-R1.5, I-8-R2.1, I-8-R2.2, I-8-R2.5). What it carried."""
     content, base = inputs["content"], inputs["base"]
     run = new["run_id"]
-    proposal = uuid.uuid7()
     stale = {claim for claim, verdict in compared["claims"].items() if verdict["state"] == STALE}
     unknown = {
         claim for claim, verdict in compared["claims"].items() if verdict["state"] == UNKNOWN
     }
     receipt = {"schema": "relay.ingest.carried/1", "from_theory": str(inputs["theory"]),
                "claims": len(content["claims"]), "stale": len(stale), "unknown": len(unknown)}  # fmt: skip
-    await connection.execute(
-        "INSERT INTO ingest_proposals (proposal_id, run_id, digest, handed_in_by, revision, receipt) "
-        "VALUES (%s, %s, %s, %s, 1, %s)",
-        (proposal, run, f"carried:{inputs['theory']}", by, Jsonb(receipt)),
-    )
+    # One carried proposal for each proposal the baseline's records came from: a key is
+    # its proposal's own, and two proposals may each have a `c1` (I-8-B1.1).
+    sources: dict[str, Any] = {}
+    for table, column, ids in (
+        ("ingest_claims", "claim_id", [c["claim"] for c in content["claims"]]),
+        ("ingest_behaviours", "behaviour_id", [b["behaviour"] for b in content["behaviours"]]),
+    ):
+        if ids:
+            for each in await (
+                await connection.execute(
+                    f"SELECT {column} AS id, proposal_id FROM {table} WHERE {column}::text = ANY(%s)",
+                    (ids,),
+                )
+            ).fetchall():
+                sources[str(each["id"])] = each["proposal_id"]
+    proposals: dict[Any, uuid.UUID] = {}
+
+    async def proposal_for(record: str) -> uuid.UUID:
+        source = sources.get(record)
+        if source not in proposals:
+            proposals[source] = uuid.uuid7()
+            await connection.execute(
+                "INSERT INTO ingest_proposals (proposal_id, run_id, digest, handed_in_by, revision, "
+                "receipt) VALUES (%s, %s, %s, %s, 1, %s)",
+                (proposals[source], run, f"carried:{inputs['theory']}:{source}", by,
+                 Jsonb({**receipt, "proposal_carried": None if source is None else str(source)})),
+            )  # fmt: skip
+        return proposals[source]
+
     claim_ids = {claim["claim"]: uuid.uuid7() for claim in content["claims"]}
+    behaviour_ids = {each["behaviour"]: uuid.uuid7() for each in content["behaviours"]}
+    renamed = {**{old: str(new_id) for old, new_id in claim_ids.items()},
+               **{old: str(new_id) for old, new_id in behaviour_ids.items()}}  # fmt: skip
+
+    def remapped(value: Any) -> Any:
+        said = json.dumps(value, default=str)
+        for old, fresh in renamed.items():
+            said = said.replace(old, fresh)
+        return json.loads(said)
+
+    outstanding = inputs["outstanding"]
     now = await (await connection.execute("SELECT clock_timestamp() AS at")).fetchone()
     assert now is not None
     for position, claim in enumerate(content["claims"]):
         verdict = compared["claims"][claim["claim"]]
         origin = inputs["origins"].get(claim["claim"])
+        if "kept" in verdict:
+            # As it was recorded: a superseded claim keeps what superseded it, and when.
+            impact = remapped({**verdict["kept"], "causes": verdict["causes"]})
+            impact.setdefault("since", {"run": str(base["run_id"]), "commit": base["commit_hash"]})
+        elif verdict["state"] == "current":
+            impact = None
+        else:
+            before = outstanding.get(claim["claim"]) or {}
+            # Doubt that was there before keeps the snapshot it began at (I-8-B1.12).
+            impact = {"state": verdict["state"], "causes": verdict["causes"],
+                      "since": before.get("since") if before.get("state") == verdict["state"]
+                      and before.get("since") else {"run": str(base["run_id"]), "commit": base["commit_hash"]}}  # fmt: skip
         await connection.execute(
             "INSERT INTO ingest_claims (claim_id, run_id, proposal_id, position, key, kind, statement, "
             "scope, basis, asserted_status, asserted_by, confidence, confidence_rationale, lifecycle, "
             "carried_from, origin_call, impact) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
             "%s, %s, %s, %s, %s)",
-            (claim_ids[claim["claim"]], run, proposal, position, claim["key"], claim["kind"],
+            (claim_ids[claim["claim"]], run, await proposal_for(claim["claim"]), position, claim["key"], claim["kind"],
              claim["statement"], claim["scope"], claim["basis"], claim["asserted_status"],
              claim["asserted_by"], claim["confidence"], claim["confidence_rationale"],
              STALE if verdict["state"] == STALE else "current", uuid.UUID(claim["claim"]),
-             origin,
-             None if verdict["state"] == "current" else Jsonb({
-                 "state": verdict["state"], "causes": verdict["causes"],
-                 "since": {"run": str(base["run_id"]), "commit": base["commit_hash"]},
-             })),
+             origin, None if impact is None else Jsonb(impact)),
         )  # fmt: skip
         for cited in compared["citations"][claim["claim"]]:
-            history = cited["outcome"] == STALE
+            history = cited["outcome"] != "carried"
             evidence = uuid.uuid7()
             lines = cited["lines"]
             # A stale citation stays of the snapshot where its bytes were last checked.
@@ -425,27 +505,29 @@ async def carry(
                     "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                     (claim_ids[claim["claim"]], claim_ids[relation["claim"]], relation["type"]),
                 )
-    behaviour_ids = {each["behaviour"]: uuid.uuid7() for each in content["behaviours"]}
     for position, behaviour in enumerate(content["behaviours"]):
         await connection.execute(
             "INSERT INTO ingest_behaviours (behaviour_id, run_id, proposal_id, position, key, "
             "capability, component, carried_from, origin_call) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (behaviour_ids[behaviour["behaviour"]], run, proposal, position, behaviour["key"],
+            (behaviour_ids[behaviour["behaviour"]], run, await proposal_for(behaviour["behaviour"]),
+             position, behaviour["key"],
              behaviour["capability"], behaviour["component"], uuid.UUID(behaviour["behaviour"]),
              None if behaviour["call"] is None else uuid.UUID(behaviour["call"])),
         )  # fmt: skip
         for part in behaviour["parts"]:
+            # What an earlier refresh's reanalysis made of it stays with it, of the snapshot
+            # it was made at, through every later carry (I-8-B1.12).
+            changed_by = part.get("resolution")
+            if changed_by is not None and "at" not in changed_by:
+                changed_by = {**changed_by, "at": {"run": content["run"],
+                                                   "commit": content["snapshot"]["commit"]}}  # fmt: skip
             await connection.execute(
-                "INSERT INTO ingest_behaviour_parts (behaviour_id, kind, position, text) "
-                "VALUES (%s, %s, %s, %s)",
+                "INSERT INTO ingest_behaviour_parts (behaviour_id, kind, position, text, resolution) "
+                "VALUES (%s, %s, %s, %s, %s)",
                 # Stored from nought; a theory shows them from one.
-                (
-                    behaviour_ids[behaviour["behaviour"]],
-                    part["kind"],
-                    part["position"] - 1,
-                    part["text"],
-                ),
-            )
+                (behaviour_ids[behaviour["behaviour"]], part["kind"], part["position"] - 1,
+                 part["text"], None if changed_by is None else Jsonb(changed_by)),
+            )  # fmt: skip
             for under in part["claims"]:
                 await connection.execute(
                     "INSERT INTO ingest_behaviour_part_claims (behaviour_id, kind, position, claim_id) "
@@ -453,15 +535,6 @@ async def carry(
                     (behaviour_ids[behaviour["behaviour"]], part["kind"], part["position"] - 1,
                      claim_ids[under["claim"]]),
                 )  # fmt: skip
-    renamed = {**{old: str(new_id) for old, new_id in claim_ids.items()},
-               **{old: str(new_id) for old, new_id in behaviour_ids.items()}}  # fmt: skip
-
-    def remapped(value: Any) -> Any:
-        said = json.dumps(value)
-        for old, fresh in renamed.items():
-            said = said.replace(old, fresh)
-        return json.loads(said)
-
     doubtful = stale | unknown
     reopened = 0
     for question in content["questions"]:
@@ -522,25 +595,36 @@ async def carry(
                  Jsonb(remapped(earlier["affected"])), earlier["decided_by"], earlier["decided_at"],
                  earlier["accepts_limitation"], earlier["decision_id"]),
             )  # fmt: skip
-    commands = await _carry_commands(connection, new, base, by)
-    await claims._revise(connection, run, 1, "refresh", proposal, now["at"])
+    commands = await _carry_commands(connection, new, base, content, by)
+    await claims._revise(
+        connection, run, 1, "refresh", next(iter(proposals.values()), None), now["at"]
+    )
     return {"claims": len(claim_ids), "stale": len(stale), "unknown": len(unknown),
             "behaviours": len(behaviour_ids), "questions_reopened": reopened, "commands": commands}  # fmt: skip
 
 
-async def _carry_commands(connection: Connection, new: dict[str, Any], base: dict[str, Any], by: str) -> dict[str, int]:  # fmt: skip
-    """Verification proposals: one a detection rule made is carried only where that rule,
+async def _carry_commands(
+    connection: Connection, new: dict[str, Any], base: dict[str, Any], content: dict[str, Any],
+    by: str,
+) -> dict[str, int]:  # fmt: skip
+    """Verification proposals: those the accepted theory shows, never one added to its run
+    after it was published. One a detection rule made is carried only where that rule,
     run again against the new snapshot's export, makes it again; otherwise it is history,
     no longer detected. A person's is carried, its availability not known until it is
-    run (I-8-R2.5). Grants and executions are never carried (D-37)."""
-    proposals = await (
-        await connection.execute(
-            "SELECT * FROM ingest_verify_proposals WHERE run_id = %s ORDER BY proposed_at",
-            (base["run_id"],),
-        )
-    ).fetchall()
-    if not proposals:
-        return {"carried": 0, "no_longer_detected": 0}
+    run (I-8-R2.5). What the rules detect at the new snapshot that the theory did not have
+    is proposed as new (I-8-B1.13). Grants and executions are never carried (D-37)."""
+    shown = [each["command"] for each in content.get("verification") or []]
+    proposals = (
+        await (
+            await connection.execute(
+                "SELECT * FROM ingest_verify_proposals WHERE run_id = %s AND proposal_id::text = ANY(%s) "
+                "ORDER BY proposed_at",
+                (base["run_id"], shown),
+            )
+        ).fetchall()
+        if shown
+        else []
+    )
     export = verify.export_of(new)
     detected, _ = verify.detect(new, export)
     found = {(each["rule"], json.dumps(each["argv"]), each["directory"]): each for each in detected}
@@ -562,15 +646,38 @@ async def _carry_commands(connection: Connection, new: dict[str, Any], base: dic
         )  # fmt: skip
         carried += no_longer is None
         gone += no_longer is not None
-    return {"carried": carried, "no_longer_detected": gone}
+    # New: what the rules detect at the new snapshot and did not at the baseline's. One the
+    # baseline could have had and was never asked for stays the operator's to ask for.
+    try:
+        before, _ = verify.detect(base, verify.export_of(base))
+    except Refused:
+        before = []
+    known = {(each["rule"], json.dumps(each["argv"]), each["directory"]) for each in before}
+    added = 0
+    for each in detected:
+        if (each["rule"], json.dumps(each["argv"]), each["directory"]) in known:
+            continue
+        try:
+            _, fresh = await verify.propose_in(
+                connection, new, export, each["argv"], each["directory"], by, origin="rule",
+                rule=each["rule"], needs=each["needs"], cited=each["cited"],
+            )  # fmt: skip
+        except Refused:
+            continue
+        added += fresh
+    return {"carried": carried, "no_longer_detected": gone, "detected_anew": added}
 
 
 async def start(
     pool: Pool, asked: runs.Asked, *, since: str | None = None, dry_run: bool = False,
     full: bool = False, environ_project: str | None = None, by: str = "relay: refresh",
+    scope: tuple[str, ...] = (), expect: dict[str, Any] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """`relay ingest refresh`, step 1: pin the baseline, make the new run of the checkout,
-    compare, and carry; or with `dry_run`, say all of it and record nothing."""
+    compare, and carry; or with `dry_run`, say all of it and record nothing. `--full` and
+    the scope bounding reanalysis are recorded with the run, and its plan is made from
+    them (I-8-B1.4). With `expect`, the snapshot pinned must be that run's, path for path,
+    or nothing is recorded (I-8-B1.11)."""
     source = await runs.source_of(pool, asked, environ_project)
     async with pool.connection() as connection:
         accepted = await baseline_of(connection, source.project, since)
@@ -582,6 +689,13 @@ async def start(
     except git.GitFailed as failed:
         raise Refused(f"Git could not be asked about {source.root}: {failed}") from None
     target = {each.path: (each.version, each.content) for each in taken.rows}
+    if expect is not None and (
+        head.commit != expect["commit_hash"] or target != snapshot_of(expect)
+    ):
+        raise Refused(
+            f"reconciling is onto the snapshot of run {expect['run_id']}, and the checkout is not "
+            f"that snapshot now: check out {expect['commit_hash'][:12]}, as it was, first"
+        )
     if not full and head.commit == base["commit_hash"] and target == snapshot_of(base):
         raise Refused(
             f"nothing changed since theory version {accepted['version']}: the snapshot is the same. "
@@ -599,9 +713,14 @@ async def start(
     run = await runs.record(pool, asked, source, head, taken)
     async with pool.connection() as connection, connection.transaction():
         await connection.execute(
-            "UPDATE ingestion_runs SET refreshes = %s, refreshes_identity = %s, refresh_state = 'pinned' "
-            "WHERE run_id = %s",
-            (accepted["theory_id"], accepted["input_identity"], uuid.UUID(run)),
+            "UPDATE ingestion_runs SET refreshes = %s, refreshes_identity = %s, refresh_state = 'pinned', "
+            "refresh_asked = %s WHERE run_id = %s",
+            (
+                accepted["theory_id"],
+                accepted["input_identity"],
+                Jsonb({"full": full, "scope": list(scope)}),
+                uuid.UUID(run),
+            ),
         )
     await runs.publish(pool, run, source.root, source.identity)
     return await finish_carry(pool, run, by=by)
@@ -702,14 +821,19 @@ async def reconcile(
         )
     if published is None or (published["outcome"] or {}).get("state") != "baseline_displaced":
         raise Refused(f"refresh run {displaced} has not been refused as displaced: resume it first")
-    source = await runs.source_of(pool, asked, environ_project)
-    head, _ = await asyncio.to_thread(runs.pin, asked, source)
-    if head.commit != found["commit_hash"]:
-        raise Refused(
-            f"reconciling is onto the same snapshot: check out {found['commit_hash'][:12]} first"
-        )
-    same = accepted["content"]["snapshot"]["commit"] == head.commit
-    done = await start(pool, asked, full=same, environ_project=environ_project, by=by)
+    # As the displaced run was pinned: its uncommitted files or not, its limits and its
+    # sensitive-file rules; and onto its snapshot, path for path (I-8-B1.11).
+    configuration = found["configuration"]
+    asked = dataclasses.replace(
+        asked, scopes=tuple(configuration["scopes"]), include_dirty=configuration["include_dirty"],
+        limits=inventory.Limits(**configuration["limits"]), sensitive=tuple(configuration["sensitive"]),
+    )  # fmt: skip
+    same = accepted["content"]["snapshot"]["commit"] == found["commit_hash"]
+    earlier = found.get("refresh_asked") or {}
+    done = await start(
+        pool, asked, full=same or bool(earlier.get("full")), environ_project=environ_project, by=by,
+        scope=tuple(earlier.get("scope") or ()), expect=found,
+    )  # fmt: skip
     async with pool.connection() as connection:
         await connection.execute(
             "UPDATE ingestion_runs SET reconciles = %s WHERE run_id = %s",
@@ -740,26 +864,44 @@ async def live(
         return {**said, "state": "current", "changed": {}, "stale": [], "unknown": []}
     root = Path(base["root"])
     try:
-        listed = await asyncio.to_thread(git._run, root, "ls-tree", "-r", "-z", "--full-tree", head)
+        listed = await asyncio.to_thread(
+            git._run, root, "ls-tree", "-r", "-z", "-l", "--full-tree", head
+        )
     except git.GitFailed:
         return {
             **said,
             "state": "unknown",
             "why": f"the objects of {head[:12]} are not available here",
         }
-    kinds = {each["path"]: each for each in base["rows"]}
+    # The head's own sensitive-file rules, with those the snapshot was taken under: a
+    # path that is sensitive at the head is not read, cited or named (I-8-B1.5).
+    try:
+        written = await asyncio.to_thread(git._run, root, "show", f"{head}:{inventory.RULES}")
+        added = tuple(
+            line.strip() for line in written.decode("utf-8", "replace").splitlines()
+            if line.strip() and not line.startswith("#")
+        )  # fmt: skip
+    except git.GitFailed:
+        added = ()
+    sensitive = (*base["configuration"]["sensitive"], *added)
     rows = []
+    restricted: list[str] = []
     for entry in listed.decode("utf-8", "surrogateescape").split("\0"):
         if not entry:
             continue
         meta, _, path = entry.partition("\t")
-        _, kind, oid = meta.split()
-        before = kinds.get(path, {})
+        mode, kind, oid, size = meta.split()
+        by_path = classify.of_path(path)
+        hidden = inventory.is_sensitive(path, sensitive)
+        if hidden:
+            restricted.append(path)
         rows.append({
             "path": path, "version": inventory.COMMIT, "content": f"git:{oid}",
-            "state": "classified" if kind == "blob" else "metadata only", "reason": None,
-            "kind": before.get("kind") if kind == "blob" else "submodule", "language": None,
-            "decided_by": None, "size": before.get("size"), "link_target": None,
+            "state": "metadata only" if hidden or kind != "blob" or mode == "120000" else "classified",
+            "reason": "it matches the project's sensitive-file rules: not read" if hidden else None,
+            "kind": "submodule" if kind != "blob" else "symlink" if mode == "120000" else by_path.kind,
+            "language": by_path.language, "decided_by": by_path.by,
+            "size": None if size == "-" else int(size), "link_target": None,
         })  # fmt: skip
     observed = {"run_id": None, "root": str(root), "commit_hash": head, "rows": rows, "gaps": [],
                 "configuration": base["configuration"], "forgotten_at": None, "project_id": base["project_id"]}  # fmt: skip
@@ -774,4 +916,6 @@ async def live(
         }
     summary = _summary(compared)
     state = "stale" if summary["stale"] else "unknown" if summary["unknown"] else "current"
-    return {**said, "state": state, **summary}
+    # Which paths are sensitive at the head: for a reader deciding what it may name. Never
+    # shown as they are.
+    return {**said, "state": state, **summary, "restricted_at_head": sorted(restricted)}

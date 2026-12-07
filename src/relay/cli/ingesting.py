@@ -822,7 +822,7 @@ class _CommandDoer:
             scopes=scopes, admitted=admitted,
         )  # fmt: skip
 
-    async def review(self, run: str, claims_chosen: list[str]) -> dict[str, Any]:
+    async def review(self, run: str, claims_chosen: list[str], created: Any) -> dict[str, Any]:
         from relay.ingest import reviews
 
         providers = await _reviewers(self.pool, self.broker, self.project)
@@ -830,7 +830,7 @@ class _CommandDoer:
         try:
             view = await reviews.start(
                 self.pool, providers, project=self.project, run=run, named=claims_chosen,
-                installation_requires=requires,
+                installation_requires=requires, created=created,
             )  # fmt: skip
         except reviews.Blocked as blocked:
             # Required and not to be had: the refresh waits. Optional: it goes on without.
@@ -860,8 +860,10 @@ async def _walk(
     asked: argparse.Namespace, pool: Pool, broker: Any, run: str, ended: Callable[..., int],
     carried: dict[str, Any],
 ) -> int:  # fmt: skip
-    """Walk a carried refresh's plan, and say where it got to: published (0), or stopped
-    for something only a person can give (3)."""
+    """Walk a carried refresh's plan, and say where it got to: published as the version
+    accepted now (0), stopped for something only a person can give (3), or published and
+    not accepted now (8), as `relay ingest publish` says it (I-8-B1.7)."""
+    from relay.application.redaction import known_secrets
     from relay.ingest import refresh_flow
 
     found = await runs.read(pool, run)
@@ -869,20 +871,32 @@ async def _walk(
     walked = await refresh_flow.advance(
         pool, run, _CommandDoer(pool, broker, found["project_id"]), retry=asked.retry,
         publish_partial=asked.publish_partial, bound=tuple(asked.scope),
+        secrets=known_secrets(os.environ),
     )  # fmt: skip
     if not asked.json:
         print(_flow_text(walked))
-    return ended(0 if walked["state"] == "published" else 3, walked["state"], None,
-                 carried=carried, **walked)  # fmt: skip
+    code = 0 if walked["state"] == "published" else 3 if walked["state"] == "stopped" else 8
+    return ended(code, walked["state"], None, carried=carried, **walked)
 
 
 def _flow_text(walked: dict[str, Any]) -> str:
+    if walked["state"] == "stopped":
+        lines = [_line("", f"stopped at operation {walked['operation']}: {walked['why']}")]
+        lines += [_line("  ", each) for each in walked["needs"]]
+        return "\n".join(lines)
+    made = walked.get("theory") or {}
     if walked["state"] == "published":
-        made = walked.get("theory") or {}
-        return _line("", f"published: {made.get('state', 'already')}"
-                         + (f", version {made['version']}" if made.get("version") else ""))  # fmt: skip
-    lines = [_line("", f"stopped at operation {walked['operation']}: {walked['why']}")]
-    lines += [_line("  ", each) for each in walked["needs"]]
+        lines = [_line("", f"published: theory version {made.get('version')} is accepted")]
+    else:
+        now = made.get("accepted_now")
+        lines = [_line("", f"not accepted ({str(made.get('state', walked['state'])).replace('_', ' ')}): "
+                           + "; ".join(made.get("details") or made.get("reasons") or [])
+                           + (f". The version accepted now is {now['version']}" if now else ""))]  # fmt: skip
+    files = walked.get("files") or {}
+    for name, state in (files.get("files") or {}).items():
+        lines.append(_line("  ", f".relay/knowledge/{name}: {state}"))
+    if files.get("note"):
+        lines.append(_line("  ", f".relay/knowledge: {files['note']}"))
     return "\n".join(lines)
 
 
@@ -1849,7 +1863,7 @@ async def run(
                 )  # fmt: skip
                 done = await refresh.start(
                     pool, wanted, since=asked.since, dry_run=asked.dry_run, full=asked.full,
-                    environ_project=os.environ.get("RELAY_PROJECT"),
+                    environ_project=os.environ.get("RELAY_PROJECT"), scope=tuple(asked.scope),
                 )  # fmt: skip
                 if not asked.json:
                     print(_refresh_text(done))

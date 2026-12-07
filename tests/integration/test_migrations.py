@@ -119,6 +119,7 @@ SHIPPED = {
     "0071_ingest_refresh_plan.sql": "3b061d7ee792d4947e2d694c3ac9bc235bf10aa9fc552af5d29b1955dd128f72",
     "0072_ingest_resolutions.sql": "12b9f31d7428597da41ad44508f2ff32f1d21cc81d1a13a083ec05b8df266d78",
     "0073_ingest_observation.sql": "824f1dbd35e89b15b62b326bce1362bc4d8dfe6207abf576839daa5224f49681",
+    "0074_ingest_refresh_as_built.sql": "212039154743daf10d668057df69472f2ae48f22d2b43931f13fa6a0cf7ccf0c",
 }
 
 

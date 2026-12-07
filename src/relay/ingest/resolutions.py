@@ -52,17 +52,49 @@ async def _origins_of(connection: Connection, calls: set[str]) -> list[str]:
     return sorted(seen)
 
 
+def _supported(claim: dict[str, Any] | None) -> bool:
+    """A claim with checked evidence at this snapshot: a citation that supports it and is
+    not stale history (I-8-B1.10)."""
+    return claim is not None and any(
+        each["relationship"] == "supports" and not each["stale"] for each in claim["citations"]
+    )
+
+
 async def targets_for(
     connection: Connection, run: dict[str, Any], scopes: tuple[str, ...], provider: str,
-    secrets: tuple[str, ...],
+    secrets: tuple[str, ...], stage: str = "behaviour",
 ) -> dict[str, Any]:  # fmt: skip
-    """The parts a behaviour call on a refresh run is given to resolve: those in its
-    scope resting on a claim that is stale or of unknown impact, and not yet resolved;
-    each with its words only where everything they rest on may be given to this provider;
-    at most `MOST_TARGETS`, the rest deferred (I-8-R2.4, I-8-R3.1)."""
+    """What a call on a refresh run is given to resolve. The claims in its scope that are
+    stale or of unknown impact, and not superseded or addressed, with their words as
+    they may be given, which a reply may `address` (I-8-B1.10). And, to a behaviour call,
+    the parts in its scope resting on such a claim, not yet resolved and not given to a
+    call of this run that was applied; each with its words, redacted, only where
+    everything they rest on may be given to this provider; at most `MOST_TARGETS`, the
+    rest deferred (I-8-R2.4, I-8-R3.1, I-8-B1.6, I-8-B1.9)."""
     found = await claims._read(connection, run["run_id"])
     shown = claims.shown(found)
     doubtful = {each["claim"] for each in shown if each["lifecycle"] == "stale" or each["impact"]}
+    addressed = {
+        each["subject_key"]
+        for each in await (
+            await connection.execute(
+                "SELECT subject_key FROM ingest_resolutions WHERE run_id = %s AND kind = 'claim' "
+                "AND state IN ('applied', 'staged', 'contested')",
+                (run["run_id"],),
+            )
+        ).fetchall()
+    }
+    given_before = {
+        target["target"]
+        for row in await (
+            await connection.execute(
+                "SELECT targets FROM ingest_calls WHERE run_id = %s AND state = 'applied' "
+                "AND targets IS NOT NULL",
+                (run["run_id"],),
+            )
+        ).fetchall()
+        for target in (row["targets"].get("given") or [])
+    }  # fmt: skip
     resolved = {
         each["subject_key"]
         for each in await (
@@ -75,14 +107,35 @@ async def targets_for(
     }
     rule = await understanding.rule_of(connection, run, secrets, provider)
     origins = {each["claim"]: each for each in shown}
-    candidates, withheld = [], 0
-    for behaviour in behaviours.shown(found, shown):
+    addressable, claims_withheld = [], 0
+    for each in shown:
+        if (
+            each["claim"] not in doubtful
+            or (each["impact"] or {}).get("state") == "superseded"
+            or f"claim:{each['claim']}" in addressed
+            or not _inside(each["scope"], scopes)
+        ):
+            continue
+        given, _ = rule.claim(each)
+        if "withheld" in given:
+            claims_withheld += 1
+            continue
+        addressable.append({"claim": each["claim"], "kind": each["kind"], "scope": each["scope"],
+                            "statement": given["statement"],
+                            "state": "stale" if each["lifecycle"] == "stale" else "of unknown impact"})  # fmt: skip
+    candidates: list[dict[str, Any]] = []
+    withheld = 0
+    for behaviour in behaviours.shown(found, shown) if stage == "behaviour" else []:
         if not _inside(behaviour["component"], scopes):
             continue
         for part in behaviour["parts"]:
             under = [each["claim"] for each in part["claims"]]
             key = target_key(behaviour["behaviour"], part["kind"], part["position"])
-            if key in resolved or not any(each in doubtful for each in under):
+            if (
+                key in resolved
+                or key in given_before
+                or not any(each in doubtful for each in under)
+            ):
                 continue
             # Its words go only where the call that wrote them, and every claim under the
             # part, may be given to this provider now.
@@ -90,7 +143,14 @@ async def targets_for(
                 None if behaviour["call"] is None else uuid.UUID(behaviour["call"]), []
             )
             given_claims = [rule.claim(origins[each])[0] for each in under if each in origins]
-            if isinstance(files, str) or any("withheld" in each for each in given_claims):
+            # Its words as they may be given now: what is known to be secret is masked,
+            # and words that cannot be classified are not given (I-8-B1.6).
+            words = rule.text(part["text"])
+            if (
+                isinstance(files, str)
+                or words is None
+                or any("withheld" in each for each in given_claims)
+            ):
                 withheld += 1
                 continue
             calls = {behaviour["call"]} | {
@@ -99,15 +159,39 @@ async def targets_for(
             }  # fmt: skip
             candidates.append({
                 "target": key, "behaviour": behaviour["behaviour"], "kind": part["kind"],
-                "position": part["position"], "words": part["text"],
-                "digest": hashlib.sha256(part["text"].encode()).hexdigest(),
+                "position": part["position"], "words": words,
+                "digest": hashlib.sha256(words.encode()).hexdigest(),
                 "claims": under, "origins": await _origins_of(connection, {c for c in calls if c}),
             })  # fmt: skip
     return {
         "given": candidates[:MOST_TARGETS],
         "deferred": [each["target"] for each in candidates[MOST_TARGETS:]],
         "withheld": withheld,
+        "claims": addressable[:MOST_TARGETS],
+        "claims_not_given": len(addressable[MOST_TARGETS:]),
+        "claims_withheld": claims_withheld,
     }
+
+
+def claims_section(addressable: list[dict[str, Any]]) -> str:
+    """What a call on a refresh run is told of the claims it may replace (I-8-B1.10)."""
+    if not addressable:
+        return ""
+    lines = [
+        "",
+        (
+            "Relay holds these claims from an earlier analysis of this project, and can no "
+            "longer show that they still hold. Where your files show what holds now, record a "
+            "claim that says it, with evidence, and name the earlier claim's identity in its "
+            "`addresses`. Say nothing of one you cannot tell from the files."
+        ),
+    ]
+    for each in addressable:
+        lines.append(
+            f"- claim `{each['claim']}` ({each['kind']}, {each['scope']}, {each['state']}): "
+            f"{json.dumps(each['statement'])}"
+        )
+    return "\n".join(lines)
 
 
 def briefing_section(targets: list[dict[str, Any]]) -> str:
@@ -171,8 +255,12 @@ async def record(
             "the claim it addresses is not one of this run" if target is None
             else "the claim it addresses is current: there is nothing to resolve"
             if target["lifecycle"] != "stale" and not target["impact"]
+            else "the claim it addresses was already superseded"
+            if (target["impact"] or {}).get("state") == "superseded"
             else "the claim it addresses is outside the call's scope" if not _inside(target["scope"], scopes)
-            else "it was not recorded" if new is None else None
+            else "it was not recorded" if new is None
+            else "it cites no evidence that supports it at this snapshot" if not _supported(shown.get(new))
+            else None
         )  # fmt: skip
         await stage(
             "claim", {"claim": old}, f"claim:{old}", "replace", None, [new] if new else [], why
@@ -181,14 +269,19 @@ async def record(
         key = resolution.get("target", "")
         target = targets.get(key)
         resting = [recorded[k] for k in resolution.get("rests_on", []) if k in recorded]
+        # Only a claim with checked evidence at this snapshot can confirm, revise or
+        # retire a part: an `unknown` claim with nothing cited cannot (I-8-B1.10).
+        evidenced = [each for each in resting if _supported(shown.get(each))]
         action = resolution.get("action")
         why = (
             "it is not one of the parts this call was given" if target is None
             else f"its action is one of {', '.join(ACTIONS)}" if action not in ACTIONS
             else "a revision says what holds now, in `text`" if action == "revise" and not resolution.get("text")
             else "it rests on no claim of this reply that was recorded" if not resting
+            else "no claim it rests on cites evidence that supports it at this snapshot" if not evidenced
             else None
         )  # fmt: skip
+        resting = evidenced or resting
         subject = {} if target is None else {
             "behaviour": target["behaviour"], "kind": target["kind"], "position": target["position"],
         }  # fmt: skip

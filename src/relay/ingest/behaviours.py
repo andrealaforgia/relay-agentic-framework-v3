@@ -374,10 +374,14 @@ def shown(found: dict[str, Any], claims: list[dict[str, Any]]) -> list[dict[str,
             ]  # fmt: skip
             if changed:
                 made["resolution"] = {
+                    "resolution": str(changed[-1]["resolution_id"]),
                     "action": changed[-1]["action"], "call": str(changed[-1]["call_id"]),
                     "before": changed[-1]["before"],
                     "reviewed": "unreviewed: a reviewer judged the claims it rests on, not the change to the part",
                 }  # fmt: skip
+            elif part.get("resolution"):
+                # Made by an earlier refresh, and carried with the snapshot it was made at.
+                made["resolution"] = part["resolution"]
             made["intent"] = _intent(found, str(identity), made, by_claim)
             # From the conflicting pair and the owner's choice: the rule that is meant is
             # one a claim inferred from the code contradicts; or it is no claim the part

@@ -426,13 +426,32 @@ async def supply(
         from relay.ingest import refresh
 
         live = await refresh.live(connection, accepted, observed.get("commit"), observed.get("why"))
-        changed = list((live.get("changed") or {}).items())
-        head["since_accepted"] = {
+        restricted = set(live.get("restricted_at_head") or [])
+
+        def nameable(path: str, how: str) -> bool:
+            # Both ends: the path as the theory's snapshot has it, and where a rename took
+            # it, which must not be sensitive at the head (I-8-B1.5).
+            if not rule.file(path):
+                return False
+            if how.startswith("renamed to "):
+                return how.removeprefix("renamed to ") not in restricted
+            return path not in restricted
+
+        overlay: dict[str, Any] = {
             "observed_head": live["observed_head"], "state": live["state"], "why": live.get("why"),
             "claims_stale": len(live.get("stale", [])), "claims_of_unknown_impact": len(live.get("unknown", [])),
-            "changed": {path: how for path, how in changed if rule.file(path)},
-            "changed_not_named": sum(1 for path, _ in changed if not rule.file(path)),
+            "changed": {}, "changed_not_named": 0, "changed_not_shown_for_size": 0,
         }  # fmt: skip
+        for path, how in sorted((live.get("changed") or {}).items()):
+            if not nameable(path, how):
+                overlay["changed_not_named"] += 1
+            elif _size({**overlay, "changed": {**overlay["changed"], path: how}}) > limit // 4:
+                # The overlay takes at most a quarter of a page: what it cannot name is
+                # counted, and the records have the rest (I-8-B1.5).
+                overlay["changed_not_shown_for_size"] += 1
+            else:
+                overlay["changed"][path] = how
+        head["since_accepted"] = overlay
         every = content["readiness"]["components"]
         named = [each for each in every if rule.component(each["component"])]
         files: list[list[str]] = []

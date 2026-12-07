@@ -198,10 +198,13 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
         for claim in everything:
             if claim["carried_from"] and claim["lifecycle"] == "current":
                 for each in old_standing.get(claim["carried_from"], []):
+                    # Of the snapshot it was given at: a standing already history keeps
+                    # its own, through every refresh (I-8-B1.12).
                     standing.setdefault(claim["claim"], []).append(
                         {
                             **each,
-                            "historical": f"of the baseline, at {before['snapshot']['commit']}",
+                            "historical": each.get("historical")
+                            or f"of the baseline, at {before['snapshot']['commit']}",
                         }
                     )
         # Where each component was last verified: shown, earning nothing here (D-37).
@@ -212,6 +215,10 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
                     "executions": each["baseline"]["executions"],
                     "earns": "nothing at this snapshot: verification is of the commit it ran against",
                 }
+            elif each.get("verified_at"):
+                # Verified before the baseline, and only reported there: still where it
+                # was last verified (I-8-B1.12).
+                verified_before[each["component"]] = each["verified_at"]
     handoff = inputs["handoff"]
     if handoff is not None:
         handoff = {**handoff, "in_time": datetime.fromisoformat(handoff["valid_until"]) >= at
@@ -261,7 +268,9 @@ def built(inputs: dict[str, Any], at: Any) -> dict[str, Any]:
             "questions_with_no_decision": [each["question"] for each in asked if each["decision"] is None],
             "claims_not_reviewed": sorted(
                 each["claim"] for each in everything
-                if not any(about["standing"] == "accepted by a reviewer"
+                # A historical acceptance reviewed what it was given at its own snapshot,
+                # not this one (I-8-B1.12).
+                if not any(about["standing"] == "accepted by a reviewer" and not about.get("historical")
                            for about in standing.get(each["claim"], []))
             ),
             "behaviours_with_no_inferred_outcome": nothing_inferred,

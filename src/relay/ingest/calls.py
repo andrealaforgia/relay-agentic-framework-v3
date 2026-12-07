@@ -946,15 +946,17 @@ async def discover(
             raise Refused(f"the review's request would be larger than {REVIEW_LIMIT} bytes")
     else:
         briefing = briefing_of(found, made, means.stage)
-        if found["refreshes"] is not None and means.stage == BEHAVIOUR:
-            # A refresh asks a behaviour call what became of the parts it could not show
-            # still hold, with their words only where they may be given (I-8-R2.4).
+        if found["refreshes"] is not None:
+            # A refresh tells a call which earlier claims it may replace, and asks a
+            # behaviour call what became of the parts it could not show still hold, with
+            # their words only where they may be given (I-8-R2.4, I-8-B1.10).
             from relay.ingest import resolutions
 
             async with pool.connection() as connection:
                 targets = await resolutions.targets_for(
-                    connection, found, asked, means.provider, means.secrets
+                    connection, found, asked, means.provider, means.secrets, means.stage
                 )
+            briefing += resolutions.claims_section(targets["claims"])
             briefing += resolutions.briefing_section(targets["given"])
         if len(briefing.encode()) > package.BRIEFING:
             raise Refused("the briefing would be larger than Relay sends")

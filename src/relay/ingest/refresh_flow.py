@@ -37,7 +37,7 @@ class Doer(Protocol):
 
     async def reanalyse(self, run: str, stage: str, scopes: tuple[str, ...], admitted: Bind) -> dict[str, Any]: ...  # fmt: skip
 
-    async def review(self, run: str, claims_chosen: list[str]) -> dict[str, Any]: ...
+    async def review(self, run: str, claims_chosen: list[str], created: Bind) -> dict[str, Any]: ...
 
     async def verify(self, run: str, proposal: str, reserved: Bind) -> dict[str, Any]: ...
 
@@ -65,6 +65,11 @@ def reanalysis_scope(
     target commit as seed. `bound` (`--scope`) bounds all of it (I-8-R3.7)."""
     record = run["refresh"]
     compared = record["compared"]
+    # What the refresh was asked for when it was pinned governs, whoever walks it later
+    # (I-8-B1.4).
+    asked = run.get("refresh_asked") or {}
+    if asked:
+        bound = tuple(asked.get("scope") or ())
     affected = set(record["summary"]["affected_components"])
     claims_of = {
         claim: verdict
@@ -86,18 +91,33 @@ def reanalysis_scope(
         others = sorted({*scopes.values()} - affected - set(neighbours))
         explored = random.Random(run["commit_hash"]).sample(others, min(explore, len(others)))
     every = sorted(affected | set(neighbours) | set(explored))
+    if asked.get("full"):
+        # Everything, changed or not (I-8-B1.4).
+        every = sorted(
+            {
+                (each["path"].split("/", 1)[0] if "/" in each["path"] else ".")
+                for each in run["rows"]
+                if each["path"] != ".relay" and not each["path"].startswith(".relay/")
+            }
+        )
     if bound:
-        every = [
-            each
-            for each in every
-            if any(each == b or each.startswith(b + "/") or b == "." for b in bound)
-        ]
+        # The intersection of each component with the bound: a bound inside a component
+        # is what of that component is reanalysed (I-8-B1.4).
+        within: set[str] = set()
+        for each in every:
+            for b in bound:
+                if b == "." or each == b or each.startswith(b + "/"):
+                    within.add(each)
+                elif each != "." and b.startswith(each + "/"):
+                    within.add(b)
+        every = sorted(within)
     return {
         "components": every,
         "affected": sorted(affected),
         "neighbours": neighbours,
         "explored": explored,
         "bounded_by": list(bound),
+        "full": bool(asked.get("full")),
         "not_known": "downstream impact beyond recorded relations is not known"
         if not neighbours
         else None,
@@ -212,11 +232,15 @@ def _binder(operation: uuid.UUID, column: str) -> Bind:
 
 async def _set(pool: Pool, operation: uuid.UUID, state: str, outcome: Any) -> None:
     async with pool.connection() as connection:
-        await connection.execute(
-            "UPDATE ingest_refresh_operations SET state = %s, outcome = %s, updated_at = clock_timestamp() "
-            "WHERE operation_id = %s",
-            (state, Jsonb(json.loads(json.dumps(outcome, default=str))), operation),
-        )
+        await _set_in(connection, operation, state, outcome)
+
+
+async def _set_in(connection: Connection, operation: uuid.UUID, state: str, outcome: Any) -> None:
+    await connection.execute(
+        "UPDATE ingest_refresh_operations SET state = %s, outcome = %s, updated_at = clock_timestamp() "
+        "WHERE operation_id = %s",
+        (state, Jsonb(json.loads(json.dumps(outcome, default=str))), operation),
+    )
 
 
 async def _settled_call(pool: Pool, call: uuid.UUID) -> str | None:
@@ -233,10 +257,16 @@ async def _settled_call(pool: Pool, call: uuid.UUID) -> str | None:
 
 async def advance(
     pool: Pool, run: str, doer: Doer, *, retry: str | None = None, publish_partial: bool = False,
-    bound: tuple[str, ...] = (), explore: int = 0,
+    bound: tuple[str, ...] = (), explore: int = 0, secrets: tuple[str, ...] = (),
 ) -> dict[str, Any]:  # fmt: skip
     """Walk a carried refresh run's plan from where it is, to publication or to the first
-    operation that cannot go on (I-8-R1.7, I-8-R2.6, I-8-R3.5)."""
+    operation that cannot go on (I-8-R1.7, I-8-R2.6, I-8-R3.5). Publication is the
+    ordinary command's, with what is known to be secret and the checkout's files; what
+    came of it is said as it is, on every resume (I-8-B1.7)."""
+
+    async def again() -> dict[str, Any]:
+        return await advance(pool, run, doer, secrets=secrets)
+
     async with pool.connection() as connection, connection.transaction():
         found = await runs.read_in(connection, run)
         if found is None or found["refreshes"] is None:
@@ -296,13 +326,13 @@ async def advance(
                         str(identity), f"its call {each['call_id']} is not settled",
                         ["`relay ingest discover --finish` settles it"],
                     ))  # fmt: skip
-                await _set(pool, identity, "done" if state == "applied" else "consumed_no_result",
-                           {"call": str(each["call_id"]), "state": state})  # fmt: skip
+                outcome: dict[str, Any] = {"call": str(each["call_id"]), "state": state}
                 if state != "applied":
-                    return await advance(pool, run, doer)
+                    await _set(pool, identity, "consumed_no_result", outcome)
+                    return await again()
                 done.append({"operation": str(identity), "call": str(each["call_id"])})
-                if await _after_stage(pool, run, each, str(each["call_id"])):
-                    return await advance(pool, run, doer)
+                if await _after_stage(pool, run, each, str(each["call_id"]), outcome):
+                    return await again()
                 continue
             try:
                 made = await doer.reanalyse(run, each["target"]["stage"], tuple(each["target"]["scopes"]),
@@ -312,14 +342,20 @@ async def advance(
                     run, planned, done, Stopped(str(identity), str(needs), [str(needs)])
                 )
             state = made.get("state")
-            await _set(pool, identity, "done" if state == "applied" else "consumed_no_result",
-                       {"call": made.get("call"), "state": state, "reason": made.get("reason")})  # fmt: skip
+            outcome = {"call": made.get("call"), "state": state, "reason": made.get("reason")}
             if state != "applied":
-                return await advance(pool, run, doer)
+                await _set(pool, identity, "consumed_no_result", outcome)
+                return await again()
             done.append({"operation": str(identity), "call": made.get("call")})
-            if await _after_stage(pool, run, each, made.get("call")):
-                return await advance(pool, run, doer)
+            # Its completion and what follows from it, in one transaction (I-8-B1.9).
+            if await _after_stage(pool, run, each, made.get("call"), outcome):
+                return await again()
         elif each["kind"] == "review":
+            if each["review_id"] is not None:
+                # Made already, bound in the transaction that created it: never again
+                # (I-8-B1.8).
+                await _set(pool, identity, "done", {"review": str(each["review_id"])})
+                continue
             async with pool.connection() as connection:
                 found = await claims._read(connection, uuid.UUID(run))
             to_review = [
@@ -332,7 +368,7 @@ async def advance(
                     pool, identity, "skipped", {"why": "reanalysis recorded no claim to review"}
                 )
                 continue
-            reviewed = await doer.review(run, to_review)
+            reviewed = await doer.review(run, to_review, _binder(identity, "review_id"))
             if reviewed.get("blocked"):
                 return _stopped(
                     run,
@@ -382,16 +418,46 @@ async def advance(
                 # What the Product Owner chose of a contest takes effect before publication.
                 await resolutions.settle_contests(connection, found)
                 project = found["project_id"]
-            made = await theory.publish(pool, str(project), run)
+            made = await theory.publish(pool, str(project), run, secrets=secrets)
             await _set(pool, identity, "done", made)
-            return {"run": run, "state": "published", "theory": made, "done": done}
-    return {"run": run, "state": "published", "done": done}
+            return await _published(pool, run, str(project), made, done, secrets)
+    published = next((e for e in planned if e["kind"] == "publish" and e["state"] == "done"), None)
+    if published is not None:
+        # Published by an earlier command: said as it came out, again (I-8-B1.7).
+        async with pool.connection() as connection:
+            found = await runs.read_in(connection, run)
+        assert found is not None
+        return await _published(
+            pool, run, str(found["project_id"]), published["outcome"], done, secrets
+        )
+    return {"run": run, "state": "stopped", "operation": None, "why": "nothing is left to do", "needs": [],
+            "done": done}  # fmt: skip
 
 
-async def _after_stage(pool: Pool, run: str, operation: dict[str, Any], call: str | None) -> bool:
-    """When an operation's call has been applied: plan another call for the targets its
-    bound deferred; and when no call of its stage is left, end the stage, applying what
-    it staged (I-8-R3.1, I-8-R3.4)."""
+async def _published(
+    pool: Pool, run: str, project: str, made: dict[str, Any], done: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+) -> dict[str, Any]:  # fmt: skip
+    """What publication made, as `relay ingest publish` says it: `published` only where
+    what this run made is the version accepted now, and the checkout's files written."""
+    files = await theory.project_files(pool, project, secrets)
+    now = made.get("accepted_now")
+    current = (
+        made.get("state") == "accepted"
+        and now is not None
+        and now.get("version") == made.get("version")
+    )
+    return {"run": run, "state": "published" if current else made.get("state", "not_accepted"),
+            "theory": made, "files": files, "done": done}  # fmt: skip
+
+
+async def _after_stage(
+    pool: Pool, run: str, operation: dict[str, Any], call: str | None, outcome: dict[str, Any],
+) -> bool:  # fmt: skip
+    """When an operation's call has been applied: mark it done, plan another call for the
+    targets it deferred, and when no call of its stage is left, end the stage, applying
+    what it staged; all in one transaction, so a crash leaves all of it or none
+    (I-8-R3.1, I-8-R3.4, I-8-B1.9)."""
     from relay.ingest import resolutions
 
     stage = operation["target"]["stage"]
@@ -399,6 +465,7 @@ async def _after_stage(pool: Pool, run: str, operation: dict[str, Any], call: st
         found = await runs.read_in(connection, run)
         assert found is not None
         await runs._lock(connection, found["project_id"])
+        await _set_in(connection, operation["operation_id"], "done", outcome)
         deferred: list[str] = []
         if call is not None:
             row = await (
