@@ -1253,13 +1253,19 @@ async def test_a_word_a_command_does_not_take_is_refused_before_the_database_is_
     assert with_no_terminal(["ingest", "status", "--json"], nowhere, shop).code == 4
 
 
-async def test_discovery_refused_at_the_cost_cap_is_continued_by_resume(
-    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
-) -> None:
-    """I-10, C-8 (AC-12), through the commands: a discovery applied reaches the run's
-    cost cap by its known usage; the next is refused, and is on record as requested;
-    `resume RUN` continues it, one call, only once the Product Owner has raised the
-    limit; and then has nothing to continue."""
+async def an_acting_cli(
+    database: AsyncConnectionPool,
+    shell: dict[str, str],
+    tmp_path: Path,
+    script: dict[str, Any],
+    *,
+    calls: str = "5",
+    budget: str = "none",
+) -> tuple[Path, str, dict[str, str], Path]:
+    """A project initialised and run, Claude allowed, the policy stated, and the acting
+    stand-in installed as the Claude CLI with this script and a boundary pass of its own:
+    what `relay ingest discover` needs to make calls through the commands. The checkout,
+    the run, the environment, and the stand-in's directory."""
     import shutil
 
     from relay.application.boundaries import Boundaries
@@ -1286,19 +1292,12 @@ async def test_discovery_refused_at_the_cost_cap_is_continued_by_resume(
     stating = ["policy", "state", "no managed policy applies to this host"]
     assert at_a_terminal(stating, [PASSPHRASE], shell, root).code == 0
     async with database.connection() as connection, connection.transaction():
-        # Five calls, and at most what one call of the stand-in says it cost.
-        await approvals.set_limit(connection, "shop", identity, "5", "0.001", "product-owner")
+        await approvals.set_limit(connection, "shop", identity, calls, budget, "product-owner")
         policy = await stated_policy(connection)
     cli = tmp_path / "cli" / "claude"
     cli.parent.mkdir()
     shutil.copy(ACTING, cli)
-    reply = {
-        "claims": [cited("adds", TEST), cited("code", CODE)],
-        "behaviours": [behaviour("vat", [part("VAT is added.", "adds", "code")])],
-    }
-    (cli.parent / "script.json").write_text(
-        json.dumps({"You are asked for BEHAVIOUR": [reply, reply]})
-    )
+    (cli.parent / "script.json").write_text(json.dumps(script))
     await configure(database, cli=str(cli))
     runtime = runtime_now(policy, str(cli))
     digest = boundary_digest(
@@ -1309,9 +1308,30 @@ async def test_discovery_refused_at_the_cost_cap_is_continued_by_resume(
             "behaviour-archaeologist", digest, dict(runtime), (Observation("held", True, ""),), None
         )
     )
+    return root, identity, shell, cli.parent
+
+
+async def test_discovery_refused_at_the_cost_cap_is_continued_by_resume(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """I-10, C-8 (AC-12), through the commands: a discovery applied reaches the run's
+    cost cap by its known usage; the next is refused, and is on record as requested;
+    `resume RUN` continues it, one call, only once the Product Owner has raised the
+    limit; and then has nothing to continue."""
+    from tests.integration.person import at_a_terminal
+    from tests.integration.test_enrolment import PASSPHRASE
+
+    reply = {
+        "claims": [cited("adds", TEST), cited("code", CODE)],
+        "behaviours": [behaviour("vat", [part("VAT is added.", "adds", "code")])],
+    }
+    # Five calls, and at most what one call of the stand-in says it cost.
+    root, identity, shell, cli = await an_acting_cli(
+        database, shell, tmp_path, {"You are asked for BEHAVIOUR": [reply, reply]}, budget="0.001"
+    )
 
     def launches() -> int:
-        made = cli.parent / "launched.jsonl"
+        made = cli / "launched.jsonl"
         return len(made.read_text().splitlines()) if made.exists() else 0
 
     first = ["ingest", "discover", "--stage", "behaviour", "--scope", "billing"]

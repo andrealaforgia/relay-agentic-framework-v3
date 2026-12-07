@@ -19,7 +19,7 @@ from typing import Any, Protocol
 
 from psycopg.types.json import Jsonb
 
-from relay.ingest import claims, questions, runs, theory
+from relay.ingest import claims, holds, questions, runs, theory
 from relay.ingest.calls import NeedsDecision
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
@@ -251,6 +251,8 @@ def _binder(operation: uuid.UUID, column: str) -> Bind:
             "WHERE operation_id = %s",
             (made, operation),
         )
+        # Bound, and not yet committed: a command killed here has bound nothing (C-10).
+        holds.pause("refresh.binding")
 
     return bind
 

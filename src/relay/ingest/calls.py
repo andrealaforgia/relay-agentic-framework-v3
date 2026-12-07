@@ -38,7 +38,7 @@ from relay.application.closure import lock_gate
 from relay.application.invocations import use_of
 from relay.application.usage import _room_for
 from relay.domain.schema import problem_with
-from relay.ingest import approvals, behaviours, claims, package, runs
+from relay.ingest import approvals, behaviours, claims, holds, package, runs
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
@@ -1080,6 +1080,7 @@ async def discover(
     attempt a discovery whose reply was kept without effect is tried again after."""
 
     async def at(point: str) -> None:
+        holds.pause(point)
         if hold is not None:
             await hold(point)
 

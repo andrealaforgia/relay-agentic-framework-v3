@@ -5,6 +5,7 @@ replies, late results and abandonment, on stand-in providers (D-20)."""
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -379,3 +380,99 @@ async def test_the_doctor_says_what_ingestion_left_and_what_moves_it(
         await connection.execute("UPDATE ingest_calls SET released_at = NULL")
     found = await doctor._ingest_left(database)
     assert said()["owed discovery"].ok and said()["ingest calls"].ok
+
+
+def _launched(directory: Path) -> int:
+    made = directory / "launched.jsonl"
+    return len(made.read_text().splitlines()) if made.exists() else 0
+
+
+def _discovering(root: Path, shell: dict[str, str], **more: str) -> Any:
+    import subprocess
+    import sys
+
+    return subprocess.Popen(
+        [sys.executable, "-m", "relay.cli.main", "ingest", "discover", "--stage", "behaviour"],
+        env={**shell, **more}, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )  # fmt: skip
+
+
+def _a_reply() -> dict[str, Any]:
+    from tests.integration.test_ingest_behaviours import CODE, TEST, behaviour, cited, part
+
+    return {
+        "claims": [cited("adds", TEST), cited("code", CODE)],
+        "behaviours": [behaviour("vat", [part("VAT is added.", "adds", "code")])],
+    }
+
+
+async def test_a_command_killed_after_launch_is_recovered_by_the_next(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """C-10: the stand-in says it was launched, and the command is killed with SIGKILL
+    before its reply is durable. The ordinary next command ends what it left, and makes
+    its own call; nothing is applied of the lost one."""
+    import signal
+
+    from tests.integration.person import with_no_terminal
+    from tests.integration.test_ingest_behaviours import an_acting_cli
+
+    gate = tmp_path / "go-on"
+    reply = _a_reply()
+    root, _, shell, cli = await an_acting_cli(
+        database, shell, tmp_path,
+        {"You are asked for BEHAVIOUR": [{"__wait_for__": str(gate), "reply": reply}, reply]},
+    )  # fmt: skip
+    dying = _discovering(root, shell)
+    try:
+        for _ in range(300):
+            if _launched(cli) == 1:
+                break
+            await asyncio.sleep(0.1)
+        assert _launched(cli) == 1
+        os.kill(dying.pid, signal.SIGKILL)
+        assert dying.wait(timeout=10) == -signal.SIGKILL
+        lost = await call_rows(database)
+        assert [each["state"] for each in lost] == ["intended"]
+
+        following = with_no_terminal(["ingest", "discover", "--stage", "behaviour"], shell, root)
+        assert following.code == 0, following.printed
+    finally:
+        gate.touch()
+    rows = await call_rows(database)
+    assert [each["state"] for each in rows] == ["uncertain", "applied"], rows
+    assert rows[0]["provider_ended_at"] is not None and _launched(cli) == 2
+
+
+async def test_a_command_killed_once_its_reply_is_durable_is_applied_by_the_next(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path
+) -> None:
+    """C-10: held at `returned`, after the reply commits, and killed there. The next
+    command applies that reply, once, and makes no call."""
+    import signal
+
+    from tests.integration.person import with_no_terminal
+    from tests.integration.test_ingest_behaviours import an_acting_cli
+
+    root, _, shell, cli = await an_acting_cli(
+        database, shell, tmp_path, {"You are asked for BEHAVIOUR": [_a_reply()]}
+    )
+    held = _discovering(root, shell, RELAY_TEST_PAUSE_AT="returned")
+    try:
+        said = await asyncio.wait_for(asyncio.to_thread(held.stderr.readline), 120)
+        assert said == b"relay: held at returned\n", said
+    finally:
+        os.kill(held.pid, signal.SIGKILL)
+        held.wait(timeout=10)
+    assert [each["state"] for each in await call_rows(database)] == ["returned"]
+
+    following = with_no_terminal(["ingest", "discover", "--finish"], shell, root)
+    assert following.code == 0, following.printed
+    rows = await call_rows(database)
+    assert [each["state"] for each in rows] == ["applied"] and _launched(cli) == 1
+    async with database.connection() as connection:
+        recorded = await (
+            await connection.execute("SELECT count(*) AS n FROM ingest_claims")
+        ).fetchone()
+    assert recorded is not None and recorded["n"] == 2

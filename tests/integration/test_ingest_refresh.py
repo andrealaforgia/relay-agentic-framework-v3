@@ -373,6 +373,44 @@ async def test_a_refresh_is_walked_to_publication_and_resumed_without_repeating(
     assert again["state"] == "published" and again["done"] == []
 
 
+class Killed(BaseException):
+    """A command's process ending where it stands, not an error it handles."""
+
+
+class KilledWhileBinding(StandIn):
+    """Killed with the call bound to its operation and admitted, before that commits."""
+
+    async def reanalyse(
+        self, run: str, stage: str, scopes: tuple[str, ...], admitted: Any
+    ) -> dict[str, Any]:
+        async with self.database.connection() as connection, connection.transaction():
+            await admitted(connection, uuid.uuid7())
+            raise Killed
+
+
+async def test_a_refresh_killed_on_either_side_of_binding_its_call_is_resumed_once(
+    handing: Handing, shop: Path
+) -> None:
+    """C-10: killed before the binding commits, the operation is bound to nothing and
+    the resume makes its call; killed after (the walk test above), the bound call is
+    found and not made again."""
+    await understood(handing)
+    await accepted_after(handing)
+    (shop / "billing" / "vat.py").write_text("def vat(net):\n    return net * 1.25\n")
+    commit(shop)
+    run = (await refreshed(handing, shop))["run"]
+    with pytest.raises(Killed):
+        await refresh_flow.advance(handing.database, run, KilledWhileBinding(handing.database))
+    async with handing.database.connection() as connection:
+        [first, *_] = await refresh_flow.operations_of(connection, uuid.UUID(run))
+    assert first["call_id"] is None and first["state"] == "planned"
+    assert await count(handing.database, "ingest_calls") == 0
+    steady = StandIn(handing.database)
+    walked = await refresh_flow.advance(handing.database, run, steady)
+    assert walked["state"] == "published", walked
+    assert steady.calls == [("architecture", ("billing",)), ("behaviour", ("billing",))]
+
+
 async def test_a_call_that_gave_nothing_stops_the_refresh_until_the_operator_says(
     handing: Handing, shop: Path
 ) -> None:

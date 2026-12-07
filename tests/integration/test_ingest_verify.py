@@ -300,8 +300,9 @@ async def test_a_granted_command_runs_against_the_commit_and_the_record_says_how
 
 async def test_a_command_that_needs_the_network_runs_without_it(world: World) -> None:
     """AC-04: the limitation is recorded from the engine's account of the container,
-    whatever the command printed. Failure condition 7 is not claimed: nothing trusted
-    saw the attempt."""
+    whatever the command printed. Failure condition 7 (C-10): the network and the
+    secrets are denied, by construction, and the attempt is not logged, since nothing
+    trusted saw it (D-44)."""
     loud = await world.proposed(
         [
             "python",
@@ -317,7 +318,16 @@ async def test_a_command_that_needs_the_network_runs_without_it(world: World) ->
         ]
     )
     writing = await world.proposed(["python", "-c", "open('made-by-the-subject', 'w').write('x')"])
-    for each in (loud, quiet, writing):
+    # What a build script would look for: the database's address, a key in a home.
+    pry = (
+        "import os, pathlib, sys\n"
+        "found = [k for k in os.environ if k.startswith('RELAY_') or 'TOKEN' in k or 'KEY' in k]\n"
+        "found += [str(p) for p in (pathlib.Path.home() / '.ssh', pathlib.Path('/run/secrets')) "
+        "if p.exists()]\n"
+        "sys.exit(1 if found else 0)\n"
+    )
+    prying = await world.proposed(["python", "-c", pry])
+    for each in (loud, quiet, writing, prying):
         await world.granted(each)
     said = await world.run(loud)
     assert (
@@ -333,6 +343,9 @@ async def test_a_command_that_needs_the_network_runs_without_it(world: World) ->
     assert wrote["outcome"] == "failed, with signs of the sandbox"
     assert wrote["signs_of_the_sandbox"][0]["rule"].startswith("a write was refused")
     assert not (world.root / "made-by-the-subject").exists()
+    # No secret is there to be read, and an attempt the engine denied is in no record.
+    pried = await world.run(prying)
+    assert (pried["outcome"], pried["signs_of_the_sandbox"]) == ("passed", [])
 
 
 class Killed(BaseException):
