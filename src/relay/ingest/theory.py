@@ -36,7 +36,10 @@ from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 from relay.persistence.ledger import append_event
 
-SCHEMA = "relay.theory/3"
+# 4: each claim's challenges, whatever became of them, and what each component's gates
+# rest on (I-9-B2.11, I-9-B2.12). Part of what a version is of: the same facts published
+# by this Relay make another version than an earlier Relay made (I-9-B3.9).
+SCHEMA = "relay.theory/4"
 # How the two files are made from a version: what changes them makes another (I-7-B2.5).
 RENDERING = "relay.theory-files/2"
 THEORY, OVERVIEW = "theory.json", "overview.md"

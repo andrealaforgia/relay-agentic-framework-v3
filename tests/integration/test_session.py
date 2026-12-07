@@ -1056,3 +1056,32 @@ async def test_a_reply_kept_elsewhere_is_not_kept_on_its_turn(talk: Talk) -> Non
     assert turn["reply"] == "kept elsewhere" and turn["state"] == "applied"
     assert "the-unchecked-words" not in json.dumps(turn, default=str)
     assert turn["provider_cost_usd"] == Decimal("0.002")  # its accounting is kept
+
+
+async def test_a_failure_kept_elsewhere_keeps_no_diagnostic_of_the_provider(talk: Talk) -> None:
+    """I-9-B3.3: a failed turn whose reply is kept elsewhere keeps its accounting, and of
+    what the provider wrote of the failure, nothing known to be secret, in its reason or
+    in its envelope."""
+    from dataclasses import replace
+
+    marker = "a-provider-diagnostic-secret-0123456789"
+    talk.script({"when": "why", "say": f"Failed near {marker}.", "fail": True,
+                 "errors": [f"lost {marker}"], "terminal_reason": f"ended near {marker}"})  # fmt: skip
+    database = talk.world.database
+    conversation = await conversations.open_conversation(database, PROJECT)
+    launch = replace(talk.launch, environment={**talk.launch.environment, "SHOP_API_TOKEN": marker})
+    launch.workdir.mkdir(parents=True, exist_ok=True)
+    config = talk.home / "servers.json"
+    given = host.servers(launch)
+    for each in given["mcpServers"].values():
+        each["args"] = [*each["args"], "--conversation", str(conversation)]
+    config.write_text(json.dumps(given))
+    await host.turn(
+        database, launch, config, conversation, PROJECT, "why?", lambda _: None,
+        briefing="Brief. why?", kept=lambda _: "kept elsewhere",
+    )  # fmt: skip
+    [turn] = await talk.turns()
+    assert marker not in json.dumps(turn, default=str), turn
+    assert turn["reason"] and "ended near" in turn["reason"]
+    assert "errors" not in (turn["envelope"] or {})
+    assert turn["provider_cost_usd"] == Decimal("0.002")

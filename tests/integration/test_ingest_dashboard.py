@@ -83,6 +83,18 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
     assert "theory accepted now: version 1" in printed and "next: nothing is owed" in printed
     assert "billing: discovered; not verified:" in printed
 
+    # At the same commit, a handoff check past its time: the assessment no longer
+    # applies, and status says so (I-9-B3.10).
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_theories SET content = jsonb_set(content, '{readiness,handoff_check}', "
+            "%s::jsonb) WHERE run_id = %s AND version = 1",
+            (json.dumps({"check": str(uuid.uuid4()), "valid_until": "2000-01-01T00:00:00+00:00"}),
+             mine.identity),
+        )  # fmt: skip
+    expired = status()
+    assert expired["readiness"]["applies_now"].startswith("no: its handoff check was good until")
+
     # A command run since: the baseline is as the run's executions stand now, and
     # publishing them is what comes next (I-9-B2.13).
     from tests.integration.test_ingest_theory import ran
@@ -132,7 +144,7 @@ async def test_status_says_the_theory_readiness_blockers_spend_and_what_comes_ne
             "INSERT INTO ingest_theories (theory_id, project_id, run_id, state, input_identity, "
             "content, reasons) VALUES (%s, 'shop', %s, 'failed', 'x', %s, %s)",
             (failed, mine.identity,
-             json.dumps({"schema": "relay.theory/3", "project": "shop", "run": mine.identity,
+             json.dumps({"schema": "relay.theory/4", "project": "shop", "run": mine.identity,
                          "withheld": "this candidate failed validation, and its content is not kept"}),
              json.dumps([["VALIDATION", "it did not validate"]])),
         )  # fmt: skip
@@ -278,7 +290,7 @@ def test_verification_is_shown_by_execution_with_its_outcome() -> None:
                 "stdout": {"capture": "complete", "text": "SECRET OUTPUT"},
                 "stderr": {"capture": "complete"}}  # fmt: skip
 
-    content = {"readiness": {"components": []}, "verification": [{
+    content = {"readiness": {"components": [{"component": "."}, {"component": "billing"}]}, "verification": [{
         "command": "c1", "argv": ["pytest", "-q", "it's"], "directory": "billing",
         "executions": [ran("x1"), ran("x2")], "across_executions": "consistent",
     }]}  # fmt: skip
@@ -291,6 +303,21 @@ def test_verification_is_shown_by_execution_with_its_outcome() -> None:
     assert shown["history"]["history"] in ("reproducible", "inconsistent")
     assert "SECRET OUTPUT" not in json.dumps(shown)
     assert verification_of({"theory": {"content": content}}, "web") == []
+
+    # A root command and one in billing/tests: each is of its own component, the most
+    # specific that holds it; `billing` is not the root's (I-9-B3.12).
+    from relay.dashboard.understanding import owner
+
+    content["verification"] = [
+        {**content["verification"][0], "command": "root", "directory": "."},
+        {**content["verification"][0], "command": "tests", "directory": "billing/tests"},
+    ]
+    chosen = {"theory": {"content": content}}
+    assert [each["command"] for each in verification_of(chosen, "billing")] == ["tests"]
+    assert [each["command"] for each in verification_of(chosen, ".")] == ["root"]
+    assert owner("billing", [".", "billing"]) == "billing"
+    assert owner("README.md", [".", "billing"]) == "."
+    assert owner("billing/vat", [".", "billing", "billing/vat"]) == "billing/vat"
 
 
 def test_questions_are_held_to_the_component_asked_for() -> None:
@@ -311,6 +338,20 @@ def test_questions_are_held_to_the_component_asked_for() -> None:
     assert [each["question"] for each in questions_of(chosen, "shop", "web")] == ["q2"]
     assert len(questions_of(chosen, "shop")) == 2
 
+    # Reopened by a refresh, with its earlier decision: still yours to answer, with the
+    # commands that do it, and counted as awaiting (I-9-B3.11).
+    from relay.dashboard.understanding import awaiting
+
+    reopened = {
+        **asked("q3", "a"),
+        "state": "reopened",
+        "decision": {"kind": "answer", "text": "x"},
+    }
+    content["questions"].append(reopened)
+    [shown] = [each for each in questions_of(chosen, "shop", "billing") if each["question"] == "q3"]
+    assert shown["commands"] is not None and awaiting(reopened)
+    assert not awaiting({**reopened, "state": "answer"})
+
 
 def test_an_allowance_is_what_comes_next_only_where_calls_are() -> None:
     """I-9-B2.13: `limit` names its run, and only where the next step makes calls."""
@@ -321,6 +362,20 @@ def test_an_allowance_is_what_comes_next_only_where_calls_are() -> None:
                      "calls_left": 0, "plan_operations_owed": 0},
     }  # fmt: skip
     assert standing.next_of("shop", "R", said) == "relay ingest limit R --calls N --project shop"
+    # A refresh owing only its verification and publication needs no allowance (I-9-B3.10).
+    verifying = {**said, "state": "published", "claims": 3,
+                 "blockers": {**said["blockers"], "plan_operations_owed": 2, "plan_operation_next": "verify"}}  # fmt: skip
+    assert (
+        standing.next_of("shop", "R", verifying) == "relay ingest refresh --resume R --project shop"
+    )
+    reanalysing = {
+        **verifying,
+        "blockers": {**verifying["blockers"], "plan_operation_next": "reanalyse"},
+    }
+    assert (
+        standing.next_of("shop", "R", reanalysing)
+        == "relay ingest limit R --calls N --project shop"
+    )
     published = {**said, "state": "published", "claims": 3}
     assert standing.next_of("shop", "R", published) == "relay ingest publish --run R --project shop"
 

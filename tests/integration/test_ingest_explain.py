@@ -109,7 +109,18 @@ async def test_an_explanation_reads_its_scope_uses_one_tool_and_is_checked(
     assert third["label"] == explain.NOT_FROM
     assert SECRET not in json.dumps(done)
     assert sorted(done["tools_refused"]) == ["note_question", "prepare", "status"]
-    assert made["adds"] in done["claims_included"] and made["app"] not in done["claims_included"]
+    # What it included is kept as its own record, by its conversation; the answer counts it.
+    async with database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT conversation_id FROM ingest_explanations WHERE explanation_id = %s",
+                (uuid.UUID(done["explanation"]),),
+            )
+        ).fetchone()
+        assert row is not None
+        given = await explain.included(connection, row["conversation_id"])
+    assert made["adds"] in given and made["app"] not in given
+    assert done["claims_included"] == len(given)
     # It is kept as it was checked, and it changed nothing.
     [kept] = await explain.history(database, "shop")
     assert kept["explanation"] == done["explanation"] and kept["answer"] == done["answer"]
@@ -119,7 +130,16 @@ async def test_an_explanation_reads_its_scope_uses_one_tool_and_is_checked(
     assert accepted is not None and accepted["version"] == 1
     # What it drew on is kept, as the supplies of its turn, which decide whether it may
     # be shown again (I-9-B2.1).
-    assert kept["drew_on_uncommitted_source"] is False and kept["supplies"]
+    assert kept["drew_on_uncommitted_source"] is False
+    # Its supplies are read by its conversation: one with none on record establishes
+    # nothing, and is withheld, whenever it was made (I-9-B3.1).
+    async with database.connection() as connection:
+        await connection.execute(
+            "DELETE FROM conversation_theory_supplies WHERE conversation_id = %s",
+            (row["conversation_id"],),
+        )
+    [unknown] = await explain.history(database, "shop", done["explanation"])
+    assert unknown["result"] == explain.WITHHELD and "answer" not in unknown
     # Withdrawn, nothing of it is shown but that it was made.
     async with database.connection() as connection, connection.transaction():
         await approvals.disallow(connection, "shop", "claude", "product-owner")
@@ -157,6 +177,25 @@ async def test_an_explanation_is_shown_again_only_while_what_its_turn_was_given_
     assert done["state"] == "checked" and done["drew_on_uncommitted_source"] is False
     [shown] = await explain.history(database, "shop", done["explanation"])
     assert shown["answer"] == done["answer"]
+
+    # One that opened no page drew on its briefing alone, which named its components:
+    # that is on record as a supply, held to the approval like any page (I-9-B3.2).
+    async def briefed(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        turn = await conversations.begin_turn(database, conversation, "q", "m")
+        await conversations.settle_turn(database, turn.turn_id, "applied", reply="kept elsewhere")
+        return reply(("Billing is a component.", [])), "applied", None
+
+    only = await explain.ask(database, "shop", "What?", ["billing"], briefed)
+    async with database.connection() as connection:
+        supplied = await (
+            await connection.execute(
+                "SELECT s.components FROM conversation_theory_supplies s JOIN ingest_explanations "
+                "e USING (conversation_id) WHERE e.explanation_id = %s",
+                (uuid.UUID(only["explanation"]),),
+            )
+        ).fetchall()
+    assert [each["components"] for each in supplied] == [["billing"]]
+
     async with database.connection() as connection, connection.transaction():
         await approvals.allow(connection, "shop", "claude", 30, False, "product-owner")
     [narrowed] = await explain.history(database, "shop", done["explanation"])
@@ -210,9 +249,27 @@ async def test_an_explanation_not_in_the_form_asked_for_is_unchecked_masked_and_
             )
         ).fetchone()
     assert stored is not None and quoted["state"] == "unchecked"
-    answer = {name: stored["result"][name] for name in ("unchecked", "note")}
-    assert len(json.dumps(answer).encode()) <= explain.LARGEST
+    # Measured whole, as it is returned and as it is stored (I-9-B3.4).
+    assert len(json.dumps(quoted).encode()) <= explain.LARGEST
+    assert len(json.dumps(stored["result"]).encode()) <= explain.LARGEST
     assert stored["result"]["unchecked"]["bytes_not_shown"] > 0
+
+    # A NUL written in a sentence is kept escaped, and the explanation is settled and
+    # readable (I-9-B3.5).
+    async def nul(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
+        return reply(("It is \u0000 here.", [])), "applied", None
+
+    held = await explain.ask(database, "shop", "Nul?", [], nul)
+    assert held["state"] == "checked", held
+    async with database.connection() as connection:
+        settled = await (
+            await connection.execute(
+                "SELECT state, result FROM ingest_explanations WHERE explanation_id = %s",
+                (uuid.UUID(held["explanation"]),),
+            )
+        ).fetchone()
+    assert settled is not None and settled["state"] == "checked"
+    assert "\\0" in settled["result"]["answer"][0]["text"]
     # A known value written as an identity is masked as any other.
     as_identity = str(uuid.uuid4())
     named = explain.checked(reply(("s", [as_identity])), set(), (as_identity,))
@@ -242,8 +299,9 @@ async def test_an_explanation_not_in_the_form_asked_for_is_unchecked_masked_and_
 
 
 async def test_an_explanation_is_refused_before_any_call_without_a_theory_scope_or_approval(
-    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means
-) -> None:
+    database: AsyncConnectionPool, shop: Path, shell: dict[str, str], means: calls.Means,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
     called: list[Any] = []
 
     async def never(brief: str, conversation: Any) -> tuple[str | None, str, str | None]:
@@ -259,6 +317,17 @@ async def test_an_explanation_is_refused_before_any_call_without_a_theory_scope_
     # briefing or anywhere else (I-9-B1.4).
     with pytest.raises(explain.ExplainRefused, match="may not be named to claude"):
         await explain.ask(database, "shop", "Why?", ["deploy"], never)
+    # A setting that could bill it beyond a subscription: nothing is bound or called
+    # (I-9-B3.6).
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a-key-that-would-bill")
+    with pytest.raises(explain.ExplainRefused, match="billed beyond a subscription"):
+        await explain.ask(database, "shop", "Why?", [], never)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    async with database.connection() as connection:
+        bindings = await (
+            await connection.execute("SELECT count(*) AS n FROM conversation_bindings")
+        ).fetchone()
+    assert bindings is not None and bindings["n"] == 0
 
     # Withdrawn after the briefing was prepared: its turn is not admitted, and nothing is
     # drawn from the budget (I-9-B2.3).

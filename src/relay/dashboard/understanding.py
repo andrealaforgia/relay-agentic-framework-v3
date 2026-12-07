@@ -63,6 +63,14 @@ def component_of(chosen: dict[str, Any], component: str | None) -> None:
         raise Missing(f"this version has no component {component}; it has: {', '.join(have)}")
 
 
+def awaiting(question: dict[str, Any]) -> bool:
+    """Whether a question is the Product Owner's to answer, by its published state: one
+    a refresh reopened keeps its earlier decision, and is open all the same (I-9-B3.11)."""
+    if "state" in question:
+        return question["state"] in ("open", "reopened")
+    return question["decision"] is None
+
+
 def complete(chosen: dict[str, Any]) -> dict[str, Any] | None:
     """A publication's content where it holds a theory; None for a failed candidate,
     which keeps why and nothing else (I-9-B1.7, I-9-B2.9)."""
@@ -176,8 +184,22 @@ async def _forgotten(connection: Any, runs: set[str]) -> dict[str, bool]:
     return {each["run"]: each["gone"] for each in rows}
 
 
-def _in_component(claim: dict[str, Any], component: str | None) -> bool:
-    return component is None or inside(claim["scope"], component)
+def owner(scope: str, components: list[str]) -> str | None:
+    """The component a scope is of, of those a publication has: the most specific that
+    holds it, and the root only where no other does. `billing` is not the root's because
+    its name has no slash (I-9-B3.12)."""
+    holding = [each for each in components if each != "." and inside(scope, each)]
+    if holding:
+        return max(holding, key=lambda each: each.count("/") + 1)
+    return "." if "." in components and inside(scope, ".") else None
+
+
+def _names(content: dict[str, Any]) -> list[str]:
+    return [each["component"] for each in content["readiness"]["components"]]
+
+
+def _in_component(claim: dict[str, Any], component: str | None, names: list[str]) -> bool:
+    return component is None or owner(claim["scope"], names) == component
 
 
 async def since(connection: Any, theory: dict[str, Any]) -> dict[str, Any]:
@@ -293,7 +315,7 @@ async def overview(
             f"this version has no component {component}; it has: "
             + ", ".join(each["component"] for each in content["readiness"]["components"])
         )
-    claims = [each for each in content["claims"] if _in_component(each, component)]
+    claims = [each for each in content["claims"] if _in_component(each, component, _names(content))]
     standing = content.get("review_standing", {})
     said.update({
         "as_published": {
@@ -304,7 +326,7 @@ async def overview(
             "claims_by_standing": dict(Counter(
                 about["standing"] for each in claims for about in standing.get(each["claim"], [])
             )),
-            "questions_awaiting": sum(1 for each in content["questions"] if each["decision"] is None),
+            "questions_awaiting": sum(1 for each in content["questions"] if awaiting(each)),
             "not_known": content["not_known"],
         },
         "since": await since(connection, theory),
@@ -328,7 +350,7 @@ async def claims_of(
     return [
         {**each, "standing": [about["standing"] for about in standing.get(each["claim"], [])]}
         for each in content["claims"]
-        if _in_component(each, component)
+        if _in_component(each, component, _names(content))
         and query.get("status") in (None, "", each["asserted_status"])
         and query.get("lifecycle") in (None, "", each["lifecycle"])
         and (query.get("disputed") != "yes" or each["disputed"])
@@ -376,10 +398,8 @@ async def claim(
         if any(item["claim"] == identity for item in review["items"])
         or any(v["claim"] == identity for a in review["attempts"] for v in a["verdicts"])
     ]  # fmt: skip
-    component_of = next(
-        (each["component"] for each in content["readiness"]["components"]
-         if inside(found["scope"], each["component"])), None,
-    )  # fmt: skip
+    names = _names(content)
+    component_of = owner(found["scope"], names)
     return {
         "claim": found,
         "locators": [locator(each, forgotten) for each in found["citations"]],
@@ -399,7 +419,7 @@ async def claim(
         ],
         "verification": [
             each for each in content.get("verification", [])
-            if component_of is not None and inside(each.get("directory") or ".", component_of)
+            if component_of is not None and owner(each.get("directory") or ".", names) == component_of
         ],
         "verification_note": "this says what the command did; it does not establish which "
         "behaviour it exercised",
@@ -424,7 +444,7 @@ def behaviours_of(chosen: dict[str, Any], component: str | None) -> list[dict[st
         return []
     return [
         each for each in content["behaviours"]
-        if component is None or inside(each.get("component") or ".", component)
+        if component is None or owner(each.get("component") or ".", _names(content)) == component
     ]  # fmt: skip
 
 
@@ -436,7 +456,10 @@ def verification_of(chosen: dict[str, Any], component: str | None) -> list[dict[
 
     said = []
     for each in content.get("verification", []):
-        if component is not None and not inside(each.get("directory") or ".", component):
+        if (
+            component is not None
+            and owner(each.get("directory") or ".", _names(content)) != component
+        ):
             continue
         # As published: each execution's identity and outcome, and the command's history
         # as a baseline worked out from them (I-9-B1.12). Captured output is never shown.
@@ -478,11 +501,11 @@ def questions_of(
     said = []
     for each in sorted(
         (each for each in content["questions"] if of_component(each)),
-        key=lambda q: (q["decision"] is not None, -q["priority"]),
+        key=lambda q: (not awaiting(q), -q["priority"]),
     ):
         said.append({
             **each,
-            "commands": None if each["decision"] is not None else {
+            "commands": None if not awaiting(each) else {
                 "answer": command("relay", "ingest", "answer", each["question"], "--text", "ANSWER",
                                   project=project),
                 "defer": command("relay", "ingest", "answer", each["question"], "--defer",

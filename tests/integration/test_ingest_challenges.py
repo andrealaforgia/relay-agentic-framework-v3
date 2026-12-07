@@ -393,7 +393,46 @@ async def test_every_attempt_of_an_investigation_is_held_to_the_challenge(
     claim leaves the investigation to be tried again."""
     from relay.providers.claude import Outcome, ProviderResult
 
-    by_key = await world.authored(claim("adds", CODE, [1, 2]), claim("rate", CODE, [1, 1]))
+    by_key = await world.authored(
+        claim("adds", CODE, [1, 2]),
+        claim("rate", CODE, [1, 1]),
+        claim("sum", CODE, [2, 2]),
+        claim("net", CODE, [1, 2]),
+    )
+
+    # Its reply kept, and applied later: applying it advances the claims revision, so a
+    # publication built before is not the one built after (I-9-B3.7).
+    from relay.ingest import calls as ingest_calls
+    from tests.integration.test_ingest_calls import call_rows
+
+    held = await challenged(world, by_key["net"], provider="codex")
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    original = ingest_calls.discover
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    world.codex.results.append(saying())
+    ingest_calls.discover = dying  # type: ignore[assignment]
+    try:
+        with pytest.raises(Killed):
+            await challenges.investigate(
+                world.database, world.reviewers(), project="shop", challenge=held["challenge"]
+            )
+    finally:
+        ingest_calls.discover = original  # type: ignore[assignment]
+    waiting = [each for each in await call_rows(world.database) if each["stage"] == "review"][-1]
+    stored = (await world.found())["claims_revision"]
+    late = await ingest_calls.apply(world.database, waiting["call_id"])
+    assert late["receipt"].get("unanswered_challenge") == held["challenge"], late
+    assert (await world.found())["claims_revision"] > stored
 
     # No verdict of the challenged claim: the round stays owed, and is tried again.
     unanswered = await challenged(world, by_key["rate"], provider="codex")
@@ -402,12 +441,26 @@ async def test_every_attempt_of_an_investigation_is_held_to_the_challenge(
         world.database, world.reviewers(), project="shop", challenge=unanswered["challenge"]
     )
     assert done["investigation"]["state"] == "bound", done
+
     world.codex.results.append(saying(verdict(by_key["rate"])))
     done = await challenges.investigate(
         world.database, world.reviewers(), project="shop", challenge=unanswered["challenge"]
     )
     assert done["investigation"]["state"] == "answered", done
     assert done["investigation"]["verdict"] == "accept"
+
+    # Three replies, none with a verdict of the claim: not reviewed, and said so.
+    exhausted = await challenged(world, by_key["sum"], provider="codex")
+    for _ in range(3):
+        world.codex.results.append(saying())
+        done = await challenges.investigate(
+            world.database, world.reviewers(), project="shop", challenge=exhausted["challenge"]
+        )
+    assert done["investigation"]["state"] == "not reviewed", done
+    with pytest.raises(runs.Refused, match="ended"):
+        await challenges.investigate(
+            world.database, world.reviewers(), project="shop", challenge=exhausted["challenge"]
+        )
 
     # A failed first attempt leaves the review bound, and an attempt owed.
     made = await challenged(world, by_key["adds"], provider="codex")
@@ -438,3 +491,35 @@ async def test_every_attempt_of_an_investigation_is_held_to_the_challenge(
     )
     assert "resolved or revised since" in done["investigation"]["why"], done
     assert len(world.codex.requests) == launched
+
+
+async def test_a_publication_made_before_the_challenge_history_is_made_again(
+    database: AsyncConnectionPool, shell: dict[str, str], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """I-9-B3.9: a version an earlier Relay made, of the same facts, stays readable; the
+    next publication makes a new one, with the history this Relay keeps."""
+    from relay.ingest import theory
+    from tests.integration.test_ingest_dashboard import browser, checked_out
+
+    _, _, mine = await checked_out(database, shell, tmp_path)
+    entry = mine.claims["entry"]  # type: ignore[attr-defined]
+    world = World(database, mine.identity, None)  # type: ignore[arg-type]
+    made = await challenged(world, entry, cites=("billing/vat.py:1-1",))
+    await resolved(world, made["challenge"], "acknowledge")
+    # As an earlier Relay published it: its schema, and no history of challenges.
+    monkeypatch.setattr(theory, "SCHEMA", "relay.theory/3")
+    old = await theory.publish(database, "shop", mine.identity)
+    assert old["state"] == "accepted" and old["version"] == 1
+    async with database.connection() as connection:
+        await connection.execute(
+            "UPDATE ingest_theories SET content = content - 'challenge_history' WHERE version = 1"
+        )
+    monkeypatch.undo()
+    new = await theory.publish(database, "shop", mine.identity)
+    assert new["state"] == "accepted" and new["version"] == 2, new
+    async with browser(database) as reader:
+        earlier = await reader.get(f"/understanding/claim/{entry}?version=1")
+        now = await reader.get(f"/understanding/claim/{entry}?version=2")
+    assert earlier.status_code == 200 and "did not keep its challenges" in earlier.text
+    assert now.status_code == 200 and made["challenge"] in now.text

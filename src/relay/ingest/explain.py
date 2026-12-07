@@ -37,6 +37,13 @@ WITHHELD = "withheld: it drew on what may not be given now, under the approval a
 
 
 ExplainRefused = Refused
+# What could make a Claude call billed beyond a subscription, as the reviewer checks.
+BILLED = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+)
 
 
 class NeedsApproval(Refused):
@@ -96,6 +103,15 @@ async def bind(
             "VALUES (%s, %s, 'briefing', '[]')",
             (uuid.uuid7(), conversation),
         )
+        # It names the components, though: that is a supply of its own, held to the
+        # approval as every page is (I-9-B3.2).
+        await connection.execute(
+            "INSERT INTO conversation_theory_supplies (supply_id, conversation_id, project_id, "
+            "theory_id, version, components, files, approval_revision) "
+            "VALUES (%s, %s, %s, %s, %s, %s, '[]', %s)",
+            (uuid.uuid7(), conversation, project, accepted["theory_id"], accepted["version"],
+             Jsonb(scopes), approval["revision"]),
+        )  # fmt: skip
     return {"conversation": conversation, "theory_id": accepted["theory_id"],
             "version": accepted["version"], "components": scopes}  # fmt: skip
 
@@ -133,14 +149,14 @@ async def included(connection: Connection, conversation: uuid.UUID) -> set[str]:
 
 # What of the bound the text of an unchecked answer may take: the rest is for what is
 # kept around it, so that the answer as stored is within `LARGEST` (I-9-B2.4).
-TEXT_ROOM = LARGEST - 1024
+TEXT_ROOM = LARGEST - 2048
 
 
 def _serialised(value: Any) -> int:
     return len(json.dumps(value).encode())
 
 
-def bounded(text: str, secrets: tuple[str, ...]) -> dict[str, Any]:
+def bounded(text: str, secrets: tuple[str, ...], room: int = TEXT_ROOM) -> dict[str, Any]:
     """Text as it may be shown and kept: masked, and at most `TEXT_ROOM` bytes as it is
     serialised, the rest counted. Text that cannot be classified is not kept at all."""
     data = text.encode()
@@ -151,12 +167,12 @@ def bounded(text: str, secrets: tuple[str, ...]) -> dict[str, Any]:
         shown = redact_text(text, secrets)
     except Unclassifiable:
         shown = "[not kept: it could not be classified by redaction]"
-    kept = shown.encode()[:TEXT_ROOM].decode(errors="ignore")
-    if _serialised(kept) > TEXT_ROOM:
+    kept = shown.encode()[:room].decode(errors="ignore")
+    if _serialised(kept) > room:
         low, high = 0, len(kept)
         while low < high:  # the longest prefix that fits, escaped
             middle = (low + high + 1) // 2
-            if _serialised(kept[:middle]) <= TEXT_ROOM:
+            if _serialised(kept[:middle]) <= room:
                 low = middle
             else:
                 high = middle - 1
@@ -240,8 +256,14 @@ async def ask(
 ) -> dict[str, Any]:  # fmt: skip
     """Bind, call once, check, and record. `call` makes the turn and returns the reply's
     text (None if it did not end), the turn's state and why."""
-    from relay.ingest import understanding
 
+    # Through the Claude login, as it says, or not at all: a setting that could bill the
+    # call beyond a subscription refuses it before anything is bound (I-9-B3.6).
+    if billed := [name for name in BILLED if os.environ.get(name)]:
+        raise Refused(
+            f"{', '.join(billed)} is set: an explanation's call could be billed beyond a "
+            "subscription. Nothing was sent"
+        )
     secrets = known_secrets(os.environ) if secrets is None else secrets
     bound = await bind(pool, project, scopes, secrets)
     conversation = bound["conversation"]
@@ -285,17 +307,37 @@ async def ask(
             for each in (content or {}).get("content", {}).get("claims", [])
             if each["claim"] in given for citation in each.get("citations", [])
         )  # fmt: skip
-        # Everything the turn was supplied, the files its words rested on with the
-        # authors' given them: what it may be shown under is what these may be (I-9-B2.1).
-        supplies = await understanding.of_conversation(connection, conversation)
+        # What it was supplied, and the claims it included, are kept as their own
+        # records, by the conversation: the answer counts them (I-9-B2.1, I-9-B3.4).
+        refused: dict[str, int] = {}
+        for each in refusals:
+            refused[each["tool"]] = refused.get(each["tool"], 0) + 1
         result = {
             **result, "turn": {"state": state, "why": None if why is None else _masked(why, secrets)},
             "drew_on_uncommitted_source": uncommitted,
-            "supplies": sorted(each["supply"] for each in supplies),
-            "tools_refused": [each["tool"] for each in refusals],
-            "claims_included": sorted(given),
+            "tools_refused": refused,
+            "claims_included": len(given),
         }  # fmt: skip
-        result = await _settle(connection, identity, conversation, made, result, secrets)
+        if _serialised({**result, "explanation": str(identity), "version": bound["version"],
+                        "components": scopes, "state": made, "not_evidence": NOT_EVIDENCE}) > LARGEST:  # fmt: skip
+            # Whatever else it holds, the answer as returned and stored is within the bound.
+            made, result = "unchecked", {
+                **{name: result[name] for name in result if name not in ("answer", "not_known", "unchecked")},
+                "unchecked": bounded(text or "", secrets, room=LARGEST // 2),
+                "note": "too large as kept: shown as written, masked, and checked for nothing",
+            }  # fmt: skip
+    async with pool.connection() as connection:
+        try:
+            async with connection.transaction():
+                result = await _settle(connection, identity, conversation, made, result, secrets)
+        except Exception as unkept:  # noqa: BLE001 - whatever it is, the row is settled
+            # A paid turn that ended leaves a settled explanation, whatever could not be
+            # stored of it (I-9-B3.5).
+            made, result = "did not end", {
+                "note": "its answer could not be kept",
+                "turn": {"state": state, "why": _masked(f"not stored: {type(unkept).__name__}", secrets)},
+            }  # fmt: skip
+            result = await _settle(connection, identity, conversation, made, result, secrets)
     from relay.application import conversations
 
     await conversations.close_conversation(pool, conversation)
@@ -317,7 +359,9 @@ async def _settle(
     """The explanation asked, settled once, with its turn: what is kept masked again, as
     a whole, whatever the path to it (I-9-B2.4)."""
     try:
-        result = redact(result, secrets)
+        # Masked, and as PostgreSQL can keep it: a NUL or a lone surrogate written in a
+        # reply is escaped, not a reason to lose it (I-9-B3.5).
+        result = _storable(redact(result, secrets))
     except Unclassifiable:
         result = {"note": "[not kept: it could not be classified by redaction]"}
     turn = await (
@@ -333,6 +377,18 @@ async def _settle(
         (state, Jsonb(result), None if turn is None else turn["turn_id"], identity),
     )
     return result
+
+
+def _storable(value: Any) -> Any:
+    from relay.ingest.claims import _storable as text
+
+    if isinstance(value, str):
+        return text(value)
+    if isinstance(value, dict):
+        return {_storable(key): _storable(each) for key, each in value.items()}
+    if isinstance(value, list | tuple):
+        return [_storable(each) for each in value]
+    return value
 
 
 async def history(pool: Pool, project: str, identity: str | None = None) -> list[dict[str, Any]]:
@@ -355,20 +411,20 @@ async def history(pool: Pool, project: str, identity: str | None = None) -> list
         rules: dict[Any, Any] = {}
         allowed: dict[Any, bool] = {}
         for each in rows:
-            supplies = each["result"].get("supplies")
-            # Under the approval as it stands: everything the turn was supplied may still
-            # be given, the files its claims' authors were given included (I-9-B2.1). One
-            # recorded before its supplies were kept is held to what it says it drew on,
-            # and one before that is taken to have drawn on uncommitted source (I-9-B1.3).
-            allowed[each["explanation_id"]] = in_force and (
-                await understanding.may_be_given(connection, supplies, rules=rules)
-                if supplies is not None
-                # Asked, or lost before an answer was kept: only the question is.
-                else True if each["state"] in ("asked", "did not end") and "answer" not in each["result"]
-                and "unchecked" not in each["result"]
-                else bool(approval["with_uncommitted"])  # type: ignore[index]
-                or each["result"].get("drew_on_uncommitted_source") is False
-            )  # fmt: skip
+            # Under the approval as it stands: everything its conversation was supplied,
+            # the briefing's components and the files the claims' authors were given
+            # included, may still be given (I-9-B2.1, I-9-B3.2). Read from the record by
+            # its conversation, whenever it was made: one whose supplies are not on
+            # record establishes nothing, and is withheld (I-9-B3.1).
+            supplies = [
+                row["supply"]
+                for row in await understanding.of_conversation(connection, each["conversation_id"])
+            ]
+            allowed[each["explanation_id"]] = (
+                in_force
+                and bool(supplies)
+                and await understanding.may_be_given(connection, supplies, rules=rules)
+            )
 
     return [
         {"explanation": str(each["explanation_id"]), "state": each["state"],

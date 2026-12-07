@@ -83,9 +83,13 @@ def next_of(project: str, run: str, said: dict[str, Any]) -> str | None:
     if said["state"] == "inventoried":
         return more if blockers["calls_left"] == 0 else f"relay ingest resume {run}{where}"
     if blockers["plan_operations_owed"]:
+        # An allowance only where the first owed operation makes a model call: a
+        # verification or a publication makes none (I-9-B3.10).
+        calling = blockers.get("plan_operation_next") in ("reanalyse", "review")
         return (
-            more if blockers["calls_left"] == 0 else f"relay ingest refresh --resume {run}{where}"
-        )
+            more if blockers["calls_left"] == 0 and calling
+            else f"relay ingest refresh --resume {run}{where}"
+        )  # fmt: skip
     theory = said["theory"]
     # Publish where the run has something no publication of it was built from: never
     # published, or its inputs changed since, a newly settled execution included.
@@ -170,7 +174,8 @@ async def read(
     )
     claimed = await rows("SELECT count(*) AS n FROM ingest_claims WHERE run_id = %s", run)
     owed = await rows(
-        "SELECT count(*) AS n FROM ingest_refresh_operations o JOIN ingestion_runs r "
+        "SELECT count(*) AS n, (array_agg(o.kind ORDER BY o.position))[1] AS first "
+        "FROM ingest_refresh_operations o JOIN ingestion_runs r "
         "ON r.run_id = o.run_id AND r.refresh_plan = o.plan_id "
         "WHERE o.run_id = %s AND o.state = 'planned'",
         run,
@@ -233,6 +238,29 @@ async def read(
             f"no: the trunk is at {trunk_head}, and this was assessed at {accepted['commit']}; "
             "`relay ingest readiness` says what still holds"
         )
+    elif isinstance(readiness, dict) and content is not None:
+        # At the same commit, what the record says of its handoff check: in time, and
+        # still the run's latest. The configuration and the worker route are observed
+        # by `relay ingest readiness` alone (I-9-B3.10).
+        check = content["readiness"].get("handoff_check")
+        clock = await rows(
+            "SELECT clock_timestamp() AS at, (SELECT check_id::text FROM ingest_handoff_checks "
+            "WHERE run_id = %s ORDER BY checked_at DESC LIMIT 1) AS latest",
+            run,
+        )
+        if check is not None:
+            from datetime import datetime
+
+            if datetime.fromisoformat(check["valid_until"]) < clock[0]["at"]:
+                readiness["applies_now"] = (
+                    f"no: its handoff check was good until {check['valid_until']}; "
+                    "`relay ingest readiness` says what still holds"
+                )
+            elif clock[0]["latest"] != check["check"]:
+                readiness["applies_now"] = (
+                    f"no: a later handoff check than {check['check']} was made; "
+                    "`relay ingest readiness` says what still holds"
+                )
     said: dict[str, Any] = {
         "state": found["state"],
         "theory": {
@@ -260,6 +288,8 @@ async def read(
             "calls_unsettled": sum(1 for each in calls if each["state"] in UNSETTLED_CALLS),
             "executions_unfinished": executions[0]["unfinished"],
             "plan_operations_owed": owed[0]["n"],
+            # Which comes first: only a reanalysis or a review makes a model call.
+            "plan_operation_next": owed[0]["first"],
             "calls_left": calls_left,
             "approvals_in_force": [each["provider"] for each in approvals],
         },

@@ -206,6 +206,8 @@ emit(
         "is_error": bool(rule.get("fail")),
         "session_id": rule.get("end_as", session),
         "result": said,
+        **({"errors": rule["errors"]} if rule.get("errors") else {}),
+        **({"terminal_reason": rule["terminal_reason"]} if rule.get("terminal_reason") else {}),
         "total_cost_usd": 0.002,
         "modelUsage": {
             model: {

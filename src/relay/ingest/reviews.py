@@ -263,10 +263,22 @@ async def material(
     the evidence on both sides; and every word that is sent has passed the redactor
     (I-6.2, I-6-R2.1, I-6-R2.2, I-6-R3.2, I-6-B1.2 to I-6-B1.4, I-6-B1.8)."""
     by_claim = {each["claim"]: each for each in claims_shown}
-    latest_revision: dict[str, int] = {}
+    # The revision whose words are the ones sent: the latest revision of the item whose
+    # digest is the response's own, so that a correction recorded between two reads
+    # cannot lend its number to the earlier words (I-9-B3.8).
+    revisions: dict[str, list[tuple[int, str | None]]] = {}
     for each in found.get("review_responses", []):
-        key = str(each["item_id"])
-        latest_revision[key] = max(latest_revision.get(key, 0), each["revision"])
+        revisions.setdefault(str(each["item_id"]), []).append(
+            (each["revision"], _response_digest(each["response"]))
+        )
+
+    def revision_of(item: dict[str, Any]) -> int | None:
+        sent = _response_digest(item["response"])
+        matching = [
+            number for number, digest in revisions.get(str(item["item_id"]), []) if digest == sent
+        ]
+        return max(matching) if matching else None
+
     origin = {
         str(each["claim_id"]): each["origin_call"]
         for each in await (
@@ -538,7 +550,7 @@ async def material(
             # The revision too: one response can be given again, word for word, and a
             # digest alone would credit both (I-9-B1.11).
             "items": [{"item": str(each["item_id"]), "response": _response_digest(each["response"]),
-                       "revision": latest_revision.get(str(each["item_id"])),
+                       "revision": revision_of(each),
                        "sent_to": (each["response"] or {}).get("sent_to")}
                       for each in mine],
         })  # fmt: skip
@@ -680,13 +692,19 @@ async def attempt(
     from relay.ingest import calls, claims
 
     async with pool.connection() as connection:
-        found = await claims._read(connection, run["run_id"])
-        made, briefing, manifest = await material(
-            connection, run, found, claims.shown(found), chosen=chosen, reviewer=reviewer,
-            approval=approval, secrets=secrets, definition_prompt=definition_prompt,
-            limit=limit, send_authored=send_authored, by=by, review=review, round_=round_,
-            decision=decision,
-        )  # fmt: skip
+        # Everything it is prepared from, of one snapshot: an item's response and its
+        # revisions are read as one moment had them (I-9-B3.8).
+        await connection.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        try:
+            found = await claims._read(connection, run["run_id"])
+            made, briefing, manifest = await material(
+                connection, run, found, claims.shown(found), chosen=chosen, reviewer=reviewer,
+                approval=approval, secrets=secrets, definition_prompt=definition_prompt,
+                limit=limit, send_authored=send_authored, by=by, review=review, round_=round_,
+                decision=decision,
+            )  # fmt: skip
+        finally:
+            await connection.execute("ROLLBACK")
     if not manifest["claims"]:
         return {"state": "nothing to send", "manifest": manifest, "attempt": None}
     identity = uuid.uuid7()
@@ -970,6 +988,29 @@ async def settle(
             "UPDATE ingest_review_attempts SET receipt = %s WHERE attempt_id = %s",
             (Jsonb(receipt), row["attempt_id"]),
         )
+        tried = await (
+            await connection.execute(
+                "SELECT count(*) AS n FROM ingest_review_attempts WHERE review_id = %s "
+                "AND round = %s AND call_id IS NOT NULL",
+                (row["review_id"], row["round"]),
+            )
+        ).fetchone()
+        assert tried is not None
+        if tried["n"] >= MOST_ATTEMPTS:
+            # Its last attempt, and still no verdict of the claim: not reviewed, said so,
+            # and nothing advertised that cannot run (I-9-B3.7).
+            await exhausted(connection, run, dict(review))
+            receipt = {**receipt, "why": f"no verdict of the challenged claim in {MOST_ATTEMPTS} "
+                                         "attempts: the review is not reviewed",
+                       "review_stands": {"state": "ended", "ended_as": "not reviewed"}}  # fmt: skip
+            await connection.execute(
+                "UPDATE ingest_review_attempts SET receipt = %s WHERE attempt_id = %s",
+                (Jsonb(receipt), row["attempt_id"]),
+            )
+        else:
+            # What it recorded is of the run's claims: a publication built before it
+            # is not the same as one built after (I-9-B3.7).
+            await _revised(connection, claims, run["run_id"])
         return receipt
     settled = review["rounds_settled"] + 1
     still_open = await _open_items(connection, row["review_id"])
@@ -1545,8 +1586,9 @@ async def recovered(pool: Pool, project: str, run: uuid.UUID | None = None) -> l
                 "SELECT r.* FROM ingest_reviews r WHERE r.project_id = %s AND r.state = 'open' "
                 "AND (%s::uuid IS NULL OR r.run_id = %s) AND (SELECT count(*) FROM "
                 "ingest_review_attempts a JOIN ingest_calls c USING (call_id) WHERE "
-                "a.review_id = r.review_id AND a.round = r.rounds_settled + 1 AND c.state IN "
-                "('gave_nothing', 'unusable', 'not_started', 'uncertain')) >= %s FOR UPDATE OF r",
+                "a.review_id = r.review_id AND a.round = r.rounds_settled + 1 AND (c.state IN "
+                "('gave_nothing', 'unusable', 'not_started', 'uncertain') OR "
+                "a.receipt ? 'unanswered_challenge')) >= %s FOR UPDATE OF r",
                 (project, run, run, MOST_ATTEMPTS),
             )
         ).fetchall()

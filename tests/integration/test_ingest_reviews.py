@@ -1720,3 +1720,46 @@ async def test_a_late_verdict_settles_only_the_revision_its_reviewer_was_shown(
             )
         ).fetchone()
     assert row is not None and row["state"] == "responded", row
+
+
+async def test_a_correction_read_during_preparation_lends_no_number_to_earlier_words(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """I-9-B3.8: the words sent are revision 1's, and a revision 2 is read beside them,
+    as two separate reads could find them. The manifest credits revision 1."""
+    by_key = await world.authored(claim("disputed", CODE, [1, 2]))
+    disputed = by_key["disputed"]
+    world.codex.results.append(saying(verdict(
+        disputed, "challenge", "Wrong.", (CODE, 1, 1), investigation="Look.", resolution="Say.",
+    )))  # fmt: skip
+    review = await world.start(disputed, rounds=3)
+    item = review["claims"][0]["items"][0]["item"]
+    await world.respond(review["review"], {
+        "item": item, "kind": "rebut", "statement": "The first rebuttal.",
+        "evidence": [{"path": CODE, "lines": [1, 1]}],
+    })  # fmt: skip
+    real = reviews.read
+
+    async def with_a_correction(connection: Any, run: Any) -> Any:
+        found = await real(connection, run)
+        later = [dict(each) for each in found["review_responses"] if str(each["item_id"]) == item]
+        found["review_responses"].append({
+            **later[-1], "revision": later[-1]["revision"] + 1,
+            "response": {**later[-1]["response"], "statement": "A correction."},
+        })  # fmt: skip
+        return found
+
+    monkeypatch.setattr(reviews, "read", with_a_correction)
+    world.codex.results.append(saying(verdict(disputed, "maintain", "Still wrong.")))
+    second = await world.again(review["review"])
+    monkeypatch.setattr(reviews, "read", real)
+    async with world.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT manifest FROM ingest_review_attempts WHERE attempt_id::text = %s",
+                (second["attempts"][-1]["attempt"],),
+            )
+        ).fetchone()
+    assert row is not None
+    [shown] = [each for about in row["manifest"]["claims"] for each in about["items"]]
+    assert shown["revision"] == 1, shown

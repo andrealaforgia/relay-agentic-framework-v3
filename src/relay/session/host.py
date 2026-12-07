@@ -467,7 +467,9 @@ async def _turn(
             if ran.terminal is not None and ran.accepted
             else None
         ),
-        reason=ran.reason,
+        # What the provider said of a failure, masked of what is known to be secret; and
+        # where the reply is kept elsewhere, bounded too (I-9-B3.3).
+        reason=_sanitised(ran.reason, launch.environment, bounded=kept is not None),
         continued=continued,
         # Continued next time only if it is the session this call was, start to end.
         provider_session=(
@@ -481,17 +483,51 @@ async def _turn(
         price_table=launch.prices.version if estimated is not None else None,
         envelope=(
             None if ran.terminal is None
-            else ran.terminal.envelope if kept is None
-            # What the reply said is kept only as `kept` says: the envelope's copy of
-            # it is not (I-9-B1.1).
-            else {**{name: value for name, value in ran.terminal.envelope.items()
-                     if name not in ("result", "structured_output")},
-                  "result": kept(ran.terminal.text or "")}
+            else _masked_envelope(ran.terminal.envelope, launch.environment) if kept is None
+            # What the reply said is kept only as `kept` says, and of the rest only its
+            # accounting: no diagnostic the provider wrote (I-9-B1.1, I-9-B3.3).
+            else _masked_envelope(
+                {**{name: value for name, value in ran.terminal.envelope.items()
+                    if name in ACCOUNTING},
+                 "result": kept(ran.terminal.text or "")},
+                launch.environment,
+            )
         ),
     )  # fmt: skip
     if lost is not None:
         raise lost
     return ran
+
+
+# What of a result's envelope is accounting: what the turn used and cost, and which
+# session it was. Kept where the reply itself is kept elsewhere (I-9-B3.3).
+ACCOUNTING = (
+    "type", "subtype", "is_error", "total_cost_usd", "usage", "modelUsage", "duration_ms",
+    "duration_api_ms", "num_turns", "session_id",
+)  # fmt: skip
+NOT_KEPT = "[not kept: it could not be classified by redaction]"
+
+
+def _sanitised(reason: str | None, environment: Mapping[str, str], *, bounded: bool) -> str | None:
+    from relay.application.redaction import Unclassifiable, known_secrets, redact_text
+
+    if reason is None:
+        return None
+    try:
+        masked = redact_text(reason, known_secrets(environment))
+    except Unclassifiable:
+        return NOT_KEPT
+    return masked[:500] if bounded else masked
+
+
+def _masked_envelope(envelope: dict[str, Any], environment: Mapping[str, str]) -> dict[str, Any]:
+    from relay.application.redaction import Unclassifiable, known_secrets, redact
+
+    try:
+        masked: dict[str, Any] = redact(envelope, known_secrets(environment))
+    except Unclassifiable:
+        return {name: envelope[name] for name in ("usage", "total_cost_usd") if name in envelope}
+    return masked
 
 
 async def _with_subject(pool: Pool, conversation: uuid.UUID, said: str) -> str:
