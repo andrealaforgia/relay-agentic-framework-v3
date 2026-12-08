@@ -264,9 +264,11 @@ async def _set(pool: Pool, operation: uuid.UUID, state: str, outcome: Any) -> No
 
 
 async def _set_in(connection: Connection, operation: uuid.UUID, state: str, outcome: Any) -> None:
+    # Only while it is still to be done: one the operator skipped, or one done, is not
+    # reopened by a walker that was on its way (I-10-B2.13).
     await connection.execute(
         "UPDATE ingest_refresh_operations SET state = %s, outcome = %s, updated_at = clock_timestamp() "
-        "WHERE operation_id = %s",
+        "WHERE operation_id = %s AND state IN ('planned', 'consumed_no_result')",
         (state, Jsonb(json.loads(json.dumps(outcome, default=str))), operation),
     )
 

@@ -1990,3 +1990,17 @@ async def test_a_carry_supersedes_only_the_work_it_displaces(
     assert (await state_of(handing.identity))["state"] == "requested"
     with pytest.raises(runs.Refused, match="superseded"):
         calls._may_attempt(displaced, None)
+
+
+def test_a_carry_displaces_only_what_its_plan_asks_a_model_for() -> None:
+    """I-10-B2.11: the root component is the root's files, not every directory without
+    a slash; and a discovery of the whole run is displaced only by a refresh of it."""
+    from relay.ingest import refresh, refresh_flow
+
+    roots = ["README.md"]
+    root = refresh_flow.as_selectors(["."], roots)
+    assert not refresh.displaces(root, False, ["web"])
+    assert refresh.displaces(root, False, ["README.md"])
+    assert refresh.displaces(refresh_flow.as_selectors([".", "web"], roots), False, ["web/app"])
+    assert not refresh.displaces(("billing",), False, [])
+    assert refresh.displaces(("billing",), True, [])

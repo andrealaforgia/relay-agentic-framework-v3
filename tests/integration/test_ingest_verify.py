@@ -1135,7 +1135,9 @@ def test_what_the_last_review_found_in_times_and_reports() -> None:
     )
 
 
-async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: World) -> None:
+async def test_a_verification_s_deadlines_fence_what_comes_after_them(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """I-10, C-6: a reservation that runs out before admission takes no use of its grant,
     and recovery frees the run of it whoever owned it; an owner whose lease ran out
     issues no start, and keeps the use; a start issued, then expiry on another host, is
@@ -1211,6 +1213,16 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: Wor
     assert [each.startswith("relay-verify-timer-") for each in starts] == [True]
     assert await used() == 2
 
+    # Its start recorded within the lease, and issued, by this process's count, after
+    # what was left of it: not issued (I-10-B2.14).
+    with monkeypatch.context() as patched:
+        patched.setattr(sandbox, "START_MARGIN", 10.0**9)
+        recorded = await world.run(command)
+    assert recorded["outcome"] == "did not start", recorded
+    assert "after its start was recorded" in recorded["reason"], recorded
+    assert all(each.startswith("relay-verify-timer-") for each in starts) and len(starts) == 2
+    assert await used() == 3
+
     # Started, its owner lost on another host, and its lease over: concluded from the
     # engine, once the command has ended, and not before.
     class DiesAttached(sandbox.Engine):
@@ -1235,7 +1247,7 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(world: Wor
         await asyncio.sleep(0.5)
     ended = await sandbox.shown(world.database, settled["settled"][0])
     assert (ended["ended"], ended["exit_code"]) == ("exited", 0), ended
-    assert await used() == 3
+    assert await used() == 4
     assert (await world.run(command))["outcome"] == "passed"
 
 

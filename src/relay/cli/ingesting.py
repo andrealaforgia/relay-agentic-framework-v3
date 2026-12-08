@@ -19,8 +19,9 @@
     relay ingest readiness [--component C]
     relay ingest handoff-check [--run RUN]
     relay ingest review [--claim CLAIM]... [--with codex|claude] [--rounds N]
-                        [--send-authored] [--informed-by DECISION]
-    relay ingest review round REVIEW | retry REVIEW [--with claude] | escalate REVIEW
+                        [--send-authored] [--informed-by DECISION] [--request-id ID] [--again]
+    relay ingest review round REVIEW | retry REVIEW [--with claude] [--request-id ID]
+    relay ingest review escalate REVIEW
     relay ingest review respond REVIEW FILE [--send-to PROVIDER]...
     relay ingest reviews [--run RUN]
     relay ingest questions [derive] [--run RUN]
@@ -180,7 +181,7 @@ def add_parser(commands: Any, which: str) -> None:
     ingesting.add_argument(
         "--again",
         action="store_true",
-        help="for discover: another attempt of a discovery already done",
+        help="for discover and review: another of what was done before",
     )
     ingesting.add_argument("--limit", type=int, help="for history: how many versions")
     ingesting.add_argument(
@@ -916,10 +917,25 @@ async def _discover(
     stage = asked.stage or calls.STAGE
     waiting = None
     if not asked.dry_run:
+        about = await calls._eligible_run(pool, project, run)
+        if asked.request_id is not None:
+            # A request sent again is what it came to the first time, whatever this host
+            # could launch now, and only if it asks what it asked then: decided before
+            # anything is recovered, so that a request of another thing changes nothing
+            # (C-2, I-10-B1.2, I-10-B2.1).
+            try:
+                replayed = await calls._replay(
+                    pool, project, asked.request_id,
+                    calls.request_asked(about["run_id"], stage, tuple(asked.scope),
+                                        asked.retry, asked.again),
+                )  # fmt: skip
+            except runs.Refused as refused:
+                return ended(2, "refused", str(refused))
+            if replayed is not None:
+                return await _discovered(asked, pool, replayed, ended)
         # What an earlier command paid for and did not apply is applied first, before
         # anything of the stage asked for is resolved: it needs none of it, and is then
         # what this command did. A dry run recovers nothing (I-4-R3.4).
-        about = await calls._eligible_run(pool, project, run)
         waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
     if waiting is not None:
         return await _discovered(asked, pool, waiting, ended)
@@ -929,19 +945,6 @@ async def _discover(
         # I-10-B1.1).
         asked.request_id = str(uuid.uuid4())
         print(f"request {asked.request_id}", file=sys.stderr)
-    elif asked.request_id is not None and not asked.dry_run:
-        # A request sent again is what it came to the first time, whatever this host
-        # could launch now, and only if it asks what it asked then (C-2, I-10-B1.2).
-        try:
-            replayed = await calls._replay(
-                pool, project, asked.request_id,
-                calls.request_asked(about["run_id"], stage, tuple(asked.scope), asked.retry,
-                                    asked.again),
-            )  # fmt: skip
-        except runs.Refused as refused:
-            return ended(2, "refused", str(refused))
-        if replayed is not None:
-            return await _discovered(asked, pool, replayed, ended)
     made = await _means_for(relay, pool, packages, stage)
     if isinstance(made, str):
         return ended(2, "refused", made)
@@ -1075,6 +1078,8 @@ class _CommandDoer:
             view = await reviews.start(
                 self.pool, providers, project=self.project, run=run, named=claims_chosen,
                 installation_requires=requires, created=created,
+                # The plan's operation asked for it, and is its authority (I-10-B2.7).
+                again=True,
             )  # fmt: skip
         except reviews.Blocked as blocked:
             # Required and not to be had: the refresh waits. Optional: it goes on without.
@@ -1558,27 +1563,47 @@ async def _review(
         request = asked.request_id or str(uuid.uuid4())
         if asked.request_id is None:
             print(f"request {request}", file=sys.stderr)
+        wanted["again"] = bool(asked.again)
         before = await requests.made_by(pool, project, request, "review", wanted)
         if before is not None:
-            view = await reviews.view_of(pool, run, before)
-            if not asked.json:
-                print(
-                    f"Request {request} was made before, and review {before} is what it made. "
-                    "Nothing was made now."
-                )
-                print(_review_text(view))
-            return ended(0, view["state"], None, **view, replayed=True)
-        view = await reviews.start(
-            pool, providers, project=project, run=run, named=list(asked.claim),
-            with_=asked.with_, rounds=rounds, installation_requires=requires,
-            send_authored=asked.send_authored, informed_by=asked.informed_by,
-            created=requests.binding(project, request, "review", found["run_id"], wanted),
-        )  # fmt: skip
+            return await _review_made(asked, pool, run, before, ended,
+                                      f"Request {request} was made before, and review {before} "
+                                      "is what it made. Nothing was made now.")  # fmt: skip
+        try:
+            view = await reviews.start(
+                pool, providers, project=project, run=run, named=list(asked.claim),
+                with_=asked.with_, rounds=rounds, installation_requires=requires,
+                send_authored=asked.send_authored, informed_by=asked.informed_by,
+                created=requests.binding(project, request, "review", found["run_id"], wanted),
+                again=bool(asked.again),
+            )  # fmt: skip
+        except reviews.MadeBefore as made:
+            return await _review_made(asked, pool, run, made.review, ended,
+                                      f"Review {made.review} was made before of these claims, "
+                                      "as asked now. Nothing was made now: `--again` makes "
+                                      "another.")  # fmt: skip
     else:
+        from relay.ingest import requests
+
+        if asked.again:
+            return ended(2, "refused", "--again is for a new review: nothing was done")
+        # A round or a retry is a request too: sent again, it is the attempt it made,
+        # and makes no other (C-2, I-10-B2.8).
+        wanted = {"review": words[1].lower(), "what": what, "with": asked.with_,
+                  "send_authored": bool(asked.send_authored)}  # fmt: skip
+        request = asked.request_id or str(uuid.uuid4())
+        if asked.request_id is None:
+            print(f"request {request}", file=sys.stderr)
+        before = await requests.made_by(pool, project, request, "review", wanted)
+        if before is not None:
+            return await _review_made(asked, pool, run, before, ended,
+                                      f"Request {request} was made before, and its attempt of "
+                                      f"review {before} is what it made. Nothing was made now.")  # fmt: skip
         view = await reviews.again(
             pool, providers, project=project, review=words[1], retry=what == "retry",
             with_=asked.with_, installation_requires=requires, run=str(found["run_id"]),
             send_authored=asked.send_authored,
+            created=requests.binding(project, request, "review", found["run_id"], wanted),
         )  # fmt: skip
     await _publish_claims(pool, [run])
     if not asked.json:
@@ -1590,6 +1615,40 @@ async def _review(
     # A round that was settled is something to show for the call; one that was not is not.
     code = 0 if view["call_state"] in ("applied", "nothing to send") else 4
     return ended(code, view["state"], None, **view)
+
+
+async def _review_made(
+    asked: argparse.Namespace,
+    pool: Pool,
+    run: str,
+    review: str,
+    ended: Callable[..., int],
+    said: str,
+) -> int:
+    """A review, or an attempt of one, that a request made before: shown, with the exit
+    its latest attempt's call earned, as the command that made it ended (I-10-B2.9)."""
+    from relay.ingest import reviews
+
+    view = await reviews.view_of(pool, run, review)
+    async with pool.connection() as connection:
+        latest = await (
+            await connection.execute(
+                "SELECT a.call_id, c.state FROM ingest_review_attempts a LEFT JOIN ingest_calls c "
+                "USING (call_id) WHERE a.review_id = %s ORDER BY a.round DESC, a.attempt DESC "
+                "LIMIT 1",
+                (uuid.UUID(review),),
+            )
+        ).fetchone()
+    if latest is None:
+        # Blocked before any attempt: as the command that recorded it ended.
+        code, call_state = 3, None
+    else:
+        call_state = latest["state"] or "nothing to send"
+        code = 0 if call_state in ("applied", "nothing to send") else 4
+    if not asked.json:
+        print(said)
+        print(_review_text(view))
+    return ended(code, view["state"], None, **view, call_state=call_state, replayed=True)
 
 
 async def _questions(
@@ -1801,7 +1860,10 @@ async def _verify(
                 f"{len(done['owed'])} with cleanup owed"
             )
         return ended(0, "recovered", None, **done)
-    export = await asyncio.to_thread(verify.export_of, found)
+    if what in ("export", "propose"):
+        # A request sent again needs no checkout: the export is built only here
+        # (I-10-B2.10).
+        export = await asyncio.to_thread(verify.export_of, found)
     if what == "export":
         view = {
             "run": run, "identity": export.identity, "files": len(export.files),
@@ -2096,6 +2158,7 @@ async def run(
             "--informed-by",
             "--send-to",
             "--request-id",
+            "--again",
         },
         "ask": {"--run", "--project", "--about"},
         "report": {"--run", "--project"},

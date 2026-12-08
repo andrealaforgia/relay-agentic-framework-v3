@@ -95,6 +95,9 @@ class World:
         return {each["key"]: each["claim"] for each in done["receipt"]["recorded"]}
 
     async def start(self, *named: str, **more: Any) -> dict[str, Any]:
+        # These tests make each review on purpose: asked for again, a review is the one
+        # made before unless `again` (I-10-B2.7), which is tested on its own.
+        more.setdefault("again", True)
         return await reviews.start(
             self.database, more.pop("reviewers", self.reviewers()), project="shop", run=self.identity,
             named=list(named), **more,
@@ -739,13 +742,18 @@ async def test_a_review_by_codex_through_the_command_and_the_real_adapter(
         assert await stated_policy(connection, host) == statement, await (
             await connection.execute("SELECT policy FROM installation")
         ).fetchone()
-    # Without the designation, a person's claim goes nowhere.
-    held = with_no_terminal(["ingest", "review", "--with", "codex", "--json"], shell, root)
+    # Without the designation, a person's claim goes nowhere. Asked as the blocked review
+    # was, it would be that review: `--again` makes another (I-10-B2.7).
+    held = with_no_terminal(
+        ["ingest", "review", "--with", "codex", "--json", "--again"], shell, root
+    )
     assert json.loads(held.out).get("ended_as") == "nothing of it could be sent to this reviewer", (
         held.out
     )
     assert not (home / "launched.jsonl").exists()
-    ran = with_no_terminal(["ingest", "review", "--with", "codex", "--send-authored"], shell, root)
+    ran = with_no_terminal(
+        ["ingest", "review", "--with", "codex", "--send-authored", "--again"], shell, root
+    )
     assert ran.code == 0, ran.printed
     [launched] = [json.loads(each) for each in (home / "launched.jsonl").read_text().splitlines()]
     assert f"1: {distinctive}" in launched["told"] and "You review claims." in launched["told"]
@@ -1768,3 +1776,74 @@ async def test_a_correction_read_during_preparation_lends_no_number_to_earlier_w
     assert row is not None
     [shown] = [each for about in row["manifest"]["claims"] for each in about["items"]]
     assert shown["revision"] == 1, shown
+
+
+async def test_a_review_and_an_attempt_of_one_are_each_made_once(world: World) -> None:
+    """I-10, C-1, I-10-B2.7, B2.8: a review asked for again, as it was asked before, is
+    the review made before, blocked or not, unless `again`; an attempt bound to its
+    request is made once, however often that request is sent."""
+    from relay.ingest import requests
+
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    nothing = ProviderResult(Outcome.ERRORED, reason="the provider failed")
+    world.codex.results += [nothing, nothing]
+    first = await world.start(by_key["one"], again=False)
+    with pytest.raises(reviews.MadeBefore) as made:
+        await world.start(by_key["one"], again=False)
+    assert made.value.review == first["review"]
+    unavailable = world.reviewers(codex="its client is not installed")
+    with pytest.raises(reviews.Blocked):
+        await world.start(by_key["one"], with_="codex", reviewers=unavailable, again=False)
+    with pytest.raises(reviews.MadeBefore):
+        await world.start(by_key["one"], with_="codex", reviewers=unavailable, again=False)
+    assert await count(world.database, "ingest_reviews") == 2
+
+    wanted = {"review": first["review"], "what": "retry", "with": None, "send_authored": False}
+    bind = requests.binding("shop", "q-1", "review", uuid.UUID(world.identity), wanted)
+    retried = await world.again(first["review"], retry=True, created=bind)
+    assert retried["call_state"] == "gave_nothing"
+    assert (
+        await requests.made_by(world.database, "shop", "q-1", "review", wanted) == first["review"]
+    )
+    with pytest.raises(runs.Refused, match="made meanwhile"):
+        await world.again(first["review"], retry=True, created=bind)
+    assert len(world.codex.requests) == 2
+
+
+async def test_a_reply_to_a_skipped_refresh_review_settles_nothing(world: World) -> None:
+    """I-10-B2.12: a refresh plan's review skipped by `--publish-partial` while its call
+    was out: its reply, applied later, is kept, and gives no verdict."""
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+
+    class Killed(BaseException):
+        pass
+
+    async def dies(point: str) -> None:
+        if point == "returned":
+            raise Killed
+
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    original = calls.discover
+
+    async def dying(*given: Any, **more: Any) -> Any:
+        return await original(*given, **more, hold=dies)
+
+    calls.discover = dying  # type: ignore[assignment]
+    try:
+        with pytest.raises(Killed):
+            await world.start(by_key["one"])
+    finally:
+        calls.discover = original  # type: ignore[assignment]
+    [waiting] = [each for each in await call_rows(world.database) if each["stage"] == "review"]
+    async with world.database.connection() as connection:
+        review = await (await connection.execute("SELECT review_id FROM ingest_reviews")).fetchone()
+        assert review is not None
+        await connection.execute(
+            "INSERT INTO ingest_refresh_operations (operation_id, run_id, plan_id, position, kind, "
+            "target, input_digest, state, review_id) VALUES (%s, %s, %s, 0, 'review', '{}', 'd', "
+            "'skipped', %s)",
+            (uuid.uuid7(), uuid.UUID(world.identity), uuid.uuid7(), review["review_id"]),
+        )
+    kept = await calls.apply(world.database, waiting["call_id"])
+    assert kept["state"] == "kept" and "--publish-partial" in kept["reason"]
+    assert await count(world.database, "ingest_review_verdicts") == 0

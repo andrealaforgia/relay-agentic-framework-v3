@@ -480,7 +480,8 @@ async def test_a_call_has_one_owner_and_a_recorded_reply_is_applied_once(
     await asyncio.wait_for(provider.waiting.wait(), 20)
 
     other = StandIn(replying(claim("other")))
-    with pytest.raises(runs.Refused, match="a call is under way"):
+    # Its operation's attempt is under way, and so is the run's one call (C-1).
+    with pytest.raises(runs.Refused, match="under way"):
         await calls.discover(database, other, means, project="shop", run=identity, again=True)
     assert other.requests == [] and await count(database, "ingest_calls") == 1
     assert len(list(means.packages.iterdir())) == 2  # the first caller's package is left alone

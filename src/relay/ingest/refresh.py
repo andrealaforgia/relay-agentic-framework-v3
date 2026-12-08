@@ -799,19 +799,15 @@ async def start(
     return await finish_carry(pool, run, by=by)
 
 
-def displaces(components: list[str], full: bool, selection: list[str]) -> bool:
-    """Whether a refresh that reanalyses these components replaces a discovery of this
-    selection: every selector of it lies within one of them. A discovery of the whole
-    run is replaced only by a full refresh (I-10, C-4, I-10-B1.5)."""
+def displaces(selectors: tuple[str, ...], whole: bool, selection: list[str]) -> bool:
+    """Whether a refresh whose reanalysis asks for these selectors (its plan's, `.` as
+    the root's files) replaces a discovery of this selection: every selector of it lies
+    within one of them. A discovery of the whole run is replaced only by a refresh of
+    the whole run, `--full` with no `--scope` (I-10, C-4, I-10-B1.5, I-10-B2.11)."""
     if not selection:
-        return full
+        return whole
     return all(
-        any(
-            selector == each
-            or selector.startswith(each + "/")
-            or (each == "." and "/" not in selector)
-            for each in components
-        )
+        any(selector == each or selector.startswith(each + "/") for each in selectors)
         for selector in selection
     )
 
@@ -878,9 +874,13 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             # outside it stays the accepted run's. A comparison with an older
             # publication, not the accepted one, displaces nothing (I-10, C-4,
             # I-10-B1.5).
-            from relay.ingest.refresh_flow import reanalysis_scope
+            from relay.ingest import refresh_flow
 
-            reanalysed = reanalysis_scope({**new, "refresh": record})
+            reanalysed = refresh_flow.reanalysis_scope({**new, "refresh": record})
+            selectors = refresh_flow.as_selectors(
+                reanalysed["components"], refresh_flow.root_files(new)
+            )
+            whole = bool(asked.get("full")) and not asked.get("scope")
             outstanding = await (
                 await connection.execute(
                     "SELECT operation_id, selection FROM ingest_operations WHERE run_id = %s "
@@ -891,7 +891,7 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             displaced = [
                 each["operation_id"]
                 for each in outstanding
-                if displaces(reanalysed["components"], reanalysed["full"], each["selection"])
+                if displaces(selectors, whole, each["selection"])
             ]
             await connection.execute(
                 "UPDATE ingest_operations SET state = 'superseded', superseded_by = %s, why = %s, "

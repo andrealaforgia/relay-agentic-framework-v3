@@ -611,6 +611,10 @@ Hold = Callable[[str], Awaitable[None]]
 # them and starting the timer. Collecting: inspecting how it ended once the attachment
 # is over, after its 30 seconds' grace.
 STAGING_BOUND = 600
+# How much of a lease must be left, by this process's own clock, when the subject's
+# start is issued: the time between that check and the engine's request is this
+# process's, not the database's (I-10-B2.14).
+START_MARGIN = 5.0
 SETUP_BOUND = 120
 COLLECTING_BOUND = 60
 
@@ -996,7 +1000,7 @@ async def execute(
                         "UPDATE ingest_verifications SET state = 'started', started_at = "
                         "clock_timestamp() WHERE execution_id = %s AND owner_token = %s AND "
                         "state = 'created' AND clock_timestamp() <= lease_until "
-                        "RETURNING execution_id",
+                        "RETURNING extract(epoch FROM lease_until - clock_timestamp()) AS left",
                         (execution, token),
                     )
                 ).fetchone()
@@ -1015,6 +1019,17 @@ async def execute(
                 )
             if started is None:
                 return await shown(pool, str(execution))
+            # What is left of the lease, counted from here by this process's clock: a
+            # pause between recording the start and issuing it is no authority either
+            # (I-10-B2.14).
+            issue_by = asyncio.get_running_loop().time() + float(started["left"]) - START_MARGIN
+            await at("start_recorded")
+            if asyncio.get_running_loop().time() > issue_by:
+                return await not_launched(
+                    "its lease ran out after its start was recorded and before it was issued: "
+                    "the command was not started, and the use of its grant it was admitted "
+                    "with is kept"
+                )
             may_have_run = True
             attached = await engine.attach(subject_name, seconds + 30.0)
             await at("returned")

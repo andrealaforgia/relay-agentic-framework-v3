@@ -41,6 +41,15 @@ NOT_DESIGNATED = "is a person's text, and was not designated to be sent to this 
 OPEN = ("open", "responded")
 
 
+class MadeBefore(Exception):
+    """A review asked for as one made before was: that review is the answer, and nothing
+    is made (I-10, C-1, I-10-B2.7)."""
+
+    def __init__(self, review: str) -> None:
+        super().__init__(review)
+        self.review = review
+
+
 class Blocked(Refused):
     """The counterpart is required and unavailable: nothing is done in its place."""
 
@@ -1649,6 +1658,7 @@ async def start(
     informed_by: str | None = None, by: str = "operator",
     created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
     challenge: dict[str, Any] | None = None,
+    again: bool = False,
 ) -> dict[str, Any]:  # fmt: skip
     """Make a review and its first round. `challenge` is the Product Owner's challenge
     of the one claim named, put to the reviewer with its counterevidence (I-9, C-6). `reviewers` has, for each provider, the means
@@ -1681,19 +1691,44 @@ async def start(
             raise Refused("a challenge is investigated in a review of the one claim it is of")
         decision = challenge
     review_id = uuid.uuid7()
+    # What makes it this review and no other: the claims, who was asked for, its cap,
+    # the decision it carries and what may be sent. Asked for again, it is the review
+    # made before, unless `--again` (I-10, C-1, I-10-B2.7). A challenge's investigation
+    # is its challenge's, and is kept by it.
+    asked_for = None if challenge is not None else {
+        "claims": sorted(chosen), "with": with_, "rounds": rounds,
+        "informed_by": informed_by, "send_authored": bool(send_authored), "by": by,
+    }  # fmt: skip
+
+    async def made_before(connection: Connection) -> None:
+        if asked_for is None or again:
+            return
+        row = await (
+            await connection.execute(
+                "SELECT review_id FROM ingest_reviews WHERE run_id = %s AND asked = %s "
+                "ORDER BY review_id LIMIT 1",
+                (found_run["run_id"], Jsonb(asked_for)),
+            )
+        ).fetchone()
+        if row is not None:
+            raise MadeBefore(str(row["review_id"]))
+
+    async with pool.connection() as connection:
+        await made_before(connection)
 
     async def record_in(connection: Connection, state: str, ended_as: str | None) -> None:
         """Record the review, with the project's lock held: its row, its event, and the
         claims revision its being there makes (I-6-B1.12)."""
+        await made_before(connection)
         await connection.execute(
             "INSERT INTO ingest_reviews (review_id, run_id, project_id, round_cap, "
-            "requirement, claims, informed_by, state, ended_as, made_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "requirement, claims, informed_by, state, ended_as, made_by, asked) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (review_id, found_run["run_id"], project, rounds,
              "required" if required else "optional", Jsonb(chosen),
              None if decision is None or "decision" not in decision
              else uuid.UUID(decision["decision"]), state,
-             ended_as, by),
+             ended_as, by, None if asked_for is None else Jsonb(asked_for)),
         )  # fmt: skip
         await append_event(
             connection, project, "ingest.review.made", subject_id=str(review_id),
@@ -1739,6 +1774,7 @@ async def again(
     pool: Pool, reviewers: dict[str, Reviewer | str], *, project: str, review: str,
     retry: bool = False, with_: str | None = None, installation_requires: bool = False,
     by: str = "operator", run: str | None = None, send_authored: bool = False,
+    created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The next round of a review, when something has been responded to; or, with
     `retry`, another attempt of the round that is owed, where its call gave no usable
@@ -1853,9 +1889,17 @@ async def again(
         if required or with_ is not None:
             raise Blocked(f"{provider} cannot review: {reviewer}. Nothing was sent")
         raise Refused(f"{provider} cannot review: {reviewer}. Nothing was sent")
+
+    async def binding(connection: Connection) -> None:
+        # The request that asked for this attempt, bound with it: sent again, it is
+        # this attempt, and makes no other (I-10-B2.8).
+        if created is not None:
+            await created(connection, row["review_id"])
+
     made = await _one_attempt(
         pool, reviewer, run=found_run, review=dict(row), round_=round_, number=number,
         chosen=chosen, send_authored=send_authored, by=by, decision=decision, follows=follows,
+        creating=binding if created is not None else None,
     )  # fmt: skip
     return {**await view_of(pool, str(row["run_id"]), str(row["review_id"])),
             "call": made.get("call"), "call_state": made["state"]}  # fmt: skip

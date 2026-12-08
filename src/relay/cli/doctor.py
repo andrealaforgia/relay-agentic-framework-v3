@@ -82,8 +82,16 @@ async def _ingest_left(pool: Any) -> list[Finding]:
         ).fetchall()
         owed = await (
             await connection.execute(
-                "SELECT o.run_id, o.project_id, o.key, o.state, o.attempt, o.selection "
-                "FROM ingest_operations o WHERE o.state IN ('requested', 'owed', 'kept') "
+                # A kept attempt a refresh plan asked for is the plan's to retry, and is
+                # reported with it (I-10-B2.15). One made before I-10 whose end is
+                # uncertain holds its operation bound until it is retried (I-10-B1.13).
+                "SELECT o.run_id, o.project_id, o.key, o.state, o.attempt, o.selection, "
+                "c.state = 'uncertain' AS stranded FROM ingest_operations o "
+                "LEFT JOIN ingest_calls c ON c.call_id = o.attempt "
+                "WHERE (o.state IN ('requested', 'owed', 'kept') OR (o.state = 'bound' "
+                "AND c.state = 'uncertain' AND (c.provider_ended_at IS NOT NULL "
+                "OR c.released_at IS NOT NULL))) AND NOT EXISTS (SELECT 1 FROM "
+                "ingest_refresh_operations p WHERE p.call_id = o.attempt AND o.state = 'kept') "
                 "ORDER BY o.project_id, o.made_at"
             )
         ).fetchall()
@@ -172,12 +180,16 @@ async def _ingest_left(pool: Any) -> list[Finding]:
             if not owed
             else "; ".join(
                 f"discovery {each['key']} of run {each['run_id']} ({each['project_id']}): "
-                f"{each['state']}"
+                + (
+                    "its attempt from before this version of Relay ended uncertain"
+                    if each["state"] == "bound"
+                    else each["state"]
+                )
                 for each in owed
             ),
             "; ".join(
                 retried(each)
-                if each["state"] == "kept"
+                if each["state"] in ("kept", "bound")
                 else f"relay ingest resume {each['run_id']}"
                 for each in owed
             ),
