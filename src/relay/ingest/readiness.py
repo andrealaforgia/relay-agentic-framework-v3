@@ -53,6 +53,8 @@ def exercised(report: Any) -> int:
 
 def qualifies(execution: dict[str, Any]) -> str | None:
     """Why an execution does not qualify as one of a baseline, or None where it does."""
+    if execution.get("stands") is False:
+        return "the refresh operation that asked for it was skipped"
     if execution["ended"] != "exited":
         return f"it did not end by exiting ({execution['outcome']})"
     if any((execution[each] or {}).get("capture") != "complete" for each in ("stdout", "stderr")):

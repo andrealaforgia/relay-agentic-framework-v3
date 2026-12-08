@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 from relay.ingest.runs import Refused
 from relay.persistence.database import Connection, Pool
 
-Bind = Callable[[Connection, uuid.UUID], Awaitable[None]]
+Bind = Callable[..., Awaitable[None]]
 
 
 async def made_by(
@@ -32,12 +32,45 @@ async def made_by(
         ).fetchone()
     if row is None:
         return None
-    if row["kind"] != kind or (row["asked"] is not None and row["asked"] != asked):
+    if row["kind"] != kind or (row["asked"] is not None and not same(row["asked"], asked)):
         raise Refused(
             f"request {request} was made for another {row['kind']} than this: nothing was done. "
             "Without `--request-id`, it is a new request"
         )
     return str((row["made"] or {}).get(kind)) if row["made"] else None
+
+
+def same(recorded: dict[str, Any], asked: dict[str, Any]) -> bool:
+    """Whether a request recorded before asks what this asks. One recorded before
+    `--again` was a flag asked for nothing again (I-10-B3.7)."""
+    return {"again": False, **recorded} == {"again": False, **asked}
+
+
+async def attempt_of(pool: Pool, project: str, request: str) -> str | None:
+    """The attempt a request of a round or a retry made, where it is on record: its
+    replay is that attempt's, whatever later attempts came to (I-10-B3.10)."""
+    async with pool.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT made->>'attempt' AS attempt FROM ingest_requests WHERE project_id = %s "
+                "AND request_id = %s",
+                (project, request),
+            )
+        ).fetchone()
+    return None if row is None else row["attempt"]
+
+
+async def record(
+    pool: Pool, project: str, request: str, kind: str, run: Any, asked: dict[str, Any], made: str
+) -> None:
+    """A request answered by something made before it, by another request: bound to it,
+    so that sent again it is that, and is nothing else (I-10-B3.9)."""
+    async with pool.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_requests (project_id, request_id, kind, run_id, asked, made) "
+            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (project_id, request_id) DO NOTHING",
+            (project, request, kind, run, Jsonb(asked), Jsonb({kind: made})),
+        )
 
 
 def binding(
@@ -48,13 +81,16 @@ def binding(
     command that made it first makes this one's transaction, and what it would have
     made, fail."""
 
-    async def bind(connection: Connection, made: uuid.UUID) -> None:
+    async def bind(connection: Connection, made: uuid.UUID, attempt: Any = None) -> None:
+        # With the attempt it made, where it made one: its replay is that attempt's
+        # (I-10-B3.10).
+        what = {kind: str(made)} | ({} if attempt is None else {"attempt": str(attempt)})
         recorded = await (
             await connection.execute(
                 "INSERT INTO ingest_requests (project_id, request_id, kind, run_id, asked, made) "
                 "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (project_id, request_id) DO NOTHING "
                 "RETURNING request_id",
-                (project, request, kind, run, Jsonb(asked), Jsonb({kind: str(made)})),
+                (project, request, kind, run, Jsonb(asked), Jsonb(what)),
             )
         ).fetchone()
         if recorded is None:

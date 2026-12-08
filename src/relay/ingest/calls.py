@@ -18,6 +18,7 @@ import json
 import math
 import os
 import posixpath
+import shlex
 import signal
 import socket
 import subprocess
@@ -302,13 +303,23 @@ async def _done_before(
     attempt's receipt, and no call made (C-1, I-10-B1.1). The request is fulfilled by
     that attempt, and is it when sent again, whatever is done later (I-10-B2.3)."""
     if run is not None and attempt is not None and attempt.request_id is not None:
-        async with pool.connection() as connection, connection.transaction():
-            await runs._lock(connection, run["project_id"])
-            await _claim_request(connection, run, attempt)
-            await _record_request(
-                connection, run, attempt, done.operation["operation_id"],
-                done.operation["attempt"], fulfil=False,
-            )  # fmt: skip
+        try:
+            async with pool.connection() as connection, connection.transaction():
+                await runs._lock(connection, run["project_id"])
+                await _claim_request(connection, run, attempt)
+                await _record_request(
+                    connection, run, attempt, done.operation["operation_id"],
+                    done.operation["attempt"], fulfil=False,
+                )  # fmt: skip
+        except Made:
+            # The same request, given this receipt meanwhile by another command: what it
+            # was given is this command's result too (C-2, I-10-B3.2).
+            replayed = await _replay(
+                pool, str(run["project_id"]), attempt.request_id, attempt.asked
+            )
+            if replayed is not None:
+                return {**replayed, "recovered": recovered}
+            raise
     async with pool.connection() as connection:
         row = await (
             await connection.execute(
@@ -386,7 +397,10 @@ async def release(
     released = await (
         await connection.execute(
             "UPDATE ingest_calls SET released_at = clock_timestamp(), released_by = %s, "
-            "release = %s WHERE call_id = %s AND state = 'uncertain' AND issued_token = %s "
+            "release = %s WHERE call_id = %s AND state = 'uncertain' "
+            # A call marked uncertain before I-10 has no token: it is released as shown
+            # all the same (I-10-B3.8).
+            "AND issued_token IS NOT DISTINCT FROM %s::uuid "
             "AND provider_ended_at IS NULL AND released_at IS NULL "
             "AND clock_timestamp() > gives_up_at RETURNING call_id",
             (by, Jsonb({"request": request_id, "as_shown": as_shown,
@@ -427,10 +441,16 @@ async def next_owed(pool: Pool, run: str) -> dict[str, Any] | None:
 async def _requested(pool: Pool, run: dict[str, Any], attempt: Attempt, why: str) -> None:
     """A discovery asked for and refused before anything was admitted: on record as
     requested, with why, so that a resume knows it is owed (C-1, C-8). Its request is
-    bound to it from now: sent again, it is what that operation came to (I-10-B1.2)."""
+    bound to it from now: sent again, it is what that operation came to (I-10-B1.2).
+    Decided under the lock as admission decides it: a request made meanwhile raises
+    `Made`, and a discovery done meanwhile `Done`, whose receipt is the answer and not
+    the refusal (I-10-B3.3)."""
     async with pool.connection() as connection, connection.transaction():
         await runs._lock(connection, run["project_id"])
+        await _claim_request(connection, run, attempt)
         operation = await _operation(connection, run, attempt.key, attempt.selection, lock=True)
+        if operation["state"] == "done" and attempt.retry is None and not attempt.again:
+            raise Done(operation)
         if operation["state"] in ("owed", "requested"):
             await connection.execute(
                 "UPDATE ingest_operations SET state = 'requested', why = %s, "
@@ -438,6 +458,22 @@ async def _requested(pool: Pool, run: dict[str, Any], attempt: Attempt, why: str
                 (why, operation["operation_id"]),
             )
         await _record_request(connection, run, attempt, operation["operation_id"])
+
+
+async def _refused_for_allowance(
+    pool: Pool, project: str, run: dict[str, Any], attempt: Attempt, refused: NoAllowance,
+    recovered: dict[str, Any] | None,
+) -> dict[str, Any] | None:  # fmt: skip
+    """A discovery refused for its allowance, recorded as requested; or, where it was
+    done or its request was made meanwhile, what that came to, which is then this
+    command's answer (I-10-B3.3). None: the refusal stands."""
+    try:
+        await _requested(pool, run, attempt, str(refused))
+    except Done as done:
+        return await _done_before(pool, done, recovered, run, attempt)
+    except Made:
+        return await _replay(pool, project, str(attempt.request_id), attempt.asked)
+    return None
 
 
 class Made(Exception):
@@ -1327,7 +1363,10 @@ async def discover(
     recovered = None
     if not dry_run:
         finished, recovered = await resume(pool, project, means.packages, found["run_id"])
-        if finished is not None and prepared is None:
+        # A reply that was waiting is applied, and is what a command that named no
+        # request did. A command that named one is held to that request: it goes on, and
+        # the request is bound to what it asked (C-2, I-10-B3.1).
+        if finished is not None and prepared is None and request_id is None:
             return finished
     run_id = str(found["run_id"])
     asked = normalised(scopes)
@@ -1341,26 +1380,50 @@ async def discover(
         else Attempt(key, retry, request_id, asked, again, authorised if request_id else None)
     )
     if attempt is not None and not dry_run:
-        async with pool.connection() as connection:
-            operation = await _operation(connection, found, attempt.key, asked)
         if retry is not None and not planned:
-            # A kept attempt a refresh plan asked for is retried by the plan, which binds
-            # its successor; one made apart would be paid for and bound to nothing
-            # (I-10-B2.15).
             async with pool.connection() as connection:
+                named = await (
+                    await connection.execute(
+                        "SELECT run_id, stage, scopes FROM ingest_calls WHERE call_id::text = %s",
+                        (retry.lower(),),
+                    )
+                ).fetchone()
+                # A kept attempt a refresh plan asked for is retried by the plan, which
+                # binds its successor; one made apart would be paid for and bound to
+                # nothing. The plan's earlier attempts are its own too: one it is
+                # retrying is not retried apart (I-10-B2.15, I-10-B3.13).
                 plan = await (
                     await connection.execute(
                         "SELECT run_id, operation_id FROM ingest_refresh_operations "
-                        "WHERE call_id::text = %s",
-                        (retry,),
+                        "WHERE call_id::text = %s OR attempts @> %s",
+                        (retry.lower(), Jsonb([{"call": retry.lower()}])),
                     )
                 ).fetchone()
+            # A retry is of the discovery its call made, and nothing is put on record
+            # for any other: a retry that names a call of another selection makes no
+            # operation for a resume to take up (I-10-B3.4).
+            if named is None or (
+                str(named["run_id"]),
+                named["stage"],
+                tuple(named["scopes"] or ()),
+            ) != (run_id, means.stage, asked):
+                said = "" if named is None else " ".join(
+                    [f"--run {named['run_id']} --stage {named['stage']}"]
+                    + [f"--scope {shlex.quote(each)}" for each in named["scopes"] or ()]
+                )  # fmt: skip
+                raise Refused(
+                    f"call {retry} is not an attempt of {_described(authorised)}"
+                    + (f": `relay ingest discover {said} --retry {retry}` names it" if said else "")
+                    + ". Nothing was sent"
+                )
             if plan is not None:
                 raise Refused(
                     f"call {retry} was made for refresh run {plan['run_id']}'s plan: "
                     f"`relay ingest refresh --resume {plan['run_id']} --retry "
                     f"{plan['operation_id']}` tries it again. Nothing was sent"
                 )
+        async with pool.connection() as connection:
+            operation = await _operation(connection, found, attempt.key, asked)
         if planned:
             retry = (
                 str(operation["attempt"])
@@ -1400,7 +1463,11 @@ async def discover(
             await _headroom(connection, found)
         except NoAllowance as refused:
             if attempt is not None and not dry_run:
-                await _requested(pool, found, attempt, str(refused))
+                answer = await _refused_for_allowance(
+                    pool, project, found, attempt, refused, recovered
+                )
+                if answer is not None:
+                    return answer
             raise
         if found["forgotten_at"] is not None and found["include_dirty"]:
             raise Refused(f"run {run_id} was forgotten: the bytes it kept are gone")
@@ -1491,7 +1558,11 @@ async def discover(
                 return replayed
             except NoAllowance as refused:
                 if attempt is not None:
-                    await _requested(pool, found, attempt, str(refused))
+                    answer = await _refused_for_allowance(
+                        pool, project, found, attempt, refused, recovered
+                    )
+                    if answer is not None:
+                        return answer
                 raise
             except UniqueViolation:
                 # The same request, admitted meanwhile by another command: its call is

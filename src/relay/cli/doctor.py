@@ -91,7 +91,10 @@ async def _ingest_left(pool: Any) -> list[Finding]:
                 "WHERE (o.state IN ('requested', 'owed', 'kept') OR (o.state = 'bound' "
                 "AND c.state = 'uncertain' AND (c.provider_ended_at IS NOT NULL "
                 "OR c.released_at IS NOT NULL))) AND NOT EXISTS (SELECT 1 FROM "
-                "ingest_refresh_operations p WHERE p.call_id = o.attempt AND o.state = 'kept') "
+                # The plan's earlier attempts are its own too (I-10-B3.13).
+                "ingest_refresh_operations p WHERE (p.call_id = o.attempt OR p.attempts @> "
+                "jsonb_build_array(jsonb_build_object('call', o.attempt::text))) "
+                "AND o.state = 'kept') "
                 "ORDER BY o.project_id, o.made_at"
             )
         ).fetchall()

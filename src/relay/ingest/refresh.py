@@ -799,17 +799,29 @@ async def start(
     return await finish_carry(pool, run, by=by)
 
 
-def displaces(selectors: tuple[str, ...], whole: bool, selection: list[str]) -> bool:
+def displaces(
+    selectors: tuple[str, ...], whole: bool, selection: list[str], paths: tuple[str, ...] = ()
+) -> bool:
     """Whether a refresh whose reanalysis asks for these selectors (its plan's, `.` as
-    the root's files) replaces a discovery of this selection: every selector of it lies
-    within one of them. A discovery of the whole run is replaced only by a refresh of
-    the whole run, `--full` with no `--scope` (I-10, C-4, I-10-B1.5, I-10-B2.11)."""
+    the root's files) replaces a discovery of this selection. A refresh of the whole
+    run, `--full` with no bound, replaces every one (I-10-B3.11). Otherwise each
+    selector of it is replaced where every file of the run (`paths`) it selects lies
+    within the plan's selectors, a glob among them; or, where it selects none, where
+    it lies within one of them as written. A discovery of the whole run is replaced only
+    by a refresh of the whole run (I-10, C-4, I-10-B1.5, I-10-B2.11)."""
+    if whole:
+        return True
     if not selection:
-        return whole
-    return all(
-        any(selector == each or selector.startswith(each + "/") for each in selectors)
-        for selector in selection
-    )
+        return False
+
+    def within(path: str) -> bool:
+        return any(path == each or path.startswith(each + "/") for each in selectors)
+
+    def replaced(selector: str) -> bool:
+        selected = [path for path in paths if inventory._selects((selector,), path)]
+        return all(within(path) for path in selected) if selected else within(selector)
+
+    return all(replaced(selector) for selector in selection)
 
 
 async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> dict[str, Any]:
@@ -880,7 +892,12 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             selectors = refresh_flow.as_selectors(
                 reanalysed["components"], refresh_flow.root_files(new)
             )
-            whole = bool(asked.get("full")) and not asked.get("scope")
+            # `--full` bounded by nothing, or by `.`, is the whole run (I-10-B3.11).
+            whole = bool(asked.get("full")) and (
+                not asked.get("scope") or "." in asked.get("scope", [])
+            )
+            earlier = await runs.read_in(connection, str(accepted["run_id"]))
+            paths = tuple(each["path"] for each in (earlier or {}).get("rows", []))
             outstanding = await (
                 await connection.execute(
                     "SELECT operation_id, selection FROM ingest_operations WHERE run_id = %s "
@@ -891,7 +908,7 @@ async def finish_carry(pool: Pool, run: str, *, by: str = "relay: refresh") -> d
             displaced = [
                 each["operation_id"]
                 for each in outstanding
-                if displaces(selectors, whole, each["selection"])
+                if displaces(selectors, whole, each["selection"], paths)
             ]
             await connection.execute(
                 "UPDATE ingest_operations SET state = 'superseded', superseded_by = %s, why = %s, "

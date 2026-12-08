@@ -1143,7 +1143,7 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(
     issues no start, and keeps the use; a start issued, then expiry on another host, is
     settled from the engine."""
     command = await world.proposed(["python", "-c", "import time; time.sleep(3); print('ran')"])
-    await world.granted(command, uses=5)
+    await world.granted(command, uses=6)
 
     async def used() -> int:
         async with world.database.connection() as connection:
@@ -1223,6 +1223,28 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(
     assert all(each.startswith("relay-verify-timer-") for each in starts) and len(starts) == 2
     assert await used() == 3
 
+    # A pause after the database said what was left of the lease, and before this
+    # process began its count, is counted all the same (I-10-B3.15).
+    async def answered_slowly(point: str) -> None:
+        if point == "start_answered":
+            async with world.database.connection() as connection:
+                row = await (
+                    await connection.execute(
+                        "SELECT extract(epoch FROM lease_until - clock_timestamp()) AS left "
+                        "FROM ingest_verifications WHERE state <> 'ended'"
+                    )
+                ).fetchone()
+            assert row is not None
+            monkeypatch.setattr(sandbox, "START_MARGIN", float(row["left"]) - 1.0)
+            await asyncio.sleep(2.0)
+
+    with monkeypatch.context():
+        slow = await world.run(command, hold=answered_slowly)
+    monkeypatch.setattr(sandbox, "START_MARGIN", 5.0)
+    assert slow["outcome"] == "did not start", slow
+    assert "after its start was recorded" in slow["reason"], slow
+    assert len(starts) == 3 and await used() == 4
+
     # Started, its owner lost on another host, and its lease over: concluded from the
     # engine, once the command has ended, and not before.
     class DiesAttached(sandbox.Engine):
@@ -1247,7 +1269,7 @@ async def test_a_verification_s_deadlines_fence_what_comes_after_them(
         await asyncio.sleep(0.5)
     ended = await sandbox.shown(world.database, settled["settled"][0])
     assert (ended["ended"], ended["exit_code"]) == ("exited", 0), ended
-    assert await used() == 4
+    assert await used() == 5
     assert (await world.run(command))["outcome"] == "passed"
 
 
@@ -1286,3 +1308,37 @@ async def test_an_abandoned_run_is_given_no_execution_and_a_request_runs_once(
     async with world.database.connection() as connection:
         grant = await verify.grant_of(connection, command["proposal_id"])
     assert grant is not None and grant["used"] == 1
+
+
+async def test_an_execution_of_a_skipped_refresh_operation_earns_no_baseline(
+    world: World,
+) -> None:
+    """I-10-B3.14, C-6: an execution a refresh plan asked for, whose operation was
+    skipped, is shown with its result, and does not qualify towards a baseline."""
+    from relay.ingest import readiness
+
+    command = await world.proposed(["python", "-c", "print('ran')"])
+    await world.granted(command, uses=2)
+    ran = [await world.run(command) for _ in range(2)]
+    assert [each["outcome"] for each in ran] == ["passed", "passed"]
+
+    async def shown() -> list[dict[str, Any]]:
+        async with world.database.connection() as connection:
+            listed = await verify.listing(connection, command["run_id"])
+        [said] = listed["commands"]
+        return list(said["executions"])
+
+    before = await shown()
+    assert all(each["stands"] for each in before)
+    assert "skipped" not in str(readiness.qualifies(before[1]))
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_refresh_operations (operation_id, run_id, plan_id, position, kind, "
+            "target, input_digest, state, execution_id) VALUES (%s, %s, %s, 0, 'verify', '{}', "
+            "'d', 'skipped', %s)",
+            (uuid.uuid7(), command["run_id"], uuid.uuid7(), uuid.UUID(ran[1]["execution"])),
+        )
+    after = await shown()
+    assert [each["stands"] for each in after] == [True, False]
+    assert after[1]["outcome"] == "passed"  # its result is still shown
+    assert "was skipped" in str(readiness.qualifies(after[1]))

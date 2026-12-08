@@ -1809,6 +1809,71 @@ async def test_a_review_and_an_attempt_of_one_are_each_made_once(world: World) -
         await world.again(first["review"], retry=True, created=bind)
     assert len(world.codex.requests) == 2
 
+    # A later attempt that gave something is not what q-1 made: q-1 is held to its own
+    # attempt, which gave nothing (I-10-B3.10).
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    succeeded = await world.again(
+        first["review"], retry=True,
+        created=requests.binding("shop", "q-2", "review", uuid.UUID(world.identity), wanted),
+    )  # fmt: skip
+    assert succeeded["call_state"] == "applied"
+    attempt = await requests.attempt_of(world.database, "shop", "q-1")
+    assert attempt is not None and attempt != await requests.attempt_of(
+        world.database, "shop", "q-2"
+    )
+    async with world.database.connection() as connection:
+        row = await (
+            await connection.execute(
+                "SELECT c.state FROM ingest_review_attempts a JOIN ingest_calls c USING (call_id) "
+                "WHERE a.attempt_id = %s",
+                (uuid.UUID(attempt),),
+            )
+        ).fetchone()
+    assert row is not None and row["state"] != "applied"
+
+    # A request recorded before `--again` was a flag asked for nothing again: sent again
+    # by this version, which says `again` is false, it is the same request (I-10-B3.7).
+    before = {"run": world.identity, "claims": [by_key["one"]], "with": None}
+    async with world.database.connection() as connection:
+        await connection.execute(
+            "INSERT INTO ingest_requests (project_id, request_id, kind, run_id, asked, made) "
+            "VALUES ('shop', 'o-1', 'review', %s, %s, %s)",
+            (
+                uuid.UUID(world.identity),
+                json.dumps(before),
+                json.dumps({"review": first["review"]}),
+            ),
+        )
+    assert (
+        await requests.made_by(world.database, "shop", "o-1", "review", {**before, "again": False})
+        == first["review"]
+    )
+
+
+async def test_a_blocked_review_is_its_request_s_and_the_latest_made_is_the_one(
+    world: World,
+) -> None:
+    """I-10-B3.9, B3.10: a review recorded as blocked is what its request made, so that
+    sent again it records no other; and asked for again after `--again` made another, a
+    review is the latest made, not the blocked one."""
+    from relay.ingest import requests
+
+    by_key = await world.authored(claim("one", CODE, [1, 1]))
+    unavailable = world.reviewers(codex="its client is not installed")
+    wanted = {"claims": [by_key["one"]], "with": "codex"}
+    bind = requests.binding("shop", "b-1", "review", uuid.UUID(world.identity), wanted)
+    with pytest.raises(reviews.Blocked):
+        await world.start(
+            by_key["one"], with_="codex", reviewers=unavailable, again=False, blocked_bind=bind
+        )
+    blocked = await requests.made_by(world.database, "shop", "b-1", "review", wanted)
+    assert blocked is not None
+    world.codex.results.append(saying(verdict(by_key["one"])))
+    made = await world.start(by_key["one"], with_="codex", again=True)
+    with pytest.raises(reviews.MadeBefore) as before:
+        await world.start(by_key["one"], with_="codex", again=False)
+    assert before.value.review == made["review"] != blocked
+
 
 async def test_a_reply_to_a_skipped_refresh_review_settles_nothing(world: World) -> None:
     """I-10-B2.12: a refresh plan's review skipped by `--publish-partial` while its call

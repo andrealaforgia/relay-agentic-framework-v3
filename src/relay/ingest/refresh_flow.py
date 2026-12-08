@@ -258,18 +258,36 @@ def _binder(operation: uuid.UUID, column: str) -> Bind:
     return bind
 
 
-async def _set(pool: Pool, operation: uuid.UUID, state: str, outcome: Any) -> None:
+async def _set(
+    pool: Pool, operation: uuid.UUID, state: str, outcome: Any,
+    of: tuple[str, Any] | None = None,
+) -> None:  # fmt: skip
     async with pool.connection() as connection:
-        await _set_in(connection, operation, state, outcome)
+        await _set_in(connection, operation, state, outcome, of)
 
 
-async def _set_in(connection: Connection, operation: uuid.UUID, state: str, outcome: Any) -> None:
+# What an operation's outcome may be of: the call, review or execution it is bound to.
+_BOUND = ("call_id", "review_id", "execution_id")
+
+
+async def _set_in(
+    connection: Connection, operation: uuid.UUID, state: str, outcome: Any,
+    of: tuple[str, Any] | None = None,
+) -> None:  # fmt: skip
     # Only while it is still to be done: one the operator skipped, or one done, is not
-    # reopened by a walker that was on its way (I-10-B2.13).
+    # reopened by a walker that was on its way (I-10-B2.13). An outcome read of one
+    # call, review or execution is the operation's only while that is still what it is
+    # bound to: a walker that read an attempt the operator has since retried does not
+    # settle the new one with it (I-10-B3.12).
+    fence = ""
+    if of is not None:
+        assert of[0] in _BOUND
+        fence = f" AND {of[0]} = %s"
     await connection.execute(
         "UPDATE ingest_refresh_operations SET state = %s, outcome = %s, updated_at = clock_timestamp() "
-        "WHERE operation_id = %s AND state IN ('planned', 'consumed_no_result')",
-        (state, Jsonb(json.loads(json.dumps(outcome, default=str))), operation),
+        "WHERE operation_id = %s AND state IN ('planned', 'consumed_no_result')" + fence,
+        (state, Jsonb(json.loads(json.dumps(outcome, default=str))), operation)
+        + (() if of is None else (of[1],)),
     )
 
 
@@ -406,7 +424,8 @@ async def advance(
                     ))  # fmt: skip
                 outcome: dict[str, Any] = {"call": str(each["call_id"]), "state": state}
                 if state != "applied":
-                    await _set(pool, identity, "consumed_no_result", outcome)
+                    await _set(pool, identity, "consumed_no_result", outcome,
+                               ("call_id", each["call_id"]))  # fmt: skip
                     return await again()
                 done.append({"operation": str(identity), "call": str(each["call_id"])})
                 if await _after_stage(pool, run, each, str(each["call_id"]), outcome):
@@ -432,7 +451,8 @@ async def advance(
             state = made.get("state")
             outcome = {"call": made.get("call"), "state": state, "reason": made.get("reason")}
             if state != "applied":
-                await _set(pool, identity, "consumed_no_result", outcome)
+                await _set(pool, identity, "consumed_no_result", outcome,
+                           ("call_id", uuid.UUID(str(made.get("call")))))  # fmt: skip
                 return await again()
             done.append({"operation": str(identity), "call": made.get("call")})
             # Its completion and what follows from it, in one transaction (I-8-B1.9).
@@ -455,7 +475,8 @@ async def advance(
                         [f"`relay ingest review retry {each['review_id']}` makes a new attempt",
                          f"`relay ingest refresh --resume {run} --publish-partial` publishes what is known"],
                     ))  # fmt: skip
-                await _set(pool, identity, "done", {"review": str(each["review_id"])})
+                await _set(pool, identity, "done", {"review": str(each["review_id"])},
+                           ("review_id", each["review_id"]))  # fmt: skip
                 continue
             async with pool.connection() as connection:
                 found = await claims._read(connection, uuid.UUID(run))
@@ -499,6 +520,7 @@ async def advance(
                     identity,
                     "done",
                     {"execution": str(each["execution_id"]), "ended_as": row["ended_as"]},
+                    ("execution_id", each["execution_id"]),
                 )
                 continue
             try:
@@ -585,8 +607,14 @@ async def _after_stage(
             await connection.execute(
                 "UPDATE ingest_refresh_operations SET state = 'done', outcome = %s, "
                 "updated_at = clock_timestamp() WHERE operation_id = %s AND state = 'planned' "
-                "RETURNING operation_id",
-                (Jsonb(json.loads(json.dumps(outcome, default=str))), operation["operation_id"]),
+                # Of the call it is bound to now (I-10-B3.12).
+                "AND (%s::text IS NULL OR call_id::text = %s) RETURNING operation_id",
+                (
+                    Jsonb(json.loads(json.dumps(outcome, default=str))),
+                    operation["operation_id"],
+                    call,
+                    call,
+                ),
             )
         ).fetchone()
         if completed is None:

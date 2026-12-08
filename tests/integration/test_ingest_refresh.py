@@ -1527,6 +1527,11 @@ async def test_a_stage_is_completed_once_whoever_completes_it(handing: Handing, 
             "1, %s, 'd', 'p', 'b', 'k', 0, clock_timestamp(), clock_timestamp(), %s)",
             (call, uuid.UUID(run), uuid.uuid7(), json.dumps({"given": [], "claims": [], "deferred": ["claim:x"]})),
         )  # fmt: skip
+        # Bound to its operation, as the plan binds it (I-10-B3.12).
+        await connection.execute(
+            "UPDATE ingest_refresh_operations SET call_id = %s WHERE operation_id = %s",
+            (call, first["operation_id"]),
+        )
     outcome = {"call": str(call), "state": "applied"}
     assert await refresh_flow._after_stage(handing.database, run, first, str(call), outcome) is True
     assert await refresh_flow._after_stage(handing.database, run, first, str(call), outcome) is True
@@ -2004,3 +2009,11 @@ def test_a_carry_displaces_only_what_its_plan_asks_a_model_for() -> None:
     assert refresh.displaces(refresh_flow.as_selectors([".", "web"], roots), False, ["web/app"])
     assert not refresh.displaces(("billing",), False, [])
     assert refresh.displaces(("billing",), True, [])
+
+    # I-10-B3.11: a refresh of the whole run displaces every discovery, a glob among
+    # them; a bounded one displaces a glob where every file it selects is reanalysed.
+    paths = ("billing/app.py", "web/app.py", "web/index.html")
+    assert refresh.displaces(("billing", "web"), True, ["*/app.py"], paths)
+    assert refresh.displaces(("billing", "web"), False, ["*/app.py"], paths)
+    assert not refresh.displaces(("billing",), False, ["*/app.py"], paths)
+    assert refresh.displaces(("web",), False, ["web/*.html"], paths)

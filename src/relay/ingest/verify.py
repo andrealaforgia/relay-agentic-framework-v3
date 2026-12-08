@@ -721,8 +721,18 @@ async def listing(connection: Connection, run: uuid.UUID) -> dict[str, Any]:
     proposals = await rows(
         "SELECT * FROM ingest_verify_proposals WHERE run_id = %s ORDER BY proposed_at, proposal_id"
     )
+    # An execution a refresh plan asked for, whose operation the operator skipped, does
+    # not stand: its result and its use of the grant are shown, and it earns nothing of
+    # a baseline (C-6, I-10-B3.14).
+    set_aside = {
+        str(each["execution_id"])
+        for each in await rows(
+            "SELECT execution_id FROM ingest_refresh_operations WHERE run_id = %s "
+            "AND state = 'skipped' AND execution_id IS NOT NULL"
+        )
+    }
     executions = [
-        as_shown_execution(each)
+        {**as_shown_execution(each), "stands": str(each["execution_id"]) not in set_aside}
         for each in await rows(
             "SELECT * FROM ingest_verifications WHERE run_id = %s ORDER BY reserved_at"
         )

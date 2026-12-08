@@ -51,6 +51,7 @@ import dataclasses
 import getpass
 import json
 import os
+import shlex
 import sys
 import uuid
 from collections.abc import Callable
@@ -937,6 +938,15 @@ async def _discover(
         # anything of the stage asked for is resolved: it needs none of it, and is then
         # what this command did. A dry run recovers nothing (I-4-R3.4).
         waiting, _ = await calls.resume(pool, project, packages, about["run_id"])
+    if waiting is not None and asked.request_id is not None:
+        # A command that named a request is held to it: the reply that was waiting is
+        # applied and said, and the request is still made as it asked (C-2, I-10-B3.1).
+        print(
+            f"relay: call {waiting['call']}, made earlier, had a reply recorded and not "
+            f"applied: it is {waiting['state']} now",
+            file=sys.stderr,
+        )
+        waiting = None
     if waiting is not None:
         return await _discovered(asked, pool, waiting, ended)
     if not asked.dry_run and asked.request_id is None:
@@ -994,9 +1004,16 @@ async def _discovered(
                     "its call. No call was made now."
                 )
             if done["state"] == "kept":
+                # Everything that names its discovery: a retry of another selection is
+                # refused (I-10-B3.4).
+                named = "".join(
+                    [f" --run {done['run']}"]
+                    + ([f" --stage {done['stage']}"] if done.get("stage") else [])
+                    + [f" --scope {shlex.quote(each)}" for each in done.get("scopes") or ()]
+                )
                 print(
                     f"its reply is kept as the attempt's evidence and recorded nothing. "
-                    f"`relay ingest discover --retry {done['call']}` makes another call."
+                    f"`relay ingest discover{named} --retry {done['call']}` makes another call."
                 )
                 receipt = None
             if done.get("resumed"):
@@ -1569,15 +1586,19 @@ async def _review(
             return await _review_made(asked, pool, run, before, ended,
                                       f"Request {request} was made before, and review {before} "
                                       "is what it made. Nothing was made now.")  # fmt: skip
+        bind = requests.binding(project, request, "review", found["run_id"], wanted)
         try:
             view = await reviews.start(
                 pool, providers, project=project, run=run, named=list(asked.claim),
                 with_=asked.with_, rounds=rounds, installation_requires=requires,
                 send_authored=asked.send_authored, informed_by=asked.informed_by,
-                created=requests.binding(project, request, "review", found["run_id"], wanted),
-                again=bool(asked.again),
+                created=bind, again=bool(asked.again), blocked_bind=bind,
             )  # fmt: skip
         except reviews.MadeBefore as made:
+            # This request is answered by that review, and is bound to it: sent again,
+            # it is that review, and makes nothing (I-10-B3.9).
+            await requests.record(pool, project, request, "review", found["run_id"], wanted,
+                                  made.review)  # fmt: skip
             return await _review_made(asked, pool, run, made.review, ended,
                                       f"Review {made.review} was made before of these claims, "
                                       "as asked now. Nothing was made now: `--again` makes "
@@ -1598,7 +1619,8 @@ async def _review(
         if before is not None:
             return await _review_made(asked, pool, run, before, ended,
                                       f"Request {request} was made before, and its attempt of "
-                                      f"review {before} is what it made. Nothing was made now.")  # fmt: skip
+                                      f"review {before} is what it made. Nothing was made now.",
+                                      await requests.attempt_of(pool, project, request))  # fmt: skip
         view = await reviews.again(
             pool, providers, project=project, review=words[1], retry=what == "retry",
             with_=asked.with_, installation_requires=requires, run=str(found["run_id"]),
@@ -1624,9 +1646,12 @@ async def _review_made(
     review: str,
     ended: Callable[..., int],
     said: str,
+    attempt: str | None = None,
 ) -> int:
     """A review, or an attempt of one, that a request made before: shown, with the exit
-    its latest attempt's call earned, as the command that made it ended (I-10-B2.9)."""
+    its attempt's call earned, as the command that made it ended: the attempt the
+    request made where it is on record, else the review's latest (I-10-B2.9,
+    I-10-B3.10)."""
     from relay.ingest import reviews
 
     view = await reviews.view_of(pool, run, review)
@@ -1634,9 +1659,9 @@ async def _review_made(
         latest = await (
             await connection.execute(
                 "SELECT a.call_id, c.state FROM ingest_review_attempts a LEFT JOIN ingest_calls c "
-                "USING (call_id) WHERE a.review_id = %s ORDER BY a.round DESC, a.attempt DESC "
-                "LIMIT 1",
-                (uuid.UUID(review),),
+                "USING (call_id) WHERE a.review_id = %s AND (%s::uuid IS NULL OR a.attempt_id = %s) "
+                "ORDER BY a.round DESC, a.attempt DESC LIMIT 1",
+                (uuid.UUID(review), attempt, attempt),
             )
         ).fetchone()
     if latest is None:

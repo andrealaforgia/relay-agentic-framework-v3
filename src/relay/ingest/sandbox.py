@@ -994,6 +994,10 @@ async def execute(
             await at("timer_started")
             # The subject is started only within the lease, decided where it is recorded:
             # a pause after the timer started is no authority to start it (I-10-B1.9).
+            # The local count starts before the database is asked: what the round trip
+            # and the commit take is counted against the lease, not after it
+            # (I-10-B3.15).
+            asked_at = asyncio.get_running_loop().time()
             async with pool.connection() as connection:
                 started = await (
                     await connection.execute(
@@ -1004,6 +1008,8 @@ async def execute(
                         (execution, token),
                     )
                 ).fetchone()
+                # Answered, and not yet committed: a pause here is counted (I-10-B3.15).
+                await at("start_answered")
                 still = await (
                     await connection.execute(
                         "SELECT 1 FROM ingest_verifications WHERE execution_id = %s "
@@ -1022,7 +1028,7 @@ async def execute(
             # What is left of the lease, counted from here by this process's clock: a
             # pause between recording the start and issuing it is no authority either
             # (I-10-B2.14).
-            issue_by = asyncio.get_running_loop().time() + float(started["left"]) - START_MARGIN
+            issue_by = asked_at + float(started["left"]) - START_MARGIN
             await at("start_recorded")
             if asyncio.get_running_loop().time() > issue_by:
                 return await not_launched(

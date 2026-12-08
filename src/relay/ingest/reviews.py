@@ -693,7 +693,7 @@ async def attempt(
     reviewer: str, chosen: list[str], approval: dict[str, Any], secrets: tuple[str, ...],
     definition_prompt: str, send_authored: bool, by: str, decision: dict[str, Any] | None,
     call: Calling, limit: int, follows: uuid.UUID | None = None,
-    creating: Callable[[Connection], Awaitable[Any]] | None = None,
+    creating: Callable[..., Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Make one attempt of a round: decide what may be sent, record its manifest as the
     attempt that is owed, and make its call. `call` makes the ingestion call from the
@@ -731,7 +731,7 @@ async def attempt(
         if creating is not None:
             # A new review is recorded with its first attempt, and not before: a caller
             # lost between the two leaves nothing (I-6-B3.7).
-            await creating(connection)
+            await creating(connection, identity)
         now = await (
             await connection.execute(
                 "SELECT state, rounds_settled FROM ingest_reviews WHERE review_id = %s FOR UPDATE",
@@ -1524,7 +1524,7 @@ async def _one_attempt(
     pool: Pool, reviewer: Reviewer, *, run: dict[str, Any], review: dict[str, Any], round_: int,
     number: int, chosen: list[str], send_authored: bool, by: str, decision: dict[str, Any] | None,
     follows: uuid.UUID | None = None,
-    creating: Callable[[Connection], Awaitable[Any]] | None = None,
+    creating: Callable[..., Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     from relay.ingest import approvals, calls, claims
 
@@ -1558,12 +1558,13 @@ async def _one_attempt(
 
             # The project's lock first, and the claims revision under it (I-6-B3.6).
             await runs._lock(connection, run["project_id"])
+            nothing = uuid.uuid7()
             if creating is not None:
-                await creating(connection)
+                await creating(connection, nothing)
             await connection.execute(
                 "INSERT INTO ingest_review_attempts (attempt_id, review_id, round, attempt, "
                 "reviewer, manifest, manifest_digest, owed) VALUES (%s, %s, %s, %s, %s, %s, %s, false)",
-                (uuid.uuid7(), review["review_id"], round_,
+                (nothing, review["review_id"], round_,
                  await _next_number(connection, review, round_), means.provider,
                  Jsonb(made["manifest"]), "none"),
             )  # fmt: skip
@@ -1659,6 +1660,7 @@ async def start(
     created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
     challenge: dict[str, Any] | None = None,
     again: bool = False,
+    blocked_bind: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """Make a review and its first round. `challenge` is the Product Owner's challenge
     of the one claim named, put to the reviewer with its counterevidence (I-9, C-6). `reviewers` has, for each provider, the means
@@ -1705,8 +1707,10 @@ async def start(
             return
         row = await (
             await connection.execute(
+                # The latest made: one made with `--again` after one blocked is the
+                # review as it now stands (I-10-B3.10).
                 "SELECT review_id FROM ingest_reviews WHERE run_id = %s AND asked = %s "
-                "ORDER BY review_id LIMIT 1",
+                "ORDER BY review_id DESC LIMIT 1",
                 (found_run["run_id"], Jsonb(asked_for)),
             )
         ).fetchone()
@@ -1746,6 +1750,10 @@ async def start(
         async with pool.connection() as connection, connection.transaction():
             await runs._lock(connection, project)
             await record_in(connection, "blocked", str(blocked))
+            if blocked_bind is not None:
+                # The request that asked for it is bound to it: sent again, it is this
+                # blocked review, and records no other (I-10-B3.9).
+                await blocked_bind(connection, review_id)
         raise
     reviewer = reviewers.get(provider, f"no means of a review by {provider} were given")
     if isinstance(reviewer, str):
@@ -1753,7 +1761,7 @@ async def start(
 
     # The review as it will be recorded, with its first attempt and not before: a
     # caller lost before that leaves no review, and one refused leaves none (I-6-B3.7).
-    async def creating(connection: Connection) -> None:
+    async def creating(connection: Connection, attempt: uuid.UUID | None = None) -> None:
         await record_in(connection, "open", None)
         if created is not None:
             await created(connection, review_id)
@@ -1774,7 +1782,7 @@ async def again(
     pool: Pool, reviewers: dict[str, Reviewer | str], *, project: str, review: str,
     retry: bool = False, with_: str | None = None, installation_requires: bool = False,
     by: str = "operator", run: str | None = None, send_authored: bool = False,
-    created: Callable[[Connection, uuid.UUID], Awaitable[None]] | None = None,
+    created: Callable[..., Awaitable[None]] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The next round of a review, when something has been responded to; or, with
     `retry`, another attempt of the round that is owed, where its call gave no usable
@@ -1890,11 +1898,12 @@ async def again(
             raise Blocked(f"{provider} cannot review: {reviewer}. Nothing was sent")
         raise Refused(f"{provider} cannot review: {reviewer}. Nothing was sent")
 
-    async def binding(connection: Connection) -> None:
+    async def binding(connection: Connection, attempt: uuid.UUID | None = None) -> None:
         # The request that asked for this attempt, bound with it: sent again, it is
-        # this attempt, and makes no other (I-10-B2.8).
+        # this attempt, and makes no other (I-10-B2.8), and its replay is this
+        # attempt's (I-10-B3.10).
         if created is not None:
-            await created(connection, row["review_id"])
+            await created(connection, row["review_id"], attempt)
 
     made = await _one_attempt(
         pool, reviewer, run=found_run, review=dict(row), round_=round_, number=number,
