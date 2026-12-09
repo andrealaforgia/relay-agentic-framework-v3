@@ -49,10 +49,14 @@ WORKER_ROLES = (*ROLES, COUNTERPART)
 
 
 def state_directory(environ: Mapping[str, str] = os.environ) -> Path:
-    """Where this host keeps what is its own, its identity among it: `RELAY_STATE`, or
-    the user's state directory."""
+    """Where this machine keeps what is its own: its identity as a host, its calls'
+    directories and the record of requests made from it. `RELAY_STATE`, or `relay` in
+    the user's state directory (`XDG_STATE_HOME`, or `~/.local/state`)."""
     named = environ.get("RELAY_STATE")
-    return Path(named) if named else Path(environ.get("HOME", "~")) / ".local/state/relay"
+    if named:
+        return Path(named)
+    state = environ.get("XDG_STATE_HOME") or str(Path(environ.get("HOME", "~")) / ".local/state")
+    return Path(state) / "relay"
 
 
 def codex_definitions(

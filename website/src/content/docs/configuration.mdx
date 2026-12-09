@@ -47,8 +47,7 @@ Every machine that runs a worker, the control plane, the dashboard or the `relay
 | `RELAY_DATABASE_SCHEMA` | A PostgreSQL schema to use instead of the default |
 | `RELAY_CONFIG` | A configuration file to read instead of `~/.config/relay/relay.toml` |
 | `RELAY_PROJECT` | The project a command means, when you are not in its checkout and do not pass `--project` |
-| `RELAY_STATE` | Where this machine keeps its own state, including its identity as a host (default `~/.local/state/relay`) |
-| `RELAY_STATE_DIR` | Where the record of requests made from this machine is kept, for `relay requests` (default `$XDG_STATE_HOME/relay`, or `~/.local/state/relay`) |
+| `RELAY_STATE` | Where this machine keeps its own state: its identity as a host, and the record of requests made from it that `relay requests` shows (default `$XDG_STATE_HOME/relay`, or `~/.local/state/relay`) |
 | `RELAY_DASHBOARD_TOKEN` | The dashboard's shared token, at least 32 characters, when a token is required |
 
 Relay does not read provider credentials. Claude and Codex are used through their own command-line tools and logins. Some commands refuse to send your source to Claude when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` is set, and the ingestion review refuses to use Codex when `OPENAI_API_KEY` or `CODEX_API_KEY` is set. A counterpart worker starts Codex with a reduced environment that does not pass those variables on, but Relay does not check which login the Codex CLI itself is using: make sure it is signed in with the account you mean.

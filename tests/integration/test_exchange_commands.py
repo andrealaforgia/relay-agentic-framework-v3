@@ -318,7 +318,7 @@ async def test_an_earlier_stale_extension_receipt_is_found_by_the_journal(
     from relay.cli import deciding, journal
     from relay.domain.story import Receipt
 
-    monkeypatch.setenv("RELAY_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("RELAY_STATE", str(tmp_path))
     journal.note(journal.journal_file(), ["extend", "F1", "1"], "an-installation", "vat", "r-old")
     async with database.connection() as connection:
         await connection.execute(

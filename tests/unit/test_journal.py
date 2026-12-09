@@ -57,7 +57,7 @@ def test_the_journal_is_in_the_users_state_directory_unless_told(tmp_path: Path)
     assert journal.journal_file({"HOME": "/home/po", "XDG_STATE_HOME": "/state"}) == Path(
         "/state/relay/requests.jsonl"
     )
-    assert journal.journal_file({"RELAY_STATE_DIR": str(tmp_path)}) == tmp_path / "requests.jsonl"
+    assert journal.journal_file({"RELAY_STATE": str(tmp_path)}) == tmp_path / "requests.jsonl"
 
 
 def test_a_record_cut_short_with_no_line_end_does_not_take_the_next_request_with_it(

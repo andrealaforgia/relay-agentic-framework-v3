@@ -30,7 +30,7 @@ class Operator:
         self.running, self.here = running, running.world.builder
         self.shell = {
             **running.environment,
-            "RELAY_STATE_DIR": str(state),
+            "RELAY_STATE": str(state),
             "RELAY_PROJECT": PROJECT,
         }
 

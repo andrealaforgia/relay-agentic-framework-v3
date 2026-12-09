@@ -135,7 +135,7 @@ def shell(namespace: str, tmp_path: Path) -> dict[str, str]:
         "RELAY_DATABASE_URL": DATABASE_URL,
         "RELAY_REDIS_URL": REDIS_URL,
         "RELAY_DATABASE_SCHEMA": namespace,
-        "RELAY_STATE_DIR": str(tmp_path / "state"),
+        "RELAY_STATE": str(tmp_path / "state"),
     }
 
 

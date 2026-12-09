@@ -32,10 +32,9 @@ class Request:
 
 
 def journal_file(environ: Mapping[str, str] = os.environ) -> Path:
-    if environ.get("RELAY_STATE_DIR"):
-        return Path(environ["RELAY_STATE_DIR"]) / "requests.jsonl"
-    state = environ.get("XDG_STATE_HOME") or str(Path(environ.get("HOME", "~")) / ".local/state")
-    return Path(state) / "relay" / "requests.jsonl"
+    from relay.runtime import state_directory
+
+    return state_directory(environ) / "requests.jsonl"
 
 
 def note(

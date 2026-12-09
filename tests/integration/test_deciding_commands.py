@@ -124,7 +124,7 @@ async def test_a_feature_is_started_its_roadmap_read_and_approved_from_the_comma
     handle = approved.printed.split()[1]
     again = desk.anyone("approve", gate[:8], "--request-id", handle)
     assert again.code == 0 and "as on record" in again.printed and "effective" in again.printed
-    noted = journal.read(Path(desk.shell["RELAY_STATE_DIR"]) / "requests.jsonl")
+    noted = journal.read(Path(desk.shell["RELAY_STATE"]) / "requests.jsonl")
     assert [(each.command[0], each.project) for each in noted] == [
         ("feature", PROJECT),
         ("approve", PROJECT),
@@ -927,7 +927,7 @@ async def test_a_request_of_another_installation_is_not_answered_from_this_one(
     gate = await world.roadmap(STANDARD_RATE)
     approved = desk.po("approve", str(gate))
     handle = approved.printed.split()[1]
-    file = Path(desk.shell["RELAY_STATE_DIR"]) / "requests.jsonl"
+    file = Path(desk.shell["RELAY_STATE"]) / "requests.jsonl"
     elsewhere = "01a20000-0000-7000-8000-00000000000b"
     file.write_text(
         "\n".join(
@@ -1083,7 +1083,7 @@ async def test_a_receipt_is_its_projects_and_a_feature_is_named_in_full(desk: De
     elsewhere = {
         **desk.shell,
         "RELAY_PROJECT": "another",
-        "RELAY_STATE_DIR": desk.shell["RELAY_STATE_DIR"] + "-2",
+        "RELAY_STATE": desk.shell["RELAY_STATE"] + "-2",
     }
     replayed = with_no_terminal(
         ["cancel", "F1", "--reason", "no longer wanted", "--request-id", handle],

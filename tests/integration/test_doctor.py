@@ -327,7 +327,7 @@ async def test_a_handle_of_another_installations_request_buys_nothing_from_this_
     from relay.cli import journal
 
     await authority.state_policy(enrolled, PASSPHRASE, "none applies here", "andrea")
-    file = Path(shell["RELAY_STATE_DIR"]) / "requests.jsonl"
+    file = Path(shell["RELAY_STATE"]) / "requests.jsonl"
     elsewhere = "01a20000-0000-7000-8000-00000000000b"
     probe = journal.note(file, ["doctor", "--boundary"], elsewhere, None)
     stating = journal.note(file, ["policy", "state", "whatever suits"], elsewhere, None)
@@ -499,14 +499,14 @@ async def test_a_handle_given_to_the_wrong_command_by_mistake_is_still_good_for_
     await authority.state_policy(enrolled, PASSPHRASE, "none applies here", "andrea")
     here = tmp_path / "vat"
     handle = with_no_terminal(["doctor", "--boundary"], shell, here).out.split()[1]
-    another = {**shell, "RELAY_STATE_DIR": str(tmp_path / "another-terminal")}
+    another = {**shell, "RELAY_STATE": str(tmp_path / "another-terminal")}
 
     mistaken = with_no_terminal(
         ["policy", "state", "whatever suits", "--request-id", handle], another, here
     )
 
     assert mistaken.code == 1 and "a request for something else" in mistaken.printed
-    assert journal.read(Path(another["RELAY_STATE_DIR"]) / "requests.jsonl") == []
+    assert journal.read(Path(another["RELAY_STATE"]) / "requests.jsonl") == []
     proper = with_no_terminal(["doctor", "--boundary", "--request-id", handle], another, here)
     assert "a request for something else" not in proper.printed
     assert "as on record" in proper.out and "run now" not in proper.out
