@@ -1,0 +1,28 @@
+---
+// How a feature is delivered, as built. Keep in step with how-relay-works.mdx.
+import Flow from './Flow.astro';
+---
+
+<Flow
+	id="delivery"
+	title="How Relay delivers a feature"
+	caption="How a feature is delivered. Boxes outlined in colour are yours to decide; shaded boxes are done by Relay's own code, with no model involved; the rest are agents."
+	steps={[
+		{ who: 'You', what: 'State a problem: relay feature start', kind: 'person' },
+		{ who: 'Analyst', what: 'Proposes a roadmap of small stories (a Codex counterpart may review it)' },
+		{ who: 'You', what: 'Approve the roadmap, or send it back', kind: 'person' },
+		{ who: 'Verifier', what: 'Names the next behaviour and registers its acceptance contract' },
+		{ who: 'Relay', what: 'Runs the contract on the trunk: it must fail as expected (red)', kind: 'relay' },
+		{ who: 'Builder', what: 'Changes the code, test first, until the contract would pass' },
+		{ who: 'Relay', what: 'Runs the contract on the candidate: it must pass (green)', kind: 'relay' },
+		{ who: 'QA and Sentinel', what: 'Review the same candidate, independently and in parallel' },
+		{ who: 'Relay', what: 'Runs the required checks and moves the trunk forward', kind: 'relay' },
+		{ who: 'Verifier and Analyst', what: 'Vouch the behaviours show the story; assess its outcome' },
+		{ who: 'You', what: 'Approve the story, reject it, or ask for changes', kind: 'person' },
+		{ who: 'Relay', what: 'After the last story: a final check of the feature on the trunk', kind: 'relay' },
+	]}
+	loops={[
+		{ from: 8, to: 3, label: 'next behaviour' },
+		{ from: 10, to: 3, label: 'next story' },
+	]}
+/>

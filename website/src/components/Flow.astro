@@ -1,0 +1,72 @@
+---
+// A vertical flow of steps, drawn as SVG from data, so that a diagram is changed by editing
+// a list rather than by moving shapes. Each step is one box; a loop is a dashed line on the
+// right from a later step back to an earlier one. Colours come from the theme, so the
+// diagram reads in light and dark alike.
+interface Step {
+	who: string;
+	what: string;
+	kind?: 'person' | 'relay' | 'agent';
+}
+interface Loop {
+	from: number;
+	to: number;
+	label: string;
+}
+interface Props {
+	id: string;
+	title: string;
+	caption: string;
+	steps: Step[];
+	loops?: Loop[];
+}
+
+const { id, title, caption, steps, loops = [] } = Astro.props;
+const boxX = 20;
+const boxW = 520;
+const boxH = 54;
+const gap = 22;
+const top = 10;
+const width = boxX + boxW + 30 + loops.length * 34 + 20;
+const y = (index: number) => top + index * (boxH + gap);
+const height = y(steps.length) - gap + top;
+const loopLanes = loops.map((_, index) => boxX + boxW + 30 + index * 34);
+const descriptionId = `${id}-desc`;
+const titleId = `${id}-title`;
+const describe = steps.map((step, index) => `${index + 1}. ${step.who}: ${step.what}`).join(' ') +
+	(loops.length ? ' ' + loops.map((loop) => `From step ${loop.from + 1} back to step ${loop.to + 1}: ${loop.label}.`).join(' ') : '');
+---
+
+<figure class="relay-diagram">
+	<svg viewBox={`0 0 ${width} ${height}`} role="img" aria-labelledby={`${titleId} ${descriptionId}`}>
+		<title id={titleId}>{title}</title>
+		<desc id={descriptionId}>{describe}</desc>
+		<defs>
+			<marker id={`${id}-arrow`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+				<path d="M 0 0 L 10 5 L 0 10 z" class="arrowhead" />
+			</marker>
+		</defs>
+		{steps.map((step, index) => (
+			<g>
+				<rect x={boxX} y={y(index)} width={boxW} height={boxH} rx="6" class={`box ${step.kind ?? 'agent'}`} />
+				<text x={boxX + 14} y={y(index) + 22} class="label" font-weight="600">{step.who}</text>
+				<text x={boxX + 14} y={y(index) + 42} class="small">{step.what}</text>
+				{index < steps.length - 1 && (
+					<line x1={boxX + boxW / 2} y1={y(index) + boxH} x2={boxX + boxW / 2} y2={y(index + 1) - 2} class="line" marker-end={`url(#${id}-arrow)`} />
+				)}
+			</g>
+		))}
+		{loops.map((loop, index) => {
+			const lane = loopLanes[index];
+			const fromY = y(loop.from) + boxH / 2;
+			const toY = y(loop.to) + boxH / 2 - 8;
+			return (
+				<g>
+					<path d={`M ${boxX + boxW} ${fromY} H ${lane} V ${toY} H ${boxX + boxW + 2}`} class="line dashed" marker-end={`url(#${id}-arrow)`} />
+					<text x={lane + 6} y={(fromY + toY) / 2} class="small" writing-mode="vertical-rl">{loop.label}</text>
+				</g>
+			);
+		})}
+	</svg>
+	<figcaption>{caption}</figcaption>
+</figure>

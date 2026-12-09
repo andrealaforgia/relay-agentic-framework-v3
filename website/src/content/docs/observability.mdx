@@ -1,0 +1,151 @@
+---
+title: Dashboard and observability
+description: How to see what Relay and its agents are doing, what they have decided and spent, and what is waiting or blocked, from the terminal and in a browser.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Relay keeps a complete record of what happens, and gives you several ways to look at it. None of them changes anything.
+
+| You want to know | Use |
+|---|---|
+| Where things stand, briefly | `relay status` |
+| What is waiting for you | `relay inbox`, then `relay show` |
+| What the agents are doing now | `relay watch` |
+| Everything that happened, in order | `relay ledger`, or `relay watch --events` |
+| What has been used and spent | `relay costs`, or `relay watch --tokens` |
+| What a call is doing, line by line | `relay logs`, while the tail is on |
+| All of it, in a browser | `relay dashboard` |
+| What is wrong with the setup | `relay doctor` |
+
+Most of these commands take `--json` and print the same facts as data.
+
+## The ledger
+
+The **ledger** is Relay's whole record: every transition, decision, call and outcome, as an event, in order. There is no other log. What is not in the ledger did not happen, as far as Relay is concerned.
+
+```sh
+relay ledger
+relay ledger --subject F1
+relay ledger --since 1520
+```
+
+`--subject` keeps only the events about one thing, such as a feature, story or behaviour. `--since` keeps only the events after the one with the given number, so that you can read on from where you stopped.
+
+Each event says what happened, to what, and who acted: you, a worker of a given role, the control plane. Some examples of event names: `feature.opened`, `behaviour.test_red_verified`, `behaviour.green_verified`, `behaviour.integrated`, `budget.exhausted`, `autonomy.approved`, `transport.unreachable`. Events record that something happened; what someone wrote, such as a reason or an answer, is kept with the item it belongs to.
+
+## Watching the agents
+
+```sh
+relay watch
+relay watch --events
+relay watch --tokens
+relay watch --once --json
+```
+
+`relay watch` draws a board of the project and redraws it every two seconds. It shows the control plane and each worker, whether each worker's lock is held (so whether Relay can see it alive), every feature with its stories and behaviours and their states, the calls in flight with their model and how long they have run, the work that is owed and who holds it, and what is waiting for you.
+
+`--events` follows the ledger, one line an event. `--tokens` follows what has been used. `--once` prints a view once and stops; `--feature F1` narrows it to one feature.
+
+## Approvals and blocked work
+
+Everything waiting for you is in one list:
+
+```sh
+relay inbox
+relay show 01a2228e
+```
+
+An item can be a roadmap or a story at its gate, a question, a parked call, a refused push, a failed final check, a roadmap waiting for a counterpart, or a budget that has been used up. Each has a short handle, and `relay show` prints it in full, exactly as you will decide it.
+
+`relay status` says where each feature, story and behaviour stands, and what is owed: which work is waiting for a worker or for the control plane, which is waiting until a provider's rate limit resets, and which is stopped by a pause, a question or a budget. These are separate stops, and lifting one leaves the others.
+
+## Costs: observed, estimated and unknown
+
+```sh
+relay costs
+relay costs F1
+relay costs F1 --summary
+relay costs --story S1
+```
+
+Relay keeps four things apart, because adding them together would say something untrue.
+
+**Calls**, counted once each, by role. Calls still running, and calls whose end is not known, are counted beside them and add nothing to the spend.
+
+**Tokens**, by role and by model, as the provider reported them. If a call did not report a counter, the total says `unknown`. It is never shown as zero.
+
+**What the provider charged**, as the provider reported it. If no call reported a charge, it says `unknown`; if only some did, it says the figure covers only those.
+
+**What Relay estimates**, from a dated table of list prices. Every such figure is labelled as an estimate, with the table that produced it.
+
+<Aside type="caution" title="An estimate is not your bill">
+Relay's estimates use published list prices for API use. If you use Claude through a subscription, your calls count against your plan's limits and are not billed this way at all. If you use an API account, your provider's invoice is the only authority on what you were charged: it may include discounts, caching, taxes or pricing changes that the table does not. A Codex call reports no price, so Relay shows its cost as unknown and says how many calls a figure leaves out.
+</Aside>
+
+A story's gate keeps the story's costs as they stood when the gate opened, because that is what you, or an autonomy policy, decided on. `relay costs --story S1` shows them as they stand now, which a late result may have added to. The roadmap's proposal and its review belong to the feature and to no story, so they are listed apart.
+
+## The log tail
+
+By default Relay keeps no log of what a call is doing while it runs. You can turn a tail on for a project, for a stated time:
+
+```sh
+relay logs on
+relay logs on --level text --minutes 15
+relay logs --follow
+relay logs --role builder --search "vat.py"
+relay logs --export tail.jsonl
+relay logs status
+relay logs off
+```
+
+**Nothing is captured until you turn it on,** with your passphrase, and it ends by itself: after 30 minutes by default, a day at most.
+
+**There are two levels.** `activity`, the default, shows what happens and nothing anyone wrote: a call launched and ended, a tool was called and whether it succeeded, how many characters the model wrote. `text` also shows what the model said, and each tool's input and output. That can include source code, file contents and command output.
+
+**Secrets are masked in the worker, before a line leaves it.** Relay masks values it knows are secret and text shaped like a secret. This is best effort: a secret of no known shape, written out by a model or a tool, will be shown. That is why `text` is not the default.
+
+**It is not a record.** Lines live in Redis and are deleted when the tail ends. The ledger records only that a tail was turned on or off, by whom and until when. Anyone who can run `relay logs` against the installation, or open the project's dashboard, can read the tail while it is on. `--export` writes to a new file only you can read.
+
+## The dashboard
+
+The dashboard shows a project in a browser. It reads, and decides nothing: every decision is still made with `relay` at a terminal, and the dashboard shows you the command for each.
+
+It is an optional extra. Install Relay with it, from the checkout, and start it:
+
+```sh
+uv tool install ".[dashboard]"
+relay dashboard
+```
+
+It listens on `http://127.0.0.1:8787` by default.
+
+### Its pages
+
+**Roadmap.** Every feature, with its stories, their acceptance criteria and their behaviours. For each feature, which story holds the project's place in delivery, what stops it, and who approves its stories: you, or an autonomy policy.
+
+**Ledger.** Events in order, the latest 200 with older ones a page back, and new ones as they are recorded. Filter by event, feature, story, behaviour, role, worker, provider, agent definition or call.
+
+**Conversations.** Reviews of roadmaps, the Interpreter's analyses by version, questions and how each was answered, decisions, and sessions. A review's page keeps apart its outcome, what you decided about it, and replies that arrived too late to count.
+
+**Understanding.** What Relay holds of an [ingested](/relay/ingest/) codebase: readiness by component with every gate, claims, behaviours, the project's commands in the sandbox, questions, and each run's progress. No source text is shown, nor any command's output. Progress is shown as stages done and owed; a percentage is of planned tasks, never of the codebase understood.
+
+**Usage and cost.** The project, each feature, each story, the Interpreter's sessions and each model, every figure marked as observed, estimated or unknown.
+
+**Operations.** What waits for you, each with the command that deals with it; workers and whether each is alive; work owed and who holds it; calls in flight; budgets; autonomy policies; and what Redis holds for each role, shown as transport and not as record.
+
+**Logs.** The live log tail, while it is on.
+
+### Who can read it
+
+**Local, the default.** It listens on your machine only. Anyone who can reach that address from your machine can read the project. On a shared machine, add `--require-token`.
+
+**Published.** `relay dashboard --public-origin https://relay.example` is for a dashboard behind a proxy that provides TLS. A token is then required, and Relay takes requests only from that proxy. Relay's own listener is plain HTTP: make sure only the proxy can reach it.
+
+**The token** is `RELAY_DASHBOARD_TOKEN`, at least 32 characters, typed into the dashboard's form once. It is one shared secret: there are no users and no roles.
+
+**What it never shows:** your passphrase, environment variables, provider session identifiers, a provider's raw report, the captured output of a test run, the project's source, or uncommitted bytes an ingestion run kept. Values Relay knows to be secret are masked wherever they would appear. Prose a model or a person wrote is shown, masked: masking finds only values it knows, so a statement that quotes a file is shown as it was written.
+
+## What is not built
+
+The specification describes OpenTelemetry traces and metrics across every process. They are not built: Relay's observability today is the ledger, the views on this page, and the optional log tail. See the [roadmap](/relay/roadmap/).

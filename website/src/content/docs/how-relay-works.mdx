@@ -1,0 +1,115 @@
+---
+title: How Relay works
+description: The path from a stated problem to a change on your trunk, and how agents, Relay's own code and the Product Owner share the work.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import DeliveryFlow from '../../components/DeliveryFlow.astro';
+
+Relay turns a problem you state into changes on your trunk, one small behaviour at a time. Several AI agents do the thinking and the writing. Relay's own code, which involves no model, decides whether each step has really been done. You make the decisions that are yours to make.
+
+This page follows a feature from start to finish. The [Agents](/relay/agents/) page describes each role in more detail, and [Architecture](/relay/architecture/) describes the processes that carry the work.
+
+## Three kinds of participant
+
+It helps to keep three kinds of participant apart, because Relay is built around the difference between them.
+
+**Agents** are AI models working in a role: the Analyst, the Verifier, the Builder, QA, the Sentinel, and the Interpreter you talk to. An agent reads what it is given and proposes something: a roadmap, a test, a change, a finding. What an agent proposes changes nothing by itself.
+
+**Relay** is the framework's own deterministic code. It decides whether a proposal is acceptable, runs every test itself, moves work from one state to the next, and integrates changes into your trunk. It never asks a model whether a step is allowed.
+
+**You**, the Product Owner, decide what only a person should decide: whether a plan is the right plan, whether a delivered story is what you wanted, and the answers to questions about the product.
+
+In the diagram below, boxes outlined in colour are yours, shaded boxes are Relay's own code, and the others are agents.
+
+<DeliveryFlow />
+
+## 1. A problem is stated
+
+A feature starts from a problem you state, in your own words:
+
+```sh
+relay feature start "vat.py prints the amount it is given. It must print the gross amount at 20% VAT."
+```
+
+You can also start from an analysis worked out with the **Interpreter** in a conversation (`relay session`). The Interpreter can explore the problem with you, ask about intent and constraints, and keep a versioned analysis that a feature can then start from. Either way, the problem is recorded exactly as you confirmed it, and every agent that works on the feature is given those words.
+
+## 2. The Analyst proposes a roadmap
+
+The **Analyst** turns the problem into a roadmap: a short list of user stories, each a small, valuable outcome with a few acceptance criteria. The specification suggests one to three as a guideline; nothing enforces a number. A story describes what someone will be able to do, not a programming task.
+
+If you have turned on a [counterpart review](/relay/claude-and-codex/), a second model on another provider reads exactly what you would be shown, and says whether it holds and why not. The Analyst answers each point, accepting or rebutting it, and they go back and forth for a few rounds at most. The roadmap then reaches you with the review beside it: agreed, not agreed (and what is still standing), or not reviewed. Agreement between two models is shown to you as information. It decides nothing.
+
+## 3. You approve the roadmap
+
+The roadmap waits in your inbox. You approve it, or send it back with a reason, and the Analyst revises it. Nothing is built from a roadmap you have not approved.
+
+## 4. The Verifier names a behaviour and its contract
+
+Stories are delivered one at a time. For the story in hand, the **Verifier** says what it needs next: one behaviour, an observable thing the software must do, such as "100 net is shown as 120 gross".
+
+With the behaviour comes its **acceptance contract**, registered before any code is written. A contract says three things:
+
+- how to launch the software, through its public entry point (for example, run `python vat.py 100`);
+- what must be observed when the behaviour works (for example, the output is `120.00`);
+- what is expected to be observed today, before the change (for example, the output is `100`).
+
+The contract is stored in Relay's database, not in your repository. No change to the code can alter, skip or weaken it.
+
+## 5. Relay checks the test fails for the right reason
+
+Relay launches your trunk, as it is, in an isolated container, and runs the contract. This is the **red** check, and it is strict. The software must launch, run to completion, not show the expected outcome, and show exactly the observation the Verifier said it would show today. A crash, a timeout, a missing file or any other unexpected observation is rejected with its reason.
+
+This matters because a test can fail for many reasons that have nothing to do with the behaviour: a typo in the test, a missing dependency, a broken environment. A test that fails for the wrong reason proves nothing when it later passes. Only a verified red releases the behaviour to the Builder.
+
+## 6. The Builder makes it pass
+
+The **Builder** is given the trunk to start from and changes the code until the contract would pass, working test first in small steps. It works in a workspace of its own, can write only there, and makes no commit itself. Relay keeps its workspace as a commit and publishes it as a **candidate**.
+
+The Builder does not decide whether it has succeeded.
+
+## 7. Relay checks the change makes it pass
+
+Relay launches the candidate in an isolated container and runs the same contract, in the same runtime. This is the **green** check: the expected outcome must be observed.
+
+<Aside>
+Red and green are judged by Relay observing a process from outside: its arguments, its input, its exit code and its output. A test framework's own report, or any file the software writes, counts for nothing at a gate. An agent cannot make a behaviour pass by writing a convincing report.
+</Aside>
+
+## 8. QA and the Sentinel review the candidate
+
+Two reviewers read the same pinned candidate, independently and at the same time. **QA** looks at the design of the tests: whether they assert something meaningful, whether they are isolated, whether they cover the behaviour. The **Sentinel** looks for security problems: secrets, injection, unsafe permissions, risky dependencies.
+
+Each finding has a severity. Findings of high or critical severity block the candidate: the Builder is asked to remediate, and the new candidate is checked and reviewed again. A review is bound to the exact candidate it read, so a review of an older candidate never approves a newer one.
+
+## 9. Relay integrates the change
+
+When the candidate is green and no blocking finding stands, Relay runs the required checks on that exact candidate, including the contracts of earlier behaviours already on the trunk, so that a change cannot pass its own test by breaking another's. It then moves the trunk forward to it, but only if the trunk is still the revision the red was observed on. If someone else moved the trunk meanwhile, the candidate no longer proves anything about the trunk as it is: the behaviour is reopened, so that its red is observed again on the new trunk and the change is built again from there. Only Relay's control plane ever updates the trunk; no agent holds that authority.
+
+Then the Verifier names the next behaviour, and steps 4 to 9 repeat until the Verifier says the story needs nothing more.
+
+## 10. The story is assessed and put to you
+
+The Verifier vouches that the behaviours now on the trunk, and no others, demonstrate the story's acceptance criteria. The Analyst then assesses, for you to read, whether they show the story's intended outcome, ending in a verdict: `met`, `not_met` or `inconclusive`.
+
+The story's gate opens in your inbox, showing what was demonstrated and the tests Relay observed passing. You approve it, reject it, or send it back with a reason. Only then is the next story released. With [autonomy](/relay/costs-budgets-autonomy/#autonomy) turned on, Relay may approve a story for you, within your limits, and only where the Analyst's verdict is `met`.
+
+## 11. The feature is checked as a whole
+
+After the last story is approved, Relay runs a final check on the trunk: every acceptance contract the trunk must still satisfy, run again. The feature is completed only if they all pass and the trunk has not moved in the meantime. If the check fails, it comes to you with what was observed, and you can ask for it to be run again or have the Analyst revise the roadmap.
+
+## Questions and decisions along the way
+
+At any point a role may find that your problem leaves something open: a rate that was not stated, a case nobody mentioned. It asks you instead of guessing. The question appears in your inbox, the work that depends on it waits, and your answer becomes a **decision in force** for the feature. Every agent working on the feature from then on is given it. If you later replace a decision, the owners of what was built on it (the Analyst for the roadmap, the Verifier for each contract) are asked whether their work still stands.
+
+## How agents communicate, and why it is not a chat room
+
+In many multi-agent systems, agents send messages to one another and the conversation itself drives the work. Relay does not work like that.
+
+Work is announced on Redis Streams, one queue per role, and a worker of that role takes it up. But the state of every feature, story and behaviour lives in PostgreSQL, and every transition is made by Relay's code in a database transaction that also records an event in the **ledger**. When agents do argue, as the Analyst and a counterpart do over a roadmap, the exchange is a structured protocol with numbered rounds, each reply bound to an exact version of what is under review, and a limit on rounds after which the disagreement comes to you. Reaching the limit is never treated as agreement.
+
+The difference matters when things go wrong. If a worker crashes, its machine loses power or Redis is restarted, nothing is lost: the record says what was owed, and the work is announced again. If an agent says something persuasive but untrue, it changes nothing, because no transition depends on what an agent says about its own work. [Architecture](/relay/architecture/) explains the mechanics.
+
+## What you can stop, and how
+
+You can pause a feature (`relay pause`), resume it, or cancel it for good. You can set [budgets](/relay/costs-budgets-autonomy/#budgets) on calls, tokens and cost for the project, a feature or a story. When a call ends in a way Relay cannot interpret, Relay does not pay for another one by itself: the call is parked and you decide whether to allow one more. [Troubleshooting](/relay/troubleshooting/) lists what can stop work and what to do about each.

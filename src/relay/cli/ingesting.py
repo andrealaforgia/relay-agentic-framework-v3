@@ -85,7 +85,7 @@ KEEPING = (
 def add_parser(commands: Any, which: str) -> None:
     ingesting = commands.add_parser(
         "ingest",
-        help="take an inventory of an existing repository: no model, nothing executed",
+        help="learn an existing repository: its inventory, claims, behaviours, tests and theory",
         description=f"{__doc__}\n\nA proposal:\n\n{claims.EXAMPLE}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -104,10 +104,19 @@ def add_parser(commands: Any, which: str) -> None:
     ingesting.add_argument("--include-dirty", action="store_true", help=KEEPING)
     ingesting.add_argument("--verify", default="none", help="none (the others are not built)")
     ingesting.add_argument(
-        "--collaboration", default="auto", help="recorded; no provider is called"
+        "--collaboration",
+        default="auto",
+        help="who reviews the run's claims: auto (Codex if it can be had, else Claude), "
+        "claude, or claude,codex (Codex or nothing)",
     )
-    ingesting.add_argument("--depth", default="standard", help="recorded; no provider is called")
-    ingesting.add_argument("--budget", help="recorded; no provider is called")
+    ingesting.add_argument(
+        "--depth", default="standard", help="recorded on the run; nothing uses it yet"
+    )
+    ingesting.add_argument(
+        "--budget",
+        help="for limit: the most the run's calls may cost in USD at API prices, or none; "
+        "on a new run: recorded",
+    )
     ingesting.add_argument(
         "--at-this-commit",
         action="store_true",

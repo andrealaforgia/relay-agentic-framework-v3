@@ -1,0 +1,79 @@
+---
+title: Budgets and autonomy
+description: Reference for relay budget show, set and raise, and relay autonomy show, on and off.
+---
+
+import Command from '../../../components/Command.astro';
+
+[Costs, budgets and autonomy](/relay/costs-budgets-autonomy/) explains how these work. Every command here except `show` takes your passphrase.
+
+## relay budget show
+
+Every budget as it stands: limits, what has been used, how many calls a cost figure leaves out because their price is unknown, and calls not yet ended.
+
+<Command name="relay budget show" />
+
+```sh
+relay budget show
+```
+
+## relay budget set
+
+Sets a budget for the whole project, a feature or a story, or changes its limits. Every budget has a limit on calls. A limit you do not name stays as it is; `none` removes a cost or token limit. What was used stays used.
+
+<Command name="relay budget set" />
+
+```sh
+relay budget set --whole-project --calls 200 --cost 20
+relay budget set --feature F1 --calls 60
+relay budget set --story S1 --calls 20 --tokens 2000000
+relay budget set --feature F1 --cost none
+```
+
+Cost is in US dollars at API prices: a measure of use, not a bill. A budget set at or below what is already used stops its work at once. A budget cannot be removed.
+
+## relay budget raise
+
+Changes the limits of a budget that is used up, from its item in `relay inbox`. Work resumes within the new limits.
+
+<Command name="relay budget raise" />
+
+```sh
+relay budget raise 01a2251f --calls 11
+```
+
+With 9 of 10 calls used, raising the limit to 11 leaves 2. A raise is of the stop you were shown: if that stop has ended meanwhile, the raise is stale and changes nothing.
+
+## relay autonomy show
+
+Each feature's autonomy policy as it stands, and which limit ended it, if one did.
+
+<Command name="relay autonomy show" />
+
+```sh
+relay autonomy show
+relay autonomy show F1
+```
+
+## relay autonomy on
+
+Lets Relay approve up to N of a feature's story gates for you, where the Analyst's assessment ends in the verdict `met`. It never approves roadmaps, answers questions, retries parked calls or raises budgets.
+
+<Command name="relay autonomy on" />
+
+```sh
+relay autonomy on F1 --stories 2
+relay autonomy on F1 --stories 3 --hours 8 --retries 5 --findings 10 --cost 5
+```
+
+Reaching any limit ends the policy, and the next gate waits for you. `--cost` is strict: one call whose cost is unknown, such as a Codex call, and every later gate waits for you. Setting it again replaces the policy with a new revision.
+
+## relay autonomy off
+
+Every story gate of the feature waits for you again.
+
+<Command name="relay autonomy off" />
+
+```sh
+relay autonomy off F1
+```

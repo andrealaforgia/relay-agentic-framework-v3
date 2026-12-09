@@ -1,0 +1,116 @@
+---
+title: Principles
+description: The ideas behind Relay's design, why each one matters when AI agents take part in building software, and what each one costs.
+tableOfContents:
+  maxHeadingLevel: 2
+---
+
+Relay is opinionated. It is built on a handful of engineering principles that long predate AI agents, and on the view that those principles matter more, not less, when much of the work is done by models that write fluently and are sometimes wrong.
+
+This page explains each principle, shows where it appears in Relay, and says what it costs. None of them guarantees good software. They make mistakes cheaper to find and easier to correct, which is a more modest and more honest claim.
+
+## Collaboration over isolation
+
+Good software is rarely the work of one mind. It comes from people who discuss a problem, disagree about it, and arrive at an understanding they share. A single model asked to write code is working alone, however capable it is. It has nobody to notice that it misread the requirement.
+
+Relay gives each part of the work to a different role and makes them depend on one another's output. The Verifier decides how a behaviour will be shown to work before the Builder starts. QA and the Sentinel read the Builder's change without having written it. A counterpart from another provider can challenge the Analyst's roadmap, and the Analyst must answer each point: accept it, or rebut it and say why.
+
+Collaboration here means more than passing documents along a chain. A challenge must name what it challenges and give a reason. An answer must address the challenge. Each reply is bound to the exact version of what it is about, so nobody is arguing about a draft that has since changed.
+
+**An example.** The Analyst proposes a roadmap whose first story is "the user can manage their invoices". A counterpart challenges it: the story covers creating, editing, deleting and exporting invoices, and is too large to deliver and review as one piece. The Analyst accepts and splits it. When the roadmap reaches you, you see the challenge, the answer and the round in which it was settled.
+
+**The cost.** More calls, more time, and more to read. A counterpart review of one roadmap can take several rounds. For a trivial change, this is more process than it needs, which is why a counterpart is optional and off by default.
+
+## Understanding before implementation
+
+Writing code is not where software development starts. It starts with understanding the problem: who needs what, why, under which constraints, and what would count as done. A model that is given a vague request will produce something plausible. Plausible is not the same as right, and the gap is often found only when someone uses the result.
+
+In Relay, the first agent you meet does not write code. The Interpreter helps you shape the problem and keeps its analysis in versions. The Analyst plans in user stories, each an outcome someone needs. When a role finds that something it needs to know was never decided, such as which VAT rate applies to exports, it asks you instead of inventing an answer, and the work that depends on it waits.
+
+Understanding is allowed to change. A decision you make becomes a decision in force for the feature; if you replace it later, the owners of the work built on it are asked whether that work still stands.
+
+**An example.** You ask for "a script that prints the price with VAT". The Verifier, specifying the first behaviour, cannot tell whether amounts should be rounded to two decimal places or printed as computed. It asks. You answer "round half up to two places", and that answer is given to every role that works on the feature from then on.
+
+**The cost.** Questions interrupt you, and work waits while they are open. Relay asks only about what is actually unresolved, but it will not guess to save you the interruption.
+
+## Behaviour over tasks
+
+Progress in Relay is measured in observable behaviours, not tasks completed or lines written. A behaviour is something the software does that someone can see: "100 net is shown as 120 gross". A task is something a developer does: "add a multiply function". A task list can be finished while the software still does not do what was needed. A behaviour is either observed or it is not.
+
+Each story is broken into behaviours, one at a time. How the code is organised to produce each behaviour is left to emerge while it is built and reviewed, rather than being dictated up front.
+
+**An example.** A story says "a shopper sees the total with VAT". Its first behaviour is "a standard-rated amount is shown with 20% added". The second, once the first is on the trunk, is "a zero-rated amount is shown unchanged". Neither says how the code should be structured. Both can be checked by running the program and looking at its output.
+
+**The cost.** Some work is not naturally expressed as an externally visible behaviour: an internal refactoring, a performance improvement that nothing yet measures. Relay's process fits these less well, and today its only way of observing a behaviour is to launch a process and look at what it prints and how it exits.
+
+## Test first
+
+Relay follows Acceptance Test-Driven Development and Test-Driven Development. Before any code is written for a behaviour, the Verifier registers an acceptance contract: how to launch the software, what must be seen when the behaviour works, and what is seen today. Relay then runs it against the current trunk and requires it to fail in exactly the expected way. Only then does the Builder start, working test first in small steps of its own.
+
+Insisting on a verified failure first is what makes the later pass mean something. A test that has never been seen to fail may not be testing anything. A test that fails because of a typo, a missing dependency or a broken environment will "pass" once those are fixed, whether or not the behaviour was built.
+
+The Verifier owns the contract. It is stored in Relay's database, not the repository, so the Builder cannot weaken, skip or rewrite it, whether by accident or because doing so is the easiest way to get to green.
+
+**An example.** The contract for "100 net is shown as 120 gross" says: run `python vat.py 100`; expect `120.00`; today, expect `100`. If the trunk instead crashes with a syntax error, the red is rejected with that reason, and the Builder is not started on a test that cannot tell success from failure.
+
+**The cost.** Writing the contract first takes a call before any code exists, and a contract that is wrong must be rewritten before work can go on. Tests remain evidence that specific cases work, not proof that the software is correct.
+
+## Small changes and fast feedback
+
+Relay delivers one behaviour at a time and integrates each into the trunk as soon as it is green and reviewed. It does not hold work on long-lived branches, and it does not require pull requests or a manual merge step. This is continuous integration and trunk-based development, applied to agents.
+
+Small steps keep mistakes small. A change that adds one behaviour is easy to review and easy to reason about. If it is wrong, little was built on it. If the trunk moves while a change is being checked, the change is checked again against the new trunk rather than merged on the assumption that nothing important changed.
+
+You see progress at the end of each story, not at the end of the feature, and can redirect the work while it is still cheap to do so.
+
+**The cost.** More integrations, more checks, and more calls than building everything and checking once at the end. A project whose checks are slow will feel this more. And only one feature is delivered at a time in a project; others wait their turn.
+
+## Evidence over confidence
+
+Models are fluent and confident, and confidence is not evidence. An agent saying "all tests pass" tells you nothing about whether they do.
+
+Relay never takes an agent's word for whether a step succeeded. It launches the software itself, in an isolated container with no network, and observes from outside what the process does. A test framework's own report, or a file the software writes, counts for nothing at a gate: the evidence is the process's exit code and output, judged against what was registered in advance. Integration, the final check of a feature, and every gate decision are Relay's own code.
+
+The same holds for understanding an existing codebase. A claim about the code must cite the lines it rests on, and Relay checks that those lines exist. It also says what it did not check: that the lines exist does not show they support the claim.
+
+Agreement between models is not evidence either. Two models can be wrong in the same way. Relay records what each said and whether they agreed, and shows it to you as information, not as proof.
+
+**An example.** A Builder reports that its change makes the behaviour pass. Relay runs the contract on the Builder's candidate and sees `100` printed, not `120.00`. The candidate is not green, whatever the Builder said, and the work goes on.
+
+**The cost.** Running everything in containers is slower than trusting a report, and Relay needs Docker. Some things cannot be observed by launching a process, and today Relay has no other way to observe them.
+
+## Human judgement remains essential
+
+AI agents can investigate, propose and implement. They should not decide what the product is for. In Relay, product decisions stay with you, the Product Owner.
+
+You approve each roadmap before anything is built, and by default you approve each story when it is delivered. You answer the questions agents raise. Every decision is shown to you as it will be recorded and is confirmed with a passphrase read from your terminal, never from an argument, a file or standard input, so that an agent cannot make a decision in your name.
+
+Autonomous execution is a choice you make explicitly, for one feature, within limits you set: how many stories, for how long, at what cost. Even then, Relay approves a story only when the Analyst's assessment is that its outcome was met. It never approves a roadmap, answers a question or raises a budget on your behalf.
+
+**The cost.** Relay stops and waits for you. Work that could have continued sits in your inbox until you get to it. That is the trade: your attention, in exchange for the software doing what you meant.
+
+## Independent review
+
+A review is useful only if it is independent. A reviewer that knows what the author intended, or that is shown the author's justification, tends to see what it is told to see.
+
+QA and the Sentinel each get their own export of the same candidate and review it without seeing each other's findings. A counterpart reviewing a roadmap is shown exactly what you would be shown and nothing else. When claims about an existing codebase are reviewed, the reviewer is given each claim and its cited lines, but not who made the claim or how confident they were.
+
+Claude and Codex can examine the same work independently. The point of using two providers is not that two votes are better than one, but that different models make different mistakes, and a challenge from one can expose a weakness in the other's work.
+
+**The cost.** Independent reviews duplicate effort, and a second provider means a second account and a second command-line tool to keep working. A review from another provider whose price Relay cannot see can only be bounded by a number of calls.
+
+## Continuous learning
+
+Relay keeps an explicit, evolving understanding of the software it works on. For a codebase it did not write, [ingestion](/relay/ingest/) builds a first **theory**: claims about the architecture and behaviour, each with its evidence, how sure it is, and what is still unknown. As the code changes, a refresh brings that theory up to date, marking what the change may have invalidated rather than silently carrying it forward.
+
+Understanding is also built as Relay works. Delivered behaviours, their contracts, the decisions you made and the reviews of each change are all kept, and each later piece of work is given what is relevant to it.
+
+**The cost.** A theory is only as good as its evidence, and keeping it current takes calls. Relay is explicit that much of what it records is inferred from reading code, not observed by running it.
+
+## Simplicity and transparency
+
+Agent systems can hide a great deal behind an impressive conversation. Relay tries to do the opposite: its rules, decisions, costs, events and evidence are all on record, and you can inspect them.
+
+Every transition is recorded as an event in the ledger, which is Relay's whole record: what is not in the ledger did not happen, as far as Relay is concerned. `relay costs` keeps calls, tokens, what the provider charged and what Relay estimates apart, and shows an unknown value as unknown rather than as zero. Every gate shows what it rests on. The dashboard shows the command for any action it describes, and decides nothing itself.
+
+**The cost.** Transparency produces a lot of information, and it is not always short. Relay's output prefers saying exactly what is known to saying something reassuring.

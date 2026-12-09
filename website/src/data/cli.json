@@ -1,0 +1,3361 @@
+{
+  "schema": "relay.docs.cli/1",
+  "commands": [
+    {
+      "command": "relay up",
+      "help": "run the control plane",
+      "usage": "relay up [-h]",
+      "arguments": [],
+      "subcommands": []
+    },
+    {
+      "command": "relay worker",
+      "help": "run a worker",
+      "usage": "relay worker [-h] {start} ...",
+      "arguments": [],
+      "subcommands": [
+        "start"
+      ]
+    },
+    {
+      "command": "relay worker start",
+      "help": "serve one role",
+      "usage": "relay worker start [-h] --role {analyst,verifier,builder,qa,sentinel,counterpart}",
+      "arguments": [
+        {
+          "flags": [
+            "--role"
+          ],
+          "name": "role",
+          "metavar": "ROLE",
+          "required": true,
+          "repeatable": false,
+          "choices": [
+            "analyst",
+            "verifier",
+            "builder",
+            "qa",
+            "sentinel",
+            "counterpart"
+          ],
+          "nargs": null,
+          "help": "the role it serves"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay init",
+      "help": "set the installation up, register this checkout's project, set the passphrase",
+      "usage": "relay init [-h] [--project PROJECT] [--repository REPOSITORY] [--trunk TRUNK] [--workspaces WORKSPACES] [--mirrors MIRRORS] [--image IMAGE] [--definitions DEFINITIONS]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project's id (default: the checkout's name)"
+        },
+        {
+          "flags": [
+            "--repository"
+          ],
+          "name": "repository",
+          "metavar": "REPOSITORY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the repository's address (default: the one remote)"
+        },
+        {
+          "flags": [
+            "--trunk"
+          ],
+          "name": "trunk",
+          "metavar": "TRUNK",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the trunk branch (default: the branch checked out)"
+        },
+        {
+          "flags": [
+            "--workspaces"
+          ],
+          "name": "workspaces",
+          "metavar": "WORKSPACES",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "where runs work (outside the home directory)"
+        },
+        {
+          "flags": [
+            "--mirrors"
+          ],
+          "name": "mirrors",
+          "metavar": "MIRRORS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "where Relay keeps its copies of repositories"
+        },
+        {
+          "flags": [
+            "--image"
+          ],
+          "name": "image",
+          "metavar": "IMAGE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the oracle's container image (default python:3.14-alpine)"
+        },
+        {
+          "flags": [
+            "--definitions"
+          ],
+          "name": "definitions",
+          "metavar": "DEFINITIONS",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "a directory of agent definitions"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay passphrase",
+      "help": "change the Product Owner's passphrase",
+      "usage": "relay passphrase [-h] [--request-id REQUEST_ID]",
+      "arguments": [
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay policy",
+      "help": "the operator's statement of remote policy",
+      "usage": "relay policy [-h] {state,show} ...",
+      "arguments": [],
+      "subcommands": [
+        "state",
+        "show"
+      ]
+    },
+    {
+      "command": "relay policy state",
+      "help": "state it, with the passphrase",
+      "usage": "relay policy state [-h] [--request-id REQUEST_ID] [--counterpart-host] statement",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "statement",
+          "metavar": "statement",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what remote policy applies to this host, in words"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [
+            "--counterpart-host"
+          ],
+          "name": "counterpart_host",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for this host as a counterpart, by its identity: no other host's statement serves"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay policy show",
+      "help": "show the statement in force",
+      "usage": "relay policy show [-h] [--counterpart-host]",
+      "arguments": [
+        {
+          "flags": [
+            "--counterpart-host"
+          ],
+          "name": "counterpart_host",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for this host as a counterpart, by its identity: no other host's statement serves"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay counterpart",
+      "help": "the counterpart's review of roadmaps: show it, or set it",
+      "usage": "relay counterpart [-h] {show,set,extend} ...",
+      "arguments": [],
+      "subcommands": [
+        "show",
+        "set",
+        "extend"
+      ]
+    },
+    {
+      "command": "relay counterpart show",
+      "help": "as it is set, and each review under way",
+      "usage": "relay counterpart show [-h] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay counterpart set",
+      "help": "set it for reviews that start later, with the passphrase",
+      "usage": "relay counterpart set [-h] [--policy {required,best_effort,disabled}] [--provider {codex}] [--model MODEL] [--effort {minimal,low,medium,high,xhigh}] [--calls CALLS] [--rounds ROUNDS] [--patience PATIENCE] [--request-id REQUEST_ID]",
+      "arguments": [
+        {
+          "flags": [
+            "--policy"
+          ],
+          "name": "policy",
+          "metavar": "POLICY",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "required",
+            "best_effort",
+            "disabled"
+          ],
+          "nargs": null,
+          "help": "what happens when no counterpart can be had: wait, go on without, or never ask"
+        },
+        {
+          "flags": [
+            "--provider"
+          ],
+          "name": "provider",
+          "metavar": "PROVIDER",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "codex"
+          ],
+          "nargs": null,
+          "help": "the counterpart's provider"
+        },
+        {
+          "flags": [
+            "--model"
+          ],
+          "name": "model",
+          "metavar": "MODEL",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the model asked for"
+        },
+        {
+          "flags": [
+            "--effort"
+          ],
+          "name": "effort",
+          "metavar": "EFFORT",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "nargs": null,
+          "help": "how hard it reasons"
+        },
+        {
+          "flags": [
+            "--calls"
+          ],
+          "name": "calls",
+          "metavar": "CALLS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most calls one review may make (D-16)"
+        },
+        {
+          "flags": [
+            "--rounds"
+          ],
+          "name": "rounds",
+          "metavar": "ROUNDS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most rounds one review may have"
+        },
+        {
+          "flags": [
+            "--patience"
+          ],
+          "name": "patience",
+          "metavar": "PATIENCE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "seconds a round waits for a counterpart worker (D-18)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay counterpart extend",
+      "help": "allow a feature's roadmap review more calls (as `relay extend`)",
+      "usage": "relay counterpart extend [-h] [--project PROJECT] [--request-id REQUEST_ID] FEATURE CALLS",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "CALLS",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "how many more calls"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay requests",
+      "help": "the requests made from this machine, to repeat one",
+      "usage": "relay requests [-h]",
+      "arguments": [],
+      "subcommands": []
+    },
+    {
+      "command": "relay logs",
+      "help": "what this project's calls are doing, while you have its log tail turned on",
+      "usage": "relay logs [-h] [--level {activity,text}] [--minutes MINUTES] [--follow] [--role ROLE] [--worker WORKER] [--call CALL] [--search TEXT] [--export FILE] [--json] [--project PROJECT] [--request-id REQUEST_ID] [{on,off,status}]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "doing",
+          "metavar": "doing",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "on",
+            "off",
+            "status"
+          ],
+          "nargs": "?",
+          "help": "turn the tail on or off, or say how it stands (default: read its lines)"
+        },
+        {
+          "flags": [
+            "--level"
+          ],
+          "name": "level",
+          "metavar": "LEVEL",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "activity",
+            "text"
+          ],
+          "nargs": null,
+          "help": "on: what happens (activity, the default), or also what is written (text)"
+        },
+        {
+          "flags": [
+            "--minutes"
+          ],
+          "name": "minutes",
+          "metavar": "MINUTES",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "on: for how long (default: 30)"
+        },
+        {
+          "flags": [
+            "--follow"
+          ],
+          "name": "follow",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "stay, and print new lines"
+        },
+        {
+          "flags": [
+            "--role"
+          ],
+          "name": "role",
+          "metavar": "ROLE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only this role's lines"
+        },
+        {
+          "flags": [
+            "--worker"
+          ],
+          "name": "worker",
+          "metavar": "WORKER",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only this worker's lines"
+        },
+        {
+          "flags": [
+            "--call"
+          ],
+          "name": "call",
+          "metavar": "CALL",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only this call's lines"
+        },
+        {
+          "flags": [
+            "--search"
+          ],
+          "name": "search",
+          "metavar": "TEXT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only lines containing this"
+        },
+        {
+          "flags": [
+            "--export"
+          ],
+          "name": "export",
+          "metavar": "FILE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "write the lines kept now to a new file that only you can read"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "each line as JSON"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is done again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay dashboard",
+      "help": "serve this project's roadmap and ledger to a browser (reads; decides nothing)",
+      "usage": "relay dashboard [-h] [--port PORT] [--bind BIND] [--public-origin https://HOST] [--trusted-proxy ADDRESS] [--require-token] [--project PROJECT]",
+      "arguments": [
+        {
+          "flags": [
+            "--port"
+          ],
+          "name": "port",
+          "metavar": "PORT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the port to listen on (default: 8787)"
+        },
+        {
+          "flags": [
+            "--bind"
+          ],
+          "name": "bind",
+          "metavar": "BIND",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the address to listen on (default: 127.0.0.1)"
+        },
+        {
+          "flags": [
+            "--public-origin"
+          ],
+          "name": "public_origin",
+          "metavar": "https://HOST",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "where a TLS proxy publishes it: then a token is required, and requests are taken from that proxy alone"
+        },
+        {
+          "flags": [
+            "--trusted-proxy"
+          ],
+          "name": "trusted_proxy",
+          "metavar": "ADDRESS",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "a proxy, other than one on this machine, that requests may come from"
+        },
+        {
+          "flags": [
+            "--require-token"
+          ],
+          "name": "require_token",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "ask for the token on a local dashboard too (RELAY_DASHBOARD_TOKEN)"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay autonomy",
+      "help": "let Relay approve a feature's story gates without you, within limits",
+      "usage": "relay autonomy [-h] {show,on,off} ...",
+      "arguments": [],
+      "subcommands": [
+        "show",
+        "on",
+        "off"
+      ]
+    },
+    {
+      "command": "relay autonomy show",
+      "help": "each feature's policy as it stands",
+      "usage": "relay autonomy show [-h] [--json] [--project PROJECT] [feature]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "feature",
+          "metavar": "feature",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "one feature (default: every one)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay autonomy on",
+      "help": "approve up to N of a feature's story gates whose assessment's verdict is met",
+      "usage": "relay autonomy on [-h] --stories STORIES [--hours HOURS] [--cost COST] [--retries RETRIES] [--findings FINDINGS] [--project PROJECT] [--request-id REQUEST_ID] FEATURE",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [
+            "--stories"
+          ],
+          "name": "stories",
+          "metavar": "STORIES",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "how many story gates, at most"
+        },
+        {
+          "flags": [
+            "--hours"
+          ],
+          "name": "hours",
+          "metavar": "HOURS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for how long, by the clock, from now"
+        },
+        {
+          "flags": [
+            "--cost"
+          ],
+          "name": "cost",
+          "metavar": "COST",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "up to this cost, in US dollars at API prices (use, not a bill)"
+        },
+        {
+          "flags": [
+            "--retries"
+          ],
+          "name": "retries",
+          "metavar": "RETRIES",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "until this many calls have given nothing"
+        },
+        {
+          "flags": [
+            "--findings"
+          ],
+          "name": "findings",
+          "metavar": "FINDINGS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "until this many findings have been raised"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is done again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay autonomy off",
+      "help": "every story gate waits for you again",
+      "usage": "relay autonomy off [-h] [--project PROJECT] [--request-id REQUEST_ID] FEATURE",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is done again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay budget",
+      "help": "what a project, a feature or a story may use, and what it has used",
+      "usage": "relay budget [-h] {show,set,raise} ...",
+      "arguments": [],
+      "subcommands": [
+        "show",
+        "set",
+        "raise"
+      ]
+    },
+    {
+      "command": "relay budget show",
+      "help": "every budget as it stands",
+      "usage": "relay budget show [-h] [--project PROJECT] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay budget set",
+      "help": "set a scope's budget, or change its limits: what was used stays used",
+      "usage": "relay budget set [-h] (--whole-project | --feature FEATURE | --story STORY) [--calls CALLS] [--cost COST] [--tokens TOKENS] [--project PROJECT] [--request-id REQUEST_ID]",
+      "arguments": [
+        {
+          "flags": [
+            "--whole-project"
+          ],
+          "name": "whole_project",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project's own budget"
+        },
+        {
+          "flags": [
+            "--feature"
+          ],
+          "name": "feature",
+          "metavar": "FEATURE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a feature's budget"
+        },
+        {
+          "flags": [
+            "--story"
+          ],
+          "name": "story",
+          "metavar": "STORY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a story's budget"
+        },
+        {
+          "flags": [
+            "--calls"
+          ],
+          "name": "calls",
+          "metavar": "CALLS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most calls: every budget has this. Not named, it stays as it is"
+        },
+        {
+          "flags": [
+            "--cost"
+          ],
+          "name": "cost",
+          "metavar": "COST",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most cost, in US dollars at API prices (use, not a bill); `none` for no such limit. Not named, it stays as it is"
+        },
+        {
+          "flags": [
+            "--tokens"
+          ],
+          "name": "tokens",
+          "metavar": "TOKENS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most tokens; `none` for no such limit. Not named, it stays"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is done again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay budget raise",
+      "help": "change the limits of a budget that is used up, from its item in `relay inbox`",
+      "usage": "relay budget raise [-h] [--calls CALLS] [--cost COST] [--tokens TOKENS] [--project PROJECT] [--request-id REQUEST_ID] ITEM",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, as `relay inbox` names it"
+        },
+        {
+          "flags": [
+            "--calls"
+          ],
+          "name": "calls",
+          "metavar": "CALLS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most calls: every budget has this. Not named, it stays as it is"
+        },
+        {
+          "flags": [
+            "--cost"
+          ],
+          "name": "cost",
+          "metavar": "COST",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most cost, in US dollars at API prices (use, not a bill); `none` for no such limit. Not named, it stays as it is"
+        },
+        {
+          "flags": [
+            "--tokens"
+          ],
+          "name": "tokens",
+          "metavar": "TOKENS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the most tokens; `none` for no such limit. Not named, it stays"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is done again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay doctor",
+      "help": "what would stop Relay working here, and what to do about each",
+      "usage": "relay doctor [-h] [--json] [--boundary] [--retry ATTEMPT] [--counterpart] [--calls CALLS] [--review FEATURE] [--exchange EXCHANGE] [--project PROJECT] [--request-id REQUEST_ID]",
+      "arguments": [
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        },
+        {
+          "flags": [
+            "--boundary"
+          ],
+          "name": "boundary",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "run the boundary suite where no fresh pass is on record (paid calls)"
+        },
+        {
+          "flags": [
+            "--retry"
+          ],
+          "name": "retry",
+          "metavar": "ATTEMPT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "buy another run for an uncertain one"
+        },
+        {
+          "flags": [
+            "--counterpart"
+          ],
+          "name": "counterpart",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --boundary: try the counterpart's bounds on this host (paid calls)"
+        },
+        {
+          "flags": [
+            "--calls"
+          ],
+          "name": "calls",
+          "metavar": "CALLS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --counterpart: the most calls the suite may make (D-16)"
+        },
+        {
+          "flags": [
+            "--review"
+          ],
+          "name": "review",
+          "metavar": "FEATURE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --counterpart: try the profile of this feature's review under way"
+        },
+        {
+          "flags": [
+            "--exchange"
+          ],
+          "name": "exchange",
+          "metavar": "EXCHANGE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --review: the review it must be, refused if another has replaced it"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, nothing is run again"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay status",
+      "help": "where each feature, story and behaviour stands, and what is owed",
+      "usage": "relay status [-h] [--project PROJECT] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay inbox",
+      "help": "everything waiting for the Product Owner",
+      "usage": "relay inbox [-h] [--project PROJECT] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay show",
+      "help": "one item of the inbox in full, as it will be decided on",
+      "usage": "relay show [-h] [--project PROJECT] [--json] ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay roadmap",
+      "help": "a feature's roadmap, and whether a proposal is waiting",
+      "usage": "relay roadmap [-h] [--project PROJECT] [--json] [feature]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        },
+        {
+          "flags": [],
+          "name": "feature",
+          "metavar": "feature",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "the feature, such as F1 (default: every one)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay ledger",
+      "help": "the events of the project, in order",
+      "usage": "relay ledger [-h] [--project PROJECT] [--json] [--subject SUBJECT] [--since SINCE]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        },
+        {
+          "flags": [
+            "--subject"
+          ],
+          "name": "subject",
+          "metavar": "SUBJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only the events about this"
+        },
+        {
+          "flags": [
+            "--since"
+          ],
+          "name": "since",
+          "metavar": "SINCE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only events after this one, by its number"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay approve",
+      "help": "approve what is put to you at a gate",
+      "usage": "relay approve [-h] [--project PROJECT] [--request-id REQUEST_ID] ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay request-changes",
+      "help": "send a proposal back, saying why",
+      "usage": "relay request-changes [-h] [--project PROJECT] [--request-id REQUEST_ID] --reason REASON ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why, in words, kept on record"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay reject",
+      "help": "reject a story, at its gate or at work, saying why",
+      "usage": "relay reject [-h] [--project PROJECT] [--request-id REQUEST_ID] --reason REASON ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why, in words, kept on record"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay retry",
+      "help": "allow another try: a call, a refused push, a final check",
+      "usage": "relay retry [-h] [--project PROJECT] [--request-id REQUEST_ID] [--reason REASON] ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why, in words, kept on record"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay set-aside",
+      "help": "leave work stopped and take its question out of the inbox",
+      "usage": "relay set-aside [-h] [--project PROJECT] [--request-id REQUEST_ID] ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay answer",
+      "help": "answer a question a role asked",
+      "usage": "relay answer [-h] [--project PROJECT] [--request-id REQUEST_ID] ITEM TEXT",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        },
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "TEXT",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "your answer"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay replace-decision",
+      "help": "replace a decision in force with another",
+      "usage": "relay replace-decision [-h] [--project PROJECT] [--request-id REQUEST_ID] ITEM TEXT",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        },
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "TEXT",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the decision that replaces it"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay pause",
+      "help": "pause a feature, saying why",
+      "usage": "relay pause [-h] [--project PROJECT] [--request-id REQUEST_ID] --reason REASON FEATURE",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why, in words, kept on record"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay resume",
+      "help": "resume a paused feature",
+      "usage": "relay resume [-h] [--project PROJECT] [--request-id REQUEST_ID] FEATURE",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay cancel",
+      "help": "cancel a feature for good, saying why",
+      "usage": "relay cancel [-h] [--project PROJECT] [--request-id REQUEST_ID] --reason REASON FEATURE",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why, in words, kept on record"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay waive",
+      "help": "go on without the counterpart's review a roadmap is waiting for",
+      "usage": "relay waive [-h] [--project PROJECT] [--request-id REQUEST_ID] ITEM",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the item, by its handle in `relay inbox`"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay extend",
+      "help": "allow a feature's roadmap review more counterpart calls",
+      "usage": "relay extend [-h] [--project PROJECT] [--request-id REQUEST_ID] FEATURE CALLS",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "FEATURE",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the feature, such as F1"
+        },
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "CALLS",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "how many more calls"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay challenge",
+      "help": "challenge a claim of the theory, investigate it, or resolve it",
+      "usage": "relay challenge [-h] [--because BECAUSE] [--cite CITE] [--investigate INVESTIGATE_TEXT] [--settled-by SETTLED_BY] [--provider {codex,claude}] [--run RUN] [--version THEORY_VERSION] [--uphold] [--dismiss] [--acknowledge] [--text ANSWER_TEXT] [--project PROJECT] [--request-id REQUEST_ID] [--json] words [words ...]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "words",
+          "metavar": "words",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "+",
+          "help": "CLAIM; or investigate CHALLENGE; or resolve CHALLENGE"
+        },
+        {
+          "flags": [
+            "--because"
+          ],
+          "name": "because",
+          "metavar": "BECAUSE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why you challenge it"
+        },
+        {
+          "flags": [
+            "--cite"
+          ],
+          "name": "cite",
+          "metavar": "CITE",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "counterevidence, as PATH:FIRST-LAST"
+        },
+        {
+          "flags": [
+            "--investigate"
+          ],
+          "name": "investigate_text",
+          "metavar": "INVESTIGATE_TEXT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what to look into"
+        },
+        {
+          "flags": [
+            "--settled-by"
+          ],
+          "name": "settled_by",
+          "metavar": "SETTLED_BY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what would settle it"
+        },
+        {
+          "flags": [
+            "--provider"
+          ],
+          "name": "provider",
+          "metavar": "PROVIDER",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "codex",
+            "claude"
+          ],
+          "nargs": null,
+          "help": "the counterpart that investigates it"
+        },
+        {
+          "flags": [
+            "--run"
+          ],
+          "name": "run",
+          "metavar": "RUN",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a run's claim, instead of the accepted theory's"
+        },
+        {
+          "flags": [
+            "--version"
+          ],
+          "name": "theory_version",
+          "metavar": "THEORY_VERSION",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the claim as a theory version shows it, as a dashboard page selected it"
+        },
+        {
+          "flags": [
+            "--uphold"
+          ],
+          "name": "uphold",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for resolve: uphold it"
+        },
+        {
+          "flags": [
+            "--dismiss"
+          ],
+          "name": "dismiss",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for resolve: dismiss it"
+        },
+        {
+          "flags": [
+            "--acknowledge"
+          ],
+          "name": "acknowledge",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for resolve: acknowledge it"
+        },
+        {
+          "flags": [
+            "--text"
+          ],
+          "name": "answer_text",
+          "metavar": "ANSWER_TEXT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for resolve: why"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay challenges",
+      "help": "the Product Owner's challenges",
+      "usage": "relay challenges [-h] [--open] [--project PROJECT] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--open"
+          ],
+          "name": "open",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "only those still open"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay costs",
+      "help": "what calls have used, as known now",
+      "usage": "relay costs [-h] [--story STORY] [--summary] [--project PROJECT] [--json] [feature]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "feature",
+          "metavar": "feature",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "one feature's (default: the project's)"
+        },
+        {
+          "flags": [
+            "--story"
+          ],
+          "name": "story",
+          "metavar": "STORY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "one story's, with its feature's own work apart"
+        },
+        {
+          "flags": [
+            "--summary"
+          ],
+          "name": "summary",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "beside it, a completed feature's summary"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay watch",
+      "help": "watch the agents at work (reads; never writes)",
+      "usage": "relay watch [-h] [--events | --tokens] [--feature FEATURE] [--once] [--every EVERY] [--project PROJECT] [--json]",
+      "arguments": [
+        {
+          "flags": [
+            "--events"
+          ],
+          "name": "events",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the ledger as it grows"
+        },
+        {
+          "flags": [
+            "--tokens"
+          ],
+          "name": "tokens",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what calls have used"
+        },
+        {
+          "flags": [
+            "--feature"
+          ],
+          "name": "feature",
+          "metavar": "FEATURE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --tokens: one feature's account"
+        },
+        {
+          "flags": [
+            "--once"
+          ],
+          "name": "once",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "show it once and leave"
+        },
+        {
+          "flags": [
+            "--every"
+          ],
+          "name": "every",
+          "metavar": "EVERY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "seconds between readings"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay prepare",
+      "help": "propose an action for the Product Owner to confirm (decides nothing)",
+      "usage": "relay prepare [-h] [--reason REASON] --why WHY [--project PROJECT] {approve,request-changes,reject,retry,set-aside,answer,replace-decision,pause,resume,cancel,waive,raise,extend} ITEM [TEXT]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "verb",
+          "metavar": "verb",
+          "required": true,
+          "repeatable": false,
+          "choices": [
+            "approve",
+            "request-changes",
+            "reject",
+            "retry",
+            "set-aside",
+            "answer",
+            "replace-decision",
+            "pause",
+            "resume",
+            "cancel",
+            "waive",
+            "raise",
+            "extend"
+          ],
+          "nargs": null,
+          "help": "the action, as its own command is named"
+        },
+        {
+          "flags": [],
+          "name": "target",
+          "metavar": "ITEM",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what it acts on, as its command takes it"
+        },
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "TEXT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "the text its command takes, if it takes one"
+        },
+        {
+          "flags": [
+            "--reason"
+          ],
+          "name": "reason",
+          "metavar": "REASON",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the reason the action itself carries"
+        },
+        {
+          "flags": [
+            "--why"
+          ],
+          "name": "why",
+          "metavar": "WHY",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "why this is proposed"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay confirm",
+      "help": "take a prepared action, with the passphrase",
+      "usage": "relay confirm [-h] [--project PROJECT] code",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "code",
+          "metavar": "code",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the code `relay prepare` or a session gave"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay session",
+      "help": "talk to Relay: a conversation that reads and prepares, and decides nothing",
+      "usage": "relay session [-h] [--project PROJECT] [--model MODEL] [--behaviour BEHAVIOUR] [--version VERSION]",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": ""
+        },
+        {
+          "flags": [
+            "--model"
+          ],
+          "name": "model",
+          "metavar": "MODEL",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the model for this session, instead of the profile's"
+        },
+        {
+          "flags": [
+            "--behaviour"
+          ],
+          "name": "behaviour",
+          "metavar": "BEHAVIOUR",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a behaviour of the theory to start from, by its identity"
+        },
+        {
+          "flags": [
+            "--version"
+          ],
+          "name": "version",
+          "metavar": "VERSION",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --behaviour: the theory version"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay explain",
+      "help": "ask how something in the project works, answered from its theory",
+      "usage": "relay explain [-h] [--scope SCOPE] [--history] [--show EXPLANATION] [--project PROJECT] [--json] [question]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "question",
+          "metavar": "question",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "what you want explained"
+        },
+        {
+          "flags": [
+            "--scope"
+          ],
+          "name": "scope",
+          "metavar": "SCOPE",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "a component to read (repeatable)"
+        },
+        {
+          "flags": [
+            "--history"
+          ],
+          "name": "history",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the explanations so far"
+        },
+        {
+          "flags": [
+            "--show"
+          ],
+          "name": "show",
+          "metavar": "EXPLANATION",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "one explanation, as kept"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same facts, as JSON"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay session-server",
+      "help": "internal: the tools of a session, started by `relay session`",
+      "usage": "relay session-server [-h] --project PROJECT --conversation CONVERSATION",
+      "arguments": [
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the session's project"
+        },
+        {
+          "flags": [
+            "--conversation"
+          ],
+          "name": "conversation",
+          "metavar": "CONVERSATION",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the session's conversation"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay feature",
+      "help": "a feature",
+      "usage": "relay feature [-h] {start} ...",
+      "arguments": [],
+      "subcommands": [
+        "start"
+      ]
+    },
+    {
+      "command": "relay feature start",
+      "help": "start a feature from a stated problem",
+      "usage": "relay feature start [-h] [--analysis VERSION] [--project PROJECT] [--request-id REQUEST_ID] [PROBLEM]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "text",
+          "metavar": "PROBLEM",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "?",
+          "help": "the problem, in your own words"
+        },
+        {
+          "flags": [
+            "--analysis"
+          ],
+          "name": "analysis",
+          "metavar": "VERSION",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "start from this version of the Interpreter's analysis, instead of a stated problem"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "repeat a request: what it did is returned, and nothing more is done"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay ingest",
+      "help": "learn an existing repository: its inventory, claims, behaviours, tests and theory",
+      "usage": "relay ingest [-h] [--scope SCOPE] [--include-dirty] [--verify VERIFY] [--collaboration COLLABORATION] [--depth DEPTH] [--budget BUDGET] [--at-this-commit] [--dry-run] [--resume RUN] [--run RUN] [--max-files MAX_FILES] [--max-kept-bytes MAX_KEPT_BYTES] [--sensitive PATTERN] [--days DAYS] [--with-uncommitted] [--calls CALLS] [--request-id REQUEST_ID] [--finish] [--stage {architecture,behaviour}] [--capability CAPABILITY] [--claim CLAIM] [--with {codex,claude}] [--rounds REVIEW_ROUNDS] [--send-authored] [--informed-by INFORMED_BY] [--send-to SEND_TO] [--about ABOUT] [--component COMPONENT] [--since SINCE] [--full] [--retry RETRY] [--again] [--limit LIMIT] [--reconcile] [--publish-partial] [--accept-limitation] [--text ANSWER_TEXT] [--defer] [--unknown] [--not-applicable] [--intended INTENDED] [--timeout TIMEOUT] [--runs RUNS] [--in DIRECTORY] [--status STATUS] [--disputed] [--conflicts] [--json] [--project PROJECT] [words ...]",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "words",
+          "metavar": "words",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": "*",
+          "help": "PATH (default: .), or one of: status, report, resume RUN, forget RUN, claims [propose FILE | show CLAIM | publish], proposals"
+        },
+        {
+          "flags": [
+            "--scope"
+          ],
+          "name": "scope",
+          "metavar": "SCOPE",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "a directory, from the checkout's root, or a glob"
+        },
+        {
+          "flags": [
+            "--include-dirty"
+          ],
+          "name": "include_dirty",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "read the working versions of changed and untracked files, and copy the bytes read into Relay's store, where they stay until `relay ingest forget RUN`. No command returns them. Relay does not open, and does not keep, the working copy of a file that Git ignores or that matches the project's sensitive-file rules. Git itself may read a tracked file to tell whether it has changed."
+        },
+        {
+          "flags": [
+            "--verify"
+          ],
+          "name": "verify",
+          "metavar": "VERIFY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "none (the others are not built)"
+        },
+        {
+          "flags": [
+            "--collaboration"
+          ],
+          "name": "collaboration",
+          "metavar": "COLLABORATION",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "who reviews the run's claims: auto (Codex if it can be had, else Claude), claude, or claude,codex (Codex or nothing)"
+        },
+        {
+          "flags": [
+            "--depth"
+          ],
+          "name": "depth",
+          "metavar": "DEPTH",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "recorded on the run; nothing uses it yet"
+        },
+        {
+          "flags": [
+            "--budget"
+          ],
+          "name": "budget",
+          "metavar": "BUDGET",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for limit: the most the run's calls may cost in USD at API prices, or none; on a new run: recorded"
+        },
+        {
+          "flags": [
+            "--at-this-commit"
+          ],
+          "name": "at_this_commit",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "with --project: of a commit that is not the project's trunk, and marked so"
+        },
+        {
+          "flags": [
+            "--dry-run"
+          ],
+          "name": "dry_run",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "say what a run would do; write nothing"
+        },
+        {
+          "flags": [
+            "--resume"
+          ],
+          "name": "resume",
+          "metavar": "RUN",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the same as `relay ingest resume RUN`"
+        },
+        {
+          "flags": [
+            "--run"
+          ],
+          "name": "run",
+          "metavar": "RUN",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for status and report: which run (default: the latest)"
+        },
+        {
+          "flags": [
+            "--max-files"
+          ],
+          "name": "max_files",
+          "metavar": "MAX_FILES",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "files inventoried (default 50000)"
+        },
+        {
+          "flags": [
+            "--max-kept-bytes"
+          ],
+          "name": "max_kept_bytes",
+          "metavar": "MAX_KEPT_BYTES",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "bytes of working files kept"
+        },
+        {
+          "flags": [
+            "--sensitive"
+          ],
+          "name": "sensitive",
+          "metavar": "PATTERN",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "a name or path never opened or kept, besides the built-in ones and those in .relay/sensitive-files of the checkout"
+        },
+        {
+          "flags": [
+            "--days"
+          ],
+          "name": "days",
+          "metavar": "DAYS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for allow: how long the approval runs (default 30)"
+        },
+        {
+          "flags": [
+            "--with-uncommitted"
+          ],
+          "name": "with_uncommitted",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for allow: also cover uncommitted source that a run made with --include-dirty kept"
+        },
+        {
+          "flags": [
+            "--calls"
+          ],
+          "name": "calls",
+          "metavar": "CALLS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for limit: how many ingestion calls the run may make"
+        },
+        {
+          "flags": [
+            "--request-id"
+          ],
+          "name": "request_id",
+          "metavar": "REQUEST_ID",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for allow, disallow, limit and discover: repeat a request"
+        },
+        {
+          "flags": [
+            "--finish"
+          ],
+          "name": "finish",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for discover: only put right what earlier commands left, and make no call"
+        },
+        {
+          "flags": [
+            "--stage"
+          ],
+          "name": "stage",
+          "metavar": "STAGE",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "architecture",
+            "behaviour"
+          ],
+          "nargs": null,
+          "help": "for discover: what the model is asked about (default architecture)"
+        },
+        {
+          "flags": [
+            "--capability"
+          ],
+          "name": "capability",
+          "metavar": "CAPABILITY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for behaviours: only those of this capability"
+        },
+        {
+          "flags": [
+            "--claim"
+          ],
+          "name": "claim",
+          "metavar": "CLAIM",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "for review: a claim"
+        },
+        {
+          "flags": [
+            "--with"
+          ],
+          "name": "with_",
+          "metavar": "WITH_",
+          "required": false,
+          "repeatable": false,
+          "choices": [
+            "codex",
+            "claude"
+          ],
+          "nargs": null,
+          "help": "for review: who reviews"
+        },
+        {
+          "flags": [
+            "--rounds"
+          ],
+          "name": "review_rounds",
+          "metavar": "REVIEW_ROUNDS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for review: its limit (1 to 3)"
+        },
+        {
+          "flags": [
+            "--send-authored"
+          ],
+          "name": "send_authored",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for review: claims a person handed in may be sent to this reviewer"
+        },
+        {
+          "flags": [
+            "--informed-by"
+          ],
+          "name": "informed_by",
+          "metavar": "INFORMED_BY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for review: a decision of the Product Owner's to carry to it"
+        },
+        {
+          "flags": [
+            "--send-to"
+          ],
+          "name": "send_to",
+          "metavar": "SEND_TO",
+          "required": false,
+          "repeatable": true,
+          "choices": null,
+          "nargs": null,
+          "help": "for review respond: a provider this response may be sent to"
+        },
+        {
+          "flags": [
+            "--about"
+          ],
+          "name": "about",
+          "metavar": "ABOUT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for ask: the claim the question is about"
+        },
+        {
+          "flags": [
+            "--component"
+          ],
+          "name": "component",
+          "metavar": "COMPONENT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for readiness: one component, by its path"
+        },
+        {
+          "flags": [
+            "--since"
+          ],
+          "name": "since",
+          "metavar": "SINCE",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for refresh: the commit of an accepted theory version to refresh from"
+        },
+        {
+          "flags": [
+            "--full"
+          ],
+          "name": "full",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for refresh: reanalyse everything, even unchanged"
+        },
+        {
+          "flags": [
+            "--retry"
+          ],
+          "name": "retry",
+          "metavar": "RETRY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for refresh --resume and discover: a new attempt after this one"
+        },
+        {
+          "flags": [
+            "--again"
+          ],
+          "name": "again",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for discover and review: another of what was done before"
+        },
+        {
+          "flags": [
+            "--limit"
+          ],
+          "name": "limit",
+          "metavar": "LIMIT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for history: how many versions"
+        },
+        {
+          "flags": [
+            "--reconcile"
+          ],
+          "name": "reconcile",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for refresh --resume: refresh again from the version accepted now"
+        },
+        {
+          "flags": [
+            "--publish-partial"
+          ],
+          "name": "publish_partial",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for refresh --resume: publish what is known, with the rest unresolved"
+        },
+        {
+          "flags": [
+            "--accept-limitation"
+          ],
+          "name": "accept_limitation",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: accept a failing baseline, as shown, as a known limitation"
+        },
+        {
+          "flags": [
+            "--text"
+          ],
+          "name": "answer_text",
+          "metavar": "ANSWER_TEXT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: what you answer"
+        },
+        {
+          "flags": [
+            "--defer"
+          ],
+          "name": "defer",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: not now"
+        },
+        {
+          "flags": [
+            "--unknown"
+          ],
+          "name": "unknown",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: it is not known"
+        },
+        {
+          "flags": [
+            "--not-applicable"
+          ],
+          "name": "not_applicable",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: the question does not apply"
+        },
+        {
+          "flags": [
+            "--intended"
+          ],
+          "name": "intended",
+          "metavar": "INTENDED",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for answer: the claim that states the rule that is meant"
+        },
+        {
+          "flags": [
+            "--timeout"
+          ],
+          "name": "timeout",
+          "metavar": "TIMEOUT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for verify allow: seconds a run of it may take"
+        },
+        {
+          "flags": [
+            "--runs"
+          ],
+          "name": "runs",
+          "metavar": "RUNS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for verify allow: how many executions (default 3)"
+        },
+        {
+          "flags": [
+            "--in"
+          ],
+          "name": "directory",
+          "metavar": "DIRECTORY",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for verify propose: the directory"
+        },
+        {
+          "flags": [
+            "--status"
+          ],
+          "name": "status",
+          "metavar": "STATUS",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for claims: only those asserted with this status"
+        },
+        {
+          "flags": [
+            "--disputed"
+          ],
+          "name": "disputed",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for claims and behaviours: only those a recorded contradiction touches"
+        },
+        {
+          "flags": [
+            "--conflicts"
+          ],
+          "name": "conflicts",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "for behaviours: only where a document says otherwise than what is inferred"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "name": "json",
+          "metavar": null,
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a versioned status, on every exit"
+        },
+        {
+          "flags": [
+            "--project"
+          ],
+          "name": "project",
+          "metavar": "PROJECT",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the project meant (default: RELAY_PROJECT, or this checkout's)"
+        }
+      ],
+      "subcommands": []
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+---
+title: Talking to Relay
+description: Reference for relay session, a conversation with the Interpreter that reads and prepares, and decides nothing.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Command from '../../../components/Command.astro';
+
+## relay session
+
+Starts a conversation with the Interpreter, which can read everything Relay has on record for the project: what is waiting for you, where each feature stands, what was decided, what things cost, and, for an ingested project, the accepted theory within what you allow Claude to see. Type a line and it answers. End with Ctrl-D or `/quit`.
+
+<Command name="relay session" />
+
+```sh
+relay session
+relay session --model claude-opus-5-5
+relay session --behaviour 01a43c55 --version 3
+```
+
+**Each line you type is a paid call**, and counts against the project's budget.
+
+**The Interpreter decides nothing.** When it thinks you should approve or answer something, it prepares the action and gives you a code. You confirm it yourself with `relay confirm <code>`, at your own terminal.
+
+**It can help you shape a problem** before any feature exists, and keep its analysis in versions. Start a feature from one with `relay feature start --analysis N`.
+
+**What matters outlasts the conversation.** Its analysis, the questions it meant to ask, your answers and what it prepared are in Relay's record, and the next session starts from them. The rest of what was said is kept too, but a new session is not told every word of an earlier one.
+
+**`--behaviour` and `--version`** start the session from a behaviour of an ingested project's theory, as the dashboard's behaviour page gives them.
+
+<Aside type="danger" title="Never give it your passphrase">
+Never tell your passphrase to the Interpreter or any AI agent, and do not type it where one can read your terminal. An agent that knows it can decide for you, and Relay cannot tell the difference.
+</Aside>

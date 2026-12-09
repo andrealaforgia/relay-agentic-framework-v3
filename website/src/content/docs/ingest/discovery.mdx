@@ -1,0 +1,178 @@
+---
+title: Discovery
+description: Taking an inventory of a repository, recording claims with citations, and asking a model about the architecture and the behaviour of the code.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Discovery is the first part of ingestion: what is in the repository, what the code is made of, and what it seems to do. It starts with an inventory that costs nothing and ends with claims and behaviours proposed by models and checked by Relay.
+
+## The inventory
+
+```sh
+cd ~/code/shop
+relay init
+relay ingest . --dry-run
+relay ingest .
+```
+
+`relay init` registers the checkout as a project, once. `relay ingest .` then takes an **inventory** of the files of the commit checked out: what files there are and what kind each seems to be. No model is called and nothing of the repository is run, so it costs nothing. An inventory is not an understanding: readiness is not assessed from it.
+
+**A run is of the checkout at the path you give,** and of the project that checkout is registered as. Naming another project with `--project` or `RELAY_PROJECT` makes it refuse.
+
+**It must be on the project's trunk.** For any other branch, or a detached `HEAD`, say `--project P --at-this-commit`. The run is then marked as not of the trunk, and a theory built from it will not be accepted as the project's.
+
+**Scopes narrow it.** `--scope billing --scope 'web/*.ts'` takes a directory, written from the checkout's root, or a glob. A subdirectory given as the path is a scope too.
+
+**`--dry-run`** prints what a run would cover and writes nothing. **`--json`** prints a status with a `schema` field on every exit.
+
+### What it reads
+
+Relay asks Git what has changed and takes the inventory's content from committed blobs. Your uncommitted work is listed by path, as Git reports it, and is not read.
+
+**`--include-dirty`** reads your working tree instead, for every staged, changed or untracked file, and **copies the bytes it read into Relay's store**, at most 64 MiB a run. No command returns them, and `relay ingest forget RUN` removes them, with your passphrase.
+
+Relay does not open or keep the working copy of a file that Git ignores or that matches the project's **sensitive-file rules**: `.env` and its variants, private keys and credential stores. The rules go by name, so a secret in a file with an ordinary name is kept if that file is included. Add your own names, one pattern a line, in `.relay/sensitive-files` of the checkout, or with `--sensitive PATTERN`.
+
+Relay runs no program your repository names. A Git filter configured in the checkout, such as Git LFS, is not run, so a file that only the filter would make equal to what is committed is listed as changed.
+
+### What it writes
+
+Only under `.relay/ingest/` of the checkout:
+
+| File | What it is |
+|---|---|
+| `runs/<run>/report.md` | The run's report: coverage, kinds of file, what was not read and why |
+| `runs/<run>/manifest.yaml` | The same, in a form a program can read |
+| `manifest.yaml` | The manifest of the project's latest run |
+
+Relay replaces one of these only while it is exactly as Relay wrote it. A file you have edited is left alone, and the command says so. Relay does not commit `.relay`; whether to version it or ignore it is your choice.
+
+### Limits
+
+50,000 files; 64 KiB read of each to classify it; files over 1 MiB are listed and not read. What a limit left out is reported as not listed, and Relay does not count what it did not list.
+
+## Claims
+
+A **claim** is one statement about the code, such as "VAT is computed in `billing/vat.py`", citing the lines it rests on. Claims are how everything Relay learns is recorded: whether a model or a person proposed it, it is a claim, with an author, a kind, a status, a confidence and its evidence.
+
+You can hand claims in yourself, as a JSON file. `relay ingest --help` shows the format, which looks like this:
+
+```json
+{"schema": "relay.ingest.proposal/1",
+ "run": "<run>", "commit": "<the run's commit>",
+ "claims": [
+  {"key": "c1", "kind": "structure", "statement": "VAT is computed in billing/vat.py.",
+   "scope": "billing", "status": "supported", "confidence": "medium",
+   "confidence_rationale": "one function, read in full",
+   "evidence": [{"path": "billing/vat.py", "lines": [1, 2], "content": "git:<blob>",
+                 "relationship": "supports", "rationale": "defines vat()"}]}]}
+```
+
+```sh
+relay ingest claims propose proposal.json
+relay ingest claims
+```
+
+**Relay reads every citation itself.** A claim is recorded only if each file it cites is in the run's inventory, with the content identity given, and has the lines cited. Anything else is refused, with the reason, and the other claims in the file are judged on their own.
+
+**That is all Relay checks.** A checked citation shows that the lines exist. It does not show that they support the claim. Every view says who asserted a claim and, separately, what Relay checked.
+
+A few rules follow from this:
+
+- No claim can be handed in as verified. That is kept for what Relay observes by running something.
+- A claim that recorded evidence or another claim contradicts is shown as disputed.
+- Nothing handed in can retire a claim. A supersession is recorded as proposed, and its target stays current.
+- A file over 1 MiB cannot be cited. A proposal is at most 1 MiB and 500 claims.
+- Whoever is at the shell may hand in a proposal. It takes no passphrase, and its claims are labelled as an operator's.
+
+The claims are written to `.relay/ingest/runs/<run>/claims.md`, with what was refused and why.
+
+## Before a model is given any source
+
+Two things are yours to decide, each with your passphrase.
+
+**Approve the provider.** This approves the project's source being given to that provider, for 30 days unless you say otherwise:
+
+```sh
+relay ingest allow claude --days 30
+relay ingest allowed
+```
+
+Uncommitted source that a run kept is covered only if you add `--with-uncommitted`. `relay ingest disallow claude` withdraws the approval for calls not yet admitted; what has been given stays given.
+
+**Set the run's allowance.** This sets how many model calls a run may make, and optionally at most what cost at API prices:
+
+```sh
+relay ingest limit 01a3f2c4 --calls 4 --budget 2
+```
+
+A limit you do not name stays as it is; `--budget none` removes the limit on cost. A run with no allowance can make no call.
+
+With `relay ingest`, options go after the words: `relay ingest allow claude --days 7`, not `relay ingest --days 7 allow claude`.
+
+## Asking a model about the architecture
+
+```sh
+relay ingest discover --dry-run
+relay ingest discover --scope billing
+```
+
+`relay ingest discover` makes one call to Claude about a run, as the **System Archaeologist**, and records what it replies as claims. It is one of the commands that send your source to a provider, and it makes exactly one call each time you run it, never a second by itself.
+
+**It needs four things,** and refuses before anything is sent if one is missing: your approval for the provider, an allowance for the run, a stated remote policy (`relay policy state`), and a pass of the bounds a read-only run is held to (`relay doctor`). All four are checked again at the instant the call is admitted, so an approval withdrawn while it was preparing stops it.
+
+**The model is not given your checkout.** It is given a package Relay writes: only files the run inventoried and classified, in the scope asked, at most 2,000 files and 16 MiB. A sensitive file, a link, a binary, an oversized file and anything Relay's redaction cannot classify are left out. So are two files whose names differ only by case, and a file whose name itself holds a known secret. Uncommitted source goes only if your approval says `--with-uncommitted`. What looks like a secret is masked first, with the lines kept where they were; that is best effort.
+
+**`--dry-run`** says what would be given and what would be left out and why, and sends, writes and charges nothing.
+
+**Its reply is only ever a proposal.** Each claim is recorded only if Relay finds the lines it cites, in a file that call was given. The model can read and search the package and nothing else: it has no tool that writes or runs anything. A file can still mislead it into a wrong claim.
+
+**Each claim says what it is a claim about:** what the code does, or what a document says is intended. Where a design says one thing and the code does another, both are recorded, and one contradicts the other.
+
+The cost of the call appears in `relay ingest status`, `relay costs`, the dashboard and the project's budget, once in each.
+
+<Aside type="caution">
+There is no container around the model's run. It is held by the `claude` command's own tool list and settings, which `relay doctor` tests. The package, which holds only what may be shown, is what does not depend on that.
+</Aside>
+
+To see what has been recorded of the architecture, by directory:
+
+```sh
+relay ingest architecture
+```
+
+It lists what the code does, what documents intend, and claims that did not say which, each with its citations, what disputes it, what it depends on and where it came from. It ends with what was not covered: what the run did not list and, for each call, what it was given and what was left out. A file given to a call was available to the model; nothing records that it was read.
+
+## Asking a model about behaviour
+
+```sh
+relay ingest discover --stage behaviour --dry-run
+relay ingest discover --stage behaviour --scope billing
+relay ingest behaviours
+relay ingest behaviours --conflicts
+```
+
+`--stage behaviour` asks the **Behaviour Archaeologist** what the software does that can be seen from outside. It is held to the same approval, allowance, package and accounting as the architecture call. The stage must be given with `--stage`: `relay ingest discover behaviour` is refused and does nothing.
+
+A **behaviour** is written in parts: a stimulus, preconditions, outcomes and failure modes. Each part rests on claims, and how the part is known comes from those claims, never from what anyone said about it:
+
+| Shown as | Meaning |
+|---|---|
+| inferred | A claim under it cites lines that exist in source or a test. Relay does not check that the part follows from the lines. |
+| a document says | The only claims under it cite documentation. |
+| recorded, with no qualifying source or test citation | There are claims under it, and none cites source, a test or a document in support. |
+| nothing recorded under it | No claim stands under it, perhaps because the one it named was refused. |
+| a document says otherwise | The code is inferred to do one thing, and a document says another. Both statements are shown, with their citations. |
+
+**Nothing is run by this.** A test in the checkout says what its author expected; nobody ran it. A document saying something is shown as a document saying it, and waits for your word before it counts as intended.
+
+`--conflicts` lists only behaviours where a document says otherwise. `--disputed` lists every behaviour touched by a recorded contradiction. `--capability Pricing` lists those of one capability. Under each part, the list prints every claim it rests on, what its author asserted, and the citations that earned the part its state.
+
+The list ends with **what was looked at, by component**: for each top-level directory, which behaviour calls were given files of it, and whether they were. A call that was given no file of a component supplied none of it, whatever else it was given.
+
+You can also hand behaviours in yourself, with `relay ingest claims propose FILE`, in a file whose `schema` is `relay.ingest.proposal/2`, with `behaviours` beside `claims`. A behaviour that says how it is known is refused: that is derived, never asserted.
+
+## Next
+
+[Run the project's own tests](/relay/ingest/running-tests/) to give the theory an executable baseline.

@@ -1,0 +1,90 @@
+---
+title: Troubleshooting
+description: What to do when Relay will not start, when work stops, or when you see a message you do not recognise, with the commands that diagnose each case.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+## Start here
+
+```sh
+relay doctor
+relay status
+relay inbox
+```
+
+Between them, these three say what is not running or not set up, what work is owed and to whom, and what is waiting for you. They only read. `relay doctor` also prints, for each problem it finds, the command that puts it right.
+
+## Installation and setup
+
+**`relay: command not found`.** Relay was not installed as a tool, or `uv`'s tool directory is not on your `PATH`. Run `uv tool install .` from the checkout, and `uv tool update-shell` if `uv` says its directory is not on your path. Or run commands as `uv run relay ...` from the checkout.
+
+**"where the database and Redis are has not been said".** Set `RELAY_DATABASE_URL` and `RELAY_REDIS_URL`, or write them under `[relay]` in `~/.config/relay/relay.toml`. See [Configuration](/relay/configuration/#connecting-to-postgresql-and-redis).
+
+**"the installation has not been told its workspaces, mirrors or image".** Run `relay init` in a checkout of your project.
+
+**PostgreSQL or Redis cannot be reached.** If you use the Compose file, check that Docker is running and start them again:
+
+```sh
+docker compose up -d --wait
+```
+
+The Compose file's services listen on ports 55432 and 56379 of this machine only. A worker on another machine cannot reach them.
+
+**"no definition of alf-... is installed".** Install the agent definitions in the directory the installation searches: `~/.claude/agents` unless the first `relay init` was given `--definitions`. See [Where definitions are found](/relay/agents/#where-definitions-are-found).
+
+## Workers and the Claude CLI
+
+**A worker starts and launches nothing.** Either no remote policy has been stated, or its role has no boundary pass for the Claude CLI version installed. `relay doctor` says which. Run `relay policy state "..."`, or `relay doctor --boundary`, which makes paid calls.
+
+**`cannot launch` under a worker in `relay watch` or `relay doctor`.** That worker's CLI is missing or does not answer, or its exact version has no boundary pass. This happens after a CLI upgrade. `relay doctor` prints the command that puts it right; the worker checks again by itself every minute.
+
+**The CLI is not signed in.** Relay uses the `claude` command's own login. Run `claude` once interactively and sign in, then check `claude --version` answers. For Codex, sign in with the Codex CLI's own login. The ingestion review refuses to use Codex while `OPENAI_API_KEY` or `CODEX_API_KEY` is set.
+
+**The board says a worker's lock is not held.** Relay can no longer see that worker: its process ended, or it is cut off from the database. To Relay it is gone, and the work it held is announced again for another worker. If it was cut off during a call, that call's result may still arrive and is kept; it is used only if nothing has replaced it and it can still be used. Start a worker of that role.
+
+## When work stops
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `waiting for the control plane (relay up)` | Work only the control plane does is owed: running a test, integrating, a final check | Start `relay up` |
+| `waiting for a worker` | No worker of that role is running, or its role has no boundary pass | Start the worker; run `relay doctor` |
+| `waiting until <time> before it is tried again` | The provider refused the last call for its rate limit or load, or the call could not be launched | Nothing: it is tried again by itself, waiting longer each time. After eight in a row it is parked for you |
+| A **parked call** in the inbox | A call ended and Relay cannot tell how, or several calls gave nothing usable. Relay will not pay for another without you | `relay retry <handle>` allows exactly one more call; `relay set-aside <handle>` leaves the work stopped |
+| A **refused push** in the inbox | Your Git remote refused Relay's push to the trunk | Put the remote right (permissions, branch protection), then `relay retry <handle> --reason "..."` |
+| A **failed final check** in the inbox | The feature's checks did not all pass on the trunk at the end | `relay show <handle>` has what was observed; `relay retry <handle>` runs the check again |
+| A roadmap that **needs a counterpart** | A required review could not get one: no counterpart worker, its calls used up, or its call set aside | `relay retry <handle>`, `relay waive <handle>`, or `relay extend F1 <calls>` then retry |
+| `stopped: the budget of ... is used up` | A budget reached a limit; nothing new starts in its scope | `relay show <handle>`, then `relay budget raise <handle> --calls N` |
+| A feature is **paused** | Someone ran `relay pause` | `relay resume F1` |
+| `dead letters` in `relay doctor` | A message on a role's queue could not be read, named work it had no business naming, or failed three times. It is kept, with why, and the work it announced is announced again | If they keep coming, put right what the latest one names |
+| `transport.unreachable` in the ledger | The control plane lost its Redis; `transport.restored` follows when it is back. Nothing owed is lost | Start Redis again if it is down |
+
+A pause, an open question and a used-up budget are separate stops. Lifting one leaves the others in place, and `relay status` lists each.
+
+## Tests that will not go red or green
+
+**A red is rejected.** The Verifier's contract did not fail in the way it said it would on the trunk. The rejection says what was observed instead: the program did not launch, timed out, or printed something other than the expected baseline. The Verifier is asked to write the contract again. If it keeps failing to launch, check that the container image has what your project needs to run. The image is chosen by the first `relay init --image` of an installation and cannot yet be changed afterwards.
+
+**A green is rejected.** The Builder's candidate did not produce the expected outcome, or broke an earlier behaviour. The Builder tries again. If it keeps happening, look at the behaviour in `relay show` and consider whether the contract asks for something the story does not.
+
+Only Python projects have been exercised so far, with the default image.
+
+## If you do not know whether a command took effect
+
+Every command that decides or sets something prints `request <id>` before it asks for your passphrase. If the command was interrupted and you do not know whether it took effect, send exactly the same command again with that identifier:
+
+```sh
+relay approve 01a2228e --request-id 01a2228f-ca69-72de-bc08-f7424a860581
+```
+
+You get the same answer, and nothing is done twice. `relay requests` lists the requests made from this machine.
+
+`relay prepare` is the exception: it decides nothing, prints a code, and takes no `--request-id`. A code left unconfirmed lapses after an hour; prepare the action again.
+
+## Ingestion
+
+`relay doctor` reports what ingestion left unfinished, with the command for each: calls whose end is not known, replies recorded and not applied, refreshes stopped with work owed, discoveries owed, and sandbox executions whose cleanup is owed. [Refresh and recovery](/relay/ingest/refresh-and-recovery/#when-ingestion-is-interrupted) explains each.
+
+<Aside title="The record is the truth">
+`relay ledger` is Relay's whole record, in order. When you are unsure what happened, read it: what is not in the ledger did not happen, as far as Relay is concerned.
+</Aside>

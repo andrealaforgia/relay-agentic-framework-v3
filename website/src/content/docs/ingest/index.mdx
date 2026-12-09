@@ -1,0 +1,102 @@
+---
+title: Understanding existing projects
+description: How relay ingest builds an evidence-backed theory of a codebase Relay did not write, what it can and cannot know, and how it keeps you in control of what is shared and run.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Flow from '../../../components/Flow.astro';
+
+Most software that needs maintaining was not written by the tool maintaining it. Before Relay can safely change an existing codebase, it needs to understand it: what the parts are, what the software does, how its tests are run, and what nobody has written down. `relay ingest` is how Relay builds that understanding.
+
+## Reading code is not understanding a system
+
+A model can read a file and describe it convincingly. That is not the same as understanding the system the file belongs to. The description may be wrong. The code may not do what its comments say. A design document may describe what was intended years ago, not what was built. A test may assert what its author expected, without anyone having run it recently. And some of what matters, such as why a rule exists, may not be in the repository at all.
+
+So Relay does not produce a summary and call it understanding. It records **claims**, each a single statement about the code, each citing the exact lines it rests on, each with its author and a stated confidence. It checks every citation itself. It keeps what the code is inferred to do apart from what documents say is intended and from what you decide. It runs the project's own tests, in a sandbox, only when you grant it. And it says, everywhere, what it does not know.
+
+The result is the **Project Theory**: a versioned, evidence-linked account of the codebase, which you can inspect, challenge and keep up to date.
+
+## Four kinds of knowledge about behaviour
+
+The design of ingestion distinguishes four ways something can be known about what software does. They are kept apart because confusing them is how wrong assumptions get into code.
+
+**Observed.** Seen to happen by running the software at a known revision, in a known environment. This is the strongest kind of knowledge, and Relay does not reach it yet in ingestion: running the project's test suite records what the suite did, but does not make any behaviour observed.
+
+**Inferred.** Supported by reading the source or the tests, but not seen to happen. Most of what ingestion records today is inferred. When Relay shows a part of a behaviour as inferred, it means only that a claim under it cites lines that exist in source or a test. Relay does not check that the part follows from the lines.
+
+**Intended.** What the software is meant to do, by your decision. A design document saying something is shown as "a document says", not as intended: it becomes intended only when you say so, by answering a question about it.
+
+**Desired.** A future behaviour someone wants. This is not current fact, and ingestion does not record it. Desired behaviour belongs in a feature, through the [normal workflow](/relay/how-relay-works/).
+
+Where the code is inferred to do one thing and a document says another, Relay shows both, with their citations, and asks you which states the rule you mean. If what you intend is not what the code is inferred to do, the behaviour is marked **for investigation**.
+
+## Provenance, confidence and gaps
+
+Every claim carries where it came from: which call or person proposed it, what that author was given to read, and which lines it cites. A claim's **confidence** is the author's own qualitative statement, `low`, `medium` or `high`, with a rationale. It is a description, not a probability, and it never substitutes for evidence.
+
+What is missing is recorded as carefully as what is known. Every report and view says which files the run could not list, which files no model was given and why (sensitive, too large, beyond a limit), which questions are open, and which discoveries are still owed. A theory is published even when it is partial; what is missing is listed in it under "not known".
+
+## Readiness is by component
+
+Relay does not grade a whole repository. It assesses each **component**, a top-level directory or one a behaviour was declared for, against three levels, each a list of gates:
+
+- **discovered**: the run listed the component whole, and an interface, a dependency and a behaviour's outcome are recorded with citations into source or a test;
+- **verified**: discovered, and a command run in it has a stable baseline of two agreeing executions, and nothing of it is in dispute or for investigation;
+- **maintenance ready**: verified, the workspace, worker route and gates for normal work are established, an integration by Relay has been acknowledged by the trunk's remote, and no question holds it up.
+
+A project can be ready for maintenance in one area and barely understood in another. That is normal and expected. [The theory and readiness](/relay/ingest/theory-and-readiness/) explains each gate.
+
+<Aside>
+No ingested project is maintenance ready before its first feature has been integrated through Relay. The checks Relay can make without changing anything cannot show that it may push to your trunk; only an acknowledged push does.
+</Aside>
+
+## Safe by default
+
+Ingestion is designed so that nothing leaves your machine and nothing of your repository runs unless you have said so.
+
+- **The inventory calls no model and runs nothing.** It reads committed files through Git and records what kind each seems to be. It costs nothing.
+- **Your uncommitted work is not read** unless you ask for it with `--include-dirty`.
+- **No source is given to a model without your approval** for that provider, given with your passphrase and lasting 30 days unless you say otherwise. A run can make no model call without an allowance you set.
+- **A model is never given your checkout.** It is given a package Relay writes, holding only files the run inventoried and classified, without sensitive files, with known secrets masked.
+- **Nothing of the project runs without your grant** for that exact command. When it runs, it runs in a container with no network, a read-only file system and no credentials.
+- **Relay writes only under `.relay/` in your checkout**, and commits nothing.
+
+## How ingestion proceeds
+
+<Flow
+	id="ingest"
+	title="The stages of ingestion"
+	caption="The stages of ingestion. Each model call needs your approval and an allowance; each command run needs your grant. You can stop after any stage, and the theory says what is not known."
+	steps={[
+		{ who: 'Relay', what: 'Inventory: lists and classifies the files of a commit; no model', kind: 'relay' },
+		{ who: 'You', what: 'Approve a provider for your source; set the run\'s allowance', kind: 'person' },
+		{ who: 'System Archaeologist', what: 'Proposes claims about the architecture, with citations' },
+		{ who: 'Behaviour Archaeologist', what: 'Proposes behaviours seen from outside, resting on claims' },
+		{ who: 'You and Relay', what: 'Grant a test command; Relay runs it twice in a sandbox', kind: 'relay' },
+		{ who: 'Claims reviewer', what: 'Accepts, challenges or asks about claims, in rounds' },
+		{ who: 'You', what: 'Answer questions; say what is intended; challenge claims', kind: 'person' },
+		{ who: 'Relay', what: 'Publishes a theory version and assesses readiness by component', kind: 'relay' },
+	]}
+	loops={[{ from: 7, to: 0, label: 'the code changes: refresh' }]}
+/>
+
+A first look, which costs nothing:
+
+```sh
+cd ~/code/shop
+relay init
+relay ingest . --dry-run
+relay ingest .
+```
+
+The pages in this section follow the stages in order:
+
+1. [Discovery](/relay/ingest/discovery/): the inventory, claims, and asking a model about architecture and behaviour.
+2. [Running the project's tests](/relay/ingest/running-tests/): proposing, granting and running commands in the sandbox.
+3. [Review and questions](/relay/ingest/review-and-questions/): a second model's review of claims, your answers, and your challenges.
+4. [The theory and readiness](/relay/ingest/theory-and-readiness/): publishing a theory, readiness by component, and asking how something works.
+5. [Refresh and recovery](/relay/ingest/refresh-and-recovery/): keeping the theory current as the code changes, and what to do when ingestion is interrupted.
+
+## What is not built yet
+
+Ingestion has been run only on stand-ins for the model providers, not yet against a real provider. It installs no dependencies, so a test suite that needs packages the container image lacks fails with signs of the sandbox, which is recorded as that and not as a defect. It does not write characterisation tests, and there is no way to import an existing backlog. See the [roadmap](/relay/roadmap/).

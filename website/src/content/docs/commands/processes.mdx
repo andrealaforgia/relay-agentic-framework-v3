@@ -1,0 +1,47 @@
+---
+title: Running Relay
+description: Reference for relay up and relay worker start, the long-running processes of an installation.
+---
+
+import Command from '../../../components/Command.astro';
+
+An installation runs as one control plane and any number of workers. Each runs in the foreground until you stop it, in a terminal of its own or under whatever keeps processes running for you. Any of them can be stopped and started again at any time: work in hand is picked up from the record.
+
+## relay up
+
+Runs the control plane: the process that runs tests in containers, integrates changes into the trunk, runs final checks, publishes announcements to Redis, and notices workers that have gone.
+
+<Command name="relay up" />
+
+```sh
+relay up
+```
+
+Only one control plane runs at a time per installation. A second `relay up` refuses to start while the first holds the installation. Stop it with Ctrl-C.
+
+**When it is not running,** work that only it does waits, and `relay status` says `waiting for the control plane (relay up)`. Nothing is lost.
+
+## relay worker start
+
+Runs a worker that serves one role. A worker takes up work of its role, calls the provider's CLI on that machine, and records what came back.
+
+<Command name="relay worker start" />
+
+```sh
+relay worker start --role analyst
+relay worker start --role verifier
+relay worker start --role builder
+relay worker start --role qa
+relay worker start --role sentinel
+relay worker start --role counterpart
+```
+
+You can run more than one worker of a role, on this machine or any other that reaches the same PostgreSQL and Redis. The `counterpart` role needs the Codex CLI and is only used if a [counterpart review](/relay/claude-and-codex/) is turned on.
+
+**A worker launches nothing** until the machine has a stated remote policy and its role has a boundary pass on record for the CLI version installed. `relay doctor` says which is missing. The worker checks again every minute, so you need not restart it.
+
+## relay session-server
+
+Internal. `relay session` starts it to serve the Interpreter's tools for one conversation; you do not run it yourself.
+
+<Command name="relay session-server" />

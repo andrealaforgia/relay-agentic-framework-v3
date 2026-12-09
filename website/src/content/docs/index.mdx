@@ -1,0 +1,67 @@
+---
+title: Relay
+description: Relay brings AI agents together to understand problems, discover behaviours, write tests, implement changes and review their work, while you remain in control of the software being built.
+template: splash
+hero:
+  tagline: Collaborative software engineering with AI agents.
+  actions:
+    - text: Get started
+      link: /relay/getting-started/
+      icon: right-arrow
+    - text: How Relay works
+      link: /relay/how-relay-works/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import DeliveryFlow from '../../components/DeliveryFlow.astro';
+
+Relay brings AI agents together to understand problems, discover behaviours, write tests, implement changes and review their work. Agents can run on different machines and use different providers, while you remain in control of the software being built.
+
+## Why Relay?
+
+Most AI coding tools focus on producing code. Relay focuses on the engineering process around that code.
+
+Understanding a problem, exploring alternatives, discovering behaviour, writing meaningful tests, reviewing decisions and learning from feedback are all part of software development.
+
+Relay brings specialised AI agents together to do that work collaboratively. They can question one another, challenge assumptions and verify results. The framework keeps track of their decisions, evidence and progress.
+
+The goal isn't to make software engineering disappear. It's to apply sound engineering principles when AI agents participate in building and maintaining software.
+
+## How it differs from a coding assistant
+
+A coding assistant takes a request and returns code. You then decide whether the code is right, usually by reading it and running it yourself.
+
+Relay works differently in three ways.
+
+**The work is divided between roles.** One agent plans the work as user stories. Another decides how each behaviour will be shown to work and writes that down as an acceptance test before any code exists. A third writes the code. Two more review the result, one for the quality of its tests and one for security. No agent marks its own homework.
+
+**Nothing is taken on an agent's word.** When the Builder says its change works, Relay does not believe it. Relay's own code launches the project in an isolated container, runs the acceptance test that was registered in advance, and looks at what happens. A behaviour counts as done only when Relay has seen its test fail before the change and pass after it.
+
+**You decide what matters.** You approve the plan, and by default you approve every story once it is built, from your terminal and with a passphrase only you know. When an agent finds a gap in what you asked for, it asks you instead of guessing.
+
+<DeliveryFlow />
+
+## Where to go next
+
+<CardGrid>
+	<LinkCard title="Getting started" href="/relay/getting-started/" description="Install Relay, set it up, and check that everything it needs is in place." />
+	<LinkCard title="How Relay works" href="/relay/how-relay-works/" description="The path from a problem to a change on your trunk, step by step." />
+	<LinkCard title="Principles" href="/relay/principles/" description="Why Relay is designed the way it is, and what it gives up for it." />
+	<LinkCard title="Commands" href="/relay/commands/" description="Every command of the relay CLI, organised by what you want to do." />
+</CardGrid>
+
+## What state it is in
+
+Relay is early. It has delivered a very small feature end to end with a real model, driven by nothing but its command line: a problem stated by a person, a roadmap and a story approved at a terminal, and a change on the trunk that Relay itself observed to work. Nothing larger has been tried yet, and only Python projects have been exercised.
+
+Every role currently runs on Claude, through the Claude CLI. Codex can review roadmaps and the claims Relay makes about an existing codebase, but it does not yet take on the other roles. The [roadmap](/relay/roadmap/) keeps what is planned apart from what works today.
+
+<CardGrid>
+	<Card title="Open source" icon="github">
+		The code, the specification and the full record of design reviews are on [GitHub](https://github.com/andrealaforgia/relay-agentic-framework-v3).
+	</Card>
+	<Card title="Read before you run" icon="information">
+		Each agent call is paid for through your provider account. [Costs, budgets and autonomy](/relay/costs-budgets-autonomy/) explains what Relay spends and how to bound it.
+	</Card>
+</CardGrid>

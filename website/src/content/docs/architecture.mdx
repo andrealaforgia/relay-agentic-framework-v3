@@ -1,0 +1,126 @@
+---
+title: Architecture
+description: The processes of a Relay installation, how they communicate, and why durable state lives in PostgreSQL while Redis only carries announcements.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import ArchitectureOverview from '../../components/ArchitectureOverview.astro';
+import Flow from '../../components/Flow.astro';
+
+Relay is a small number of long-running processes around a database. This page describes them, how work moves between them, and how Relay survives a process, a machine or a message being lost. You do not need any of it to use Relay, but it explains why Relay behaves as it does when something goes wrong.
+
+## The overview
+
+<ArchitectureOverview />
+
+**You** use the `relay` command at a terminal. Commands that only read answer from the database. Commands that decide something show you what you are deciding, read your passphrase from the terminal, and record the decision.
+
+**PostgreSQL is the record.** It holds the state of every feature, story, behaviour, review and call, the ledger of everything that happened, an outbox of messages waiting to be sent, and who holds which piece of work. If it is not in PostgreSQL, it did not happen as far as Relay is concerned.
+
+**The control plane** (`relay up`) is the one process that runs tests and integrates changes. It launches your software in containers to check reds and greens, runs the required checks on a candidate, moves the trunk forward, and runs a feature's final check. It also publishes the outbox to Redis and watches for work whose worker has gone. Only one runs at a time per installation.
+
+**Workers** (`relay worker start --role ROLE`) do the agents' work. Each serves one role, takes up work of that role, calls the provider's command-line tool, and records what came back. You can run as many as you like, on as many machines as you like, as long as each can reach PostgreSQL and Redis. They need no shared file system.
+
+**Redis Streams** carry announcements: "there is a build of behaviour B1 to do". A worker of the right role picks the announcement up. Redis is not trusted to remember anything that matters, and everything it carries can be announced again from PostgreSQL.
+
+**The dashboard** (`relay dashboard`) is an optional web page that reads the same record and decides nothing.
+
+## Why two stores
+
+It is tempting to use one system for everything. The previous version of Relay did: one Redis stream was the message bus, the event log and the audit record, and every role read every message. State lived in memory and was rebuilt by replaying the stream after a restart. That design is simple until something goes wrong, and then it is hard to say what the true state is.
+
+Version 3 separates the two jobs.
+
+**Communication** needs to be fast and to spread work among whoever is available. Redis Streams do this well. Each role has a stream per project, with a consumer group, so an announcement goes to one eligible worker rather than to all of them.
+
+**State** needs to survive crashes, to change atomically, and to be the single answer to "where are we?". PostgreSQL does this well. Every transition happens in a transaction that changes the state, appends an event to the ledger and adds the outgoing announcement to the outbox, all together or not at all.
+
+The outbox ties them together. A publisher appends each announcement to Redis and only then marks it sent. If the publisher dies in between, the announcement is sent again, and since every handler is written to tolerate a duplicate, nothing happens twice. If Redis loses everything, the work that is owed is still in PostgreSQL and is announced again.
+
+## The life of a piece of work
+
+<Flow
+	id="work"
+	title="How one piece of work moves between processes"
+	caption="One piece of work, such as a build of a behaviour. If the worker disappears at any point, its hold on the work ends with its database session, and the work is announced again."
+	steps={[
+		{ who: 'Relay (one transaction)', what: 'Records the work as owed, a ledger event, and an outbox entry', kind: 'relay' },
+		{ who: 'Outbox publisher', what: 'Appends an announcement to the role\'s Redis stream, then marks it sent', kind: 'relay' },
+		{ who: 'Worker', what: 'Reads the announcement and claims the work in PostgreSQL: a grant' },
+		{ who: 'Worker', what: 'Records its intent to make a paid call, then calls the provider\'s CLI' },
+		{ who: 'Worker', what: 'Submits the result; Relay accepts it only for the grant that holds the work' },
+		{ who: 'Relay (one transaction)', what: 'Applies the result, records events, owes the next work', kind: 'relay' },
+		{ who: 'Worker', what: 'Acknowledges the Redis message, only now that the result is durable' },
+	]}
+	loops={[{ from: 4, to: 2, label: 'worker gone: announced again' }]}
+/>
+
+### Who holds the work
+
+A claim in Redis grants delivery of a message, never ownership of the work. Ownership is a **grant** recorded in PostgreSQL. A worker process holds a PostgreSQL advisory lock for its whole life, and whether it is alive is a question put to PostgreSQL's own table of locks, not a guess from a clock.
+
+A call is admitted, and a result is accepted, only for a process whose lock is held at that moment, checked in the same transaction. A result from a worker that lost its grant is kept as evidence and applied to nothing. If a worker dies, its database session ends, its lock goes with it, and the control plane announces the work again.
+
+This has no timed expiry, so there is no clock skew and no lease renewed in vain. The cost is that a worker cut off from the database keeps its authority until PostgreSQL notices its connection is dead. Relay asks for that to happen within about 30 to 45 seconds, with TCP keep-alives, and `relay doctor` shows what each worker actually has in force.
+
+### Paid calls are never repeated by themselves
+
+Before a worker calls a provider, it records its intent. If the reply is lost after that point, because the process died or the connection dropped, Relay does not know whether the provider did the work or charged for it. That call's outcome is recorded as unknown, its reservation against the budget is kept, the work is parked, and you decide whether to pay for another call. Relay never makes a second paid call for the same work on its own.
+
+Calls that clearly gave nothing usable, such as a provider refusing for its rate limit, are retried by themselves, waiting longer each time. After eight in a row, the work is parked for you.
+
+## Evidence: the oracle
+
+Red and green checks are run by the control plane, not by agents. For each check, Relay:
+
+1. makes an isolated checkout of the exact revision to test;
+2. starts it in a container from the installation's pinned image, without network access;
+3. launches it as the acceptance contract says: arguments, standard input;
+4. observes its exit code and its output (standard output, or standard error where the contract names it), and compares them with what the contract registered in advance.
+
+The record of each execution pins the revision, the contract's digest, the isolation used, the command and its environment. A failure to launch, a timeout or an unexpected observation is rejected with its reason.
+
+Today the oracle observes processes: arguments, standard input, exit code and output. Observing a web interface or an HTTP API would need further adapters, which are not built.
+
+## Git
+
+Relay works on its own copies of your repository (its **mirrors**) and gives each run a fresh workspace. Nothing it does touches your own checkout.
+
+A Builder's workspace is kept as a commit by the worker, outside the Builder's control, and published under a ref of its own (`refs/relay/attempts/...`). The control plane creates an immutable candidate ref for the change it checks and reviews. The control plane is the only component that moves the trunk, by a conditional update that succeeds only if the trunk is still at the commit it expects. No agent holds the authority to update the trunk.
+
+Relay works with one configured remote per project, and integrates only into projects whose required checks it can run.
+
+## Confinement of agents
+
+Each agent call runs through the provider's own CLI with a confinement Relay sets: the tools its role may use, a setting that makes file tools refuse anything outside its working directory, no subagents and no skills. Every role but the Builder has read-only tools. The Builder may also edit, write and run commands, inside its own workspace.
+
+Because part of what an agent may do can be set by policy outside Relay's view, you state that policy once per machine (`relay policy state`), and `relay doctor --boundary` asks each role, on the real CLI, to do things it must not be able to do. A worker launches nothing for a role until that role has a pass on record for the CLI version installed.
+
+<Aside type="caution" title="What is not proven">
+The confinement of agent calls relies on the provider CLI's own tool restrictions and settings, tested by the boundary suite. It is not a container around the agent. The tests your project runs for a gate do run in containers.
+</Aside>
+
+## Reliability, in short
+
+| If this happens | What Relay does |
+|---|---|
+| A worker crashes or its machine loses power | Its lock ends; the work is announced again and another worker takes it up |
+| A worker is cut off but keeps running | Its result, if it arrives, is kept as evidence and applied only if nothing has replaced it and it is still usable |
+| The control plane stops | Nothing advances that needs it (tests, integration), and nothing is lost; start `relay up` again |
+| Redis restarts empty | Owed work is announced again from PostgreSQL; `transport.unreachable` and `transport.restored` appear in the ledger |
+| A message is delivered twice | Handlers are idempotent; the second delivery does nothing |
+| A message cannot be read, or fails three times | It is kept as a dead letter with the reason, and the work it announced is announced again |
+| A provider call's outcome is unknown | The work is parked; you decide whether to pay for another call |
+| A command you ran was interrupted | Run it again with `--request-id`: you get the same answer, and nothing is done twice |
+
+## The dashboard
+
+The dashboard is a small web application, an optional extra, that reads the same PostgreSQL record and serves pages for the roadmap, the ledger, conversations, the understanding of an ingested codebase, usage and cost, operations and the live log tail. It cannot decide anything: where an action is possible, it shows the `relay` command that takes it. [Dashboard and observability](/relay/observability/) describes it.
+
+## Testing Relay itself
+
+Relay's own tests run against real PostgreSQL, Redis, Git and Docker. No test calls a model: provider replies are scripted, so the whole suite runs without credentials and costs nothing. Tests that exercise the real Claude CLI and Codex CLI exist separately and are run by hand, because they make paid calls.
+
+## Technology
+
+Python 3.14 with asynchronous I/O throughout. PostgreSQL 17 for state, the ledger and the outbox. Redis 7 Streams for transport. Git for source. Docker for isolated test execution. The Claude CLI and the Codex CLI as the provider adapters. The dashboard uses Starlette and Jinja templates.

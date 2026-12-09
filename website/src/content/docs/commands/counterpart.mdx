@@ -1,0 +1,63 @@
+---
+title: Counterpart review
+description: Reference for relay counterpart show, set and extend, relay waive and relay extend.
+---
+
+import Command from '../../../components/Command.astro';
+
+These commands configure and manage a counterpart's review of roadmaps. [Claude alone, or with Codex](/relay/claude-and-codex/) explains what the review is and how to set it up.
+
+## relay counterpart show
+
+How the counterpart review is set, and how far each review under way has got: its rounds, calls, and whose turn it is.
+
+<Command name="relay counterpart show" />
+
+```sh
+relay counterpart show
+```
+
+## relay counterpart set
+
+Sets the review for reviews that start afterwards. Confirmed with the passphrase.
+
+<Command name="relay counterpart set" />
+
+```sh
+relay counterpart set --policy best_effort --model gpt-6-luna --calls 6
+relay counterpart set --policy required --rounds 3 --patience 300
+relay counterpart set --policy disabled
+```
+
+`--calls` is the most calls one review may make. A Codex call has no price Relay can see or cap, so this is the only limit, and with none set no review is made. Defaults: `--effort xhigh`, `--rounds 4`, `--patience 120` seconds.
+
+## relay counterpart extend
+
+Allows a feature's roadmap review more counterpart calls. The same as `relay extend`.
+
+<Command name="relay counterpart extend" />
+
+```sh
+relay counterpart extend F1 3
+```
+
+## relay extend
+
+Allows a feature's roadmap review more counterpart calls, when its calls are used up. It launches nothing: retry afterwards.
+
+<Command name="relay extend" />
+
+```sh
+relay extend F1 3
+relay retry 01a2240b
+```
+
+## relay waive
+
+Goes on without the counterpart review a roadmap is waiting for. The roadmap's gate opens as it stands, saying you waived the review.
+
+<Command name="relay waive" />
+
+```sh
+relay waive 01a2240b
+```

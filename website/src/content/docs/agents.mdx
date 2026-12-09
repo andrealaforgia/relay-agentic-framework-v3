@@ -1,0 +1,140 @@
+---
+title: Agents
+description: Each role in Relay, what it is given, what it produces, who it works with, and how roles relate to the alf- agent definitions and to models.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A role in Relay is a responsibility, not a personality. Each role is given a narrow job, the smallest context that is enough for it, and only the tools that job needs. What it produces is a proposal, which Relay's own code then checks before anything changes.
+
+Separating roles is the point. The agent that writes a test is not the one that makes it pass, and neither of them reviews the result. That way no single agent can mark its own work as done.
+
+## The roles at a glance
+
+| Role | Job | Can change files? | Agent definition |
+|---|---|---|---|
+| [Interpreter](#interpreter) | Talks with you, reads the record, prepares actions | No | Relay's own brief |
+| [Analyst](#analyst) | Plans a feature as user stories; assesses delivered stories | No | `alf-user-story-writer` |
+| [Verifier](#verifier) | Names each behaviour and its acceptance contract | No | `alf-atdd-developer` |
+| [Builder](#builder) | Changes the code until a contract would pass | Yes, in its own workspace | `alf-atdd-developer` |
+| [QA](#qa) | Reviews the design of the tests in a candidate | No | `alf-test-design-reviewer` |
+| [Sentinel](#sentinel) | Reviews a candidate for security problems | No | `alf-security-assessor` |
+| [Counterpart](#counterpart) | A second model's review of a roadmap | No, and has no tools | `alf-user-story-writer`, installed for Codex |
+
+[Understanding existing projects](#roles-in-ingestion) adds three more roles, described at the end of this page.
+
+## Interpreter
+
+The Interpreter is how you talk to Relay in plain language. You start a conversation with `relay session`, and it answers from everything Relay has on record for the project: what is waiting for you, where each feature stands, what was decided, what things cost.
+
+**What it is given.** Read-only tools over Relay's record, and nothing else. It has no access to your files and cannot run anything. For a project Relay has [ingested](/relay/ingest/), it can also read the accepted theory of the codebase, within what you have approved to share with Claude.
+
+**What it produces.** Answers; a versioned analysis of a problem you are shaping, which a feature can be started from (`relay feature start --analysis N`); notes of questions it means to ask you; and prepared actions.
+
+**What it cannot do.** Decide anything. When it thinks you should approve or answer something, it prepares the action and gives you a short code. You run `relay confirm <code>` yourself, at your own terminal, and Relay asks for your passphrase. Never tell the Interpreter your passphrase: an agent that knows it can decide for you, and Relay cannot tell the difference.
+
+Each line you type in a session is a paid call.
+
+## Analyst
+
+The Analyst turns a problem into a roadmap of small user stories, each describing a valuable outcome with a few acceptance criteria.
+
+**What it is given.** The problem as you confirmed it, the decisions in force for the feature, and a read-only copy of the project. When the roadmap is being reviewed by a counterpart, it is also given the counterpart's findings.
+
+**What it produces.** A first roadmap (`plan`); a revision after a final check failed (`revise`); a correction that answers a story you rejected (`correct`); answers to a counterpart's findings, accepting or rebutting each; and, at the end of each story, an assessment for you to read of whether the delivered behaviours show the story's outcome, ending in a verdict of `met`, `not_met` or `inconclusive`.
+
+**Works with.** You, at the roadmap gate and each story gate. The counterpart, if one is configured. The Verifier, whose sealed behaviours it assesses.
+
+## Verifier
+
+The Verifier owns the acceptance contract: the agreement, made before any code is written, about how a behaviour will be shown to work.
+
+**What it is given.** The story, its acceptance criteria, the behaviours already delivered, the decisions in force, and a read-only copy of the trunk.
+
+**What it produces.** For each story, one behaviour at a time, with its contract: how to launch the software through its public entry point, what must be observed when the behaviour works, and what is expected to be observed on the trunk today. When a red check shows a contract cannot serve, it writes the contract again. When the story needs nothing more, it says so and vouches that the behaviours on the trunk, and no others, demonstrate the story's criteria. After you replace a decision, it says whether each of its contracts still stands, or amends it.
+
+**Works with.** Relay, which runs every contract itself. The Builder, who is handed the behaviour only once the red is verified. The Analyst, who assesses the story from the behaviours the Verifier sealed.
+
+The contract is stored in Relay's database, so no change to your repository can weaken it.
+
+## Builder
+
+The Builder makes the smallest change to the code that makes a behaviour's contract pass, working test first in small steps.
+
+**What it is given.** A workspace holding the trunk to start from, the behaviour and its contract, and, when remediating, the findings that blocked its previous candidate.
+
+**What it produces.** Changes to files in its workspace, and an account of what it did. It makes no commit, publishes nothing and judges nothing. Relay keeps its workspace as a commit, publishes it as a candidate, and observes for itself whether it is green.
+
+**What it may do.** It is the only role that can write files and run commands, and only inside its own workspace.
+
+## QA
+
+QA reviews the design of the tests in a candidate: whether they assert something meaningful, are isolated, are reliable, and cover the behaviour.
+
+**What it is given.** A read-only export of the pinned candidate, and its own earlier findings on the same behaviour.
+
+**What it produces.** Findings, each with a severity, and how each of its earlier findings now stands. A finding of high or critical severity blocks the candidate until the Builder remediates it.
+
+## Sentinel
+
+The Sentinel reviews a candidate for security problems: secrets, injection, permissions, authentication and authorisation, risky dependencies and unsafe execution.
+
+**What it is given.** The same as QA, independently: its own export of the same pinned candidate.
+
+**What it produces.** Findings with a severity and the evidence for each. High and critical findings block. The Sentinel cannot prove that a change has no vulnerabilities, and Relay does not claim it can.
+
+QA and the Sentinel run in parallel and do not see each other's findings. Each review is bound to the exact candidate it read: when a new candidate replaces it, both review again.
+
+## Counterpart
+
+A counterpart is a second model, on a different provider, that reviews a roadmap before it reaches you. Today the counterpart runs on Codex and reviews roadmaps only.
+
+**What it is given.** Exactly what you would be shown at the roadmap gate, and nothing else: no copy of your code and no tools.
+
+**What it produces.** Whether the roadmap holds, and why not: findings, requests for information, or acceptance. The Analyst answers each point, and they go back and forth for a limited number of rounds.
+
+**What it decides.** Nothing. The roadmap reaches you with the review beside it, marked agreed, not agreed or not reviewed. [Claude alone, or with Codex](/relay/claude-and-codex/) explains how to turn it on.
+
+## Roles in ingestion
+
+When Relay learns an existing codebase with [`relay ingest`](/relay/ingest/), three more roles take part. They are given only a package of files Relay prepared, never your checkout, and have read-only tools.
+
+| Role | Job | Agent definition |
+|---|---|---|
+| System Archaeologist | Proposes claims about the architecture | `alf-system-explorer` |
+| Behaviour Archaeologist | Proposes the behaviours the software shows from outside | `alf-atdd-developer` |
+| Claims reviewer | Reviews claims, accepting, challenging or asking for information | `alf-problem-analyzer` |
+
+## Agent definitions
+
+Relay does not write instructions for its agents. Each role runs on a published definition from the [claude-code-agents](https://github.com/andrealaforgia/claude-code-agents) collection, used exactly as it is installed and never rewritten. Relay gives the role its job for the task in hand, the context it needs and its tools; the definition gives it its expertise and way of working.
+
+For every call, Relay records which definition was used: its path, a hash of the exact content handed to the provider, and the revision of the repository it was kept in. What was recorded is what ran, even if the file changes a moment later.
+
+### Where definitions are found
+
+For Claude, Relay looks for `<name>.md` in the directories the installation was given when it was first set up, in order, and the first match wins. Those are the directories named with `relay init --definitions` (the option can be repeated) or, if none was named, the `~/.claude/agents` of whoever ran `relay init`, resolved to a full path at that moment. Naming `--definitions` replaces `~/.claude/agents` rather than adding to it: name it too if you want it searched. The project's own `.claude/agents` directory is not searched.
+
+The directories are set once. Running `relay init` again on an installation that already has them leaves them as they are, and says so.
+
+For Codex, it looks for `<name>.toml`, whose `developer_instructions` are the agent's instructions, in the installation's configured Codex directories and then in `~/.codex/agents`.
+
+`relay doctor` reports a definition that cannot be found.
+
+<Aside>
+A definition may ask for tools of its own. Relay replaces them with the role's tools: read-only tools for every role except the Builder, which may also edit, write and run commands in its own workspace. No role may start subagents or load skills, since each would be a run Relay did not bound.
+</Aside>
+
+## Models
+
+Every role runs on Claude through the Claude CLI. Unless the installation's settings say otherwise, each role uses `claude-sonnet-5-5` with a cap of two US dollars a call. The settings can name a model, a reasoning effort, a time limit and a cap for each role, or for all roles by default, but there is no command yet to change them: see [Configuration](/relay/configuration/#models-and-per-call-caps).
+
+`relay session --model` chooses the Interpreter's model for one session. The counterpart's model is set with `relay counterpart set --model`.
+
+Model names are passed to the provider as they are written. Relay does not resolve aliases such as "the best model": a model is whatever identifier the provider accepts.
+
+## Primary agents and counterparts
+
+A primary agent does the work of its role. A counterpart, where one is configured, reviews that work from a different provider. The value of a counterpart is in finding weaknesses that one model misses, not in reaching agreement: two models agreeing proves nothing, and Relay never treats agreement as evidence.
+
+Today the only counterpart in the delivery workflow is the roadmap reviewer. In ingestion, a reviewer from another provider can review claims about the codebase. Counterparts for behaviours, tests and code are planned: see the [roadmap](/relay/roadmap/).

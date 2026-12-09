@@ -70,11 +70,42 @@ jobs:
         if: always()
         run: docker compose down --volumes
 
+  # The documentation site: built under its real base path, its links and anchors checked
+  # by the build, and every link, asset and canonical URL checked to stay under /relay/.
+  # That it says what the CLI does is checked by the tests (tests/unit/test_documentation.py).
+  site:
+    name: documentation site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install the locked dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Check the built site
+        run: npm run check-site
+
   # One result for the whole gate: green only if every part was.
   check:
     runs-on: ubuntu-latest
-    needs: [static, test]
+    needs: [static, test, site]
     if: always()
     steps:
       - name: Every part passed
-        run: test "${{ needs.static.result }}" = success && test "${{ needs.test.result }}" = success
+        run: >-
+          test "${{ needs.static.result }}" = success &&
+          test "${{ needs.test.result }}" = success &&
+          test "${{ needs.site.result }}" = success

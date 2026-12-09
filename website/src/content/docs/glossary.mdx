@@ -1,0 +1,72 @@
+---
+title: Glossary
+description: The terms used across Relay and this documentation, each explained briefly.
+---
+
+**Acceptance contract.** What the Verifier registers before any code is written for a behaviour: how to launch the software, what must be observed when the behaviour works, and what is expected to be observed today. Stored in Relay's database, so no change to the repository can weaken it.
+
+**Agent.** An AI model working in a role, such as the Builder. An agent proposes; Relay's own code decides whether the proposal is accepted.
+
+**Agent definition.** A published instruction file, such as `alf-atdd-developer.md`, that gives a role its expertise. Relay uses definitions as installed and records a hash of each one it uses.
+
+**Allowance.** In ingestion, how many model calls a run may make, and at most what cost.
+
+**Baseline.** In ingestion, two executions of a project's command that qualify and agree. In a contract, the observation expected before the change.
+
+**Behaviour.** Something the software does that can be observed from outside, such as "100 net is shown as 120 gross". Stories are delivered one behaviour at a time.
+
+**Boundary suite.** The tests `relay doctor --boundary` runs on the real provider CLI to show that each role's confinement holds.
+
+**Candidate.** A Builder's change, kept by Relay as a commit and published under a ref of its own, waiting to be checked, reviewed and integrated.
+
+**Claim.** In ingestion, one statement about the code, citing the lines it rests on, with an author and a stated confidence.
+
+**Component.** In ingestion, a top-level directory, or one a behaviour was declared for. Readiness is assessed per component.
+
+**Control plane.** The process started by `relay up`. It runs tests, integrates changes, runs final checks and publishes announcements.
+
+**Counterpart.** A reviewer from another provider, such as Codex reviewing a roadmap. A counterpart decides nothing.
+
+**Decision in force.** Your answer to a question, given to every role working on the feature from then on, until you replace it.
+
+**Final check.** After a feature's last story is approved, every acceptance contract the trunk must still satisfy, run again on the trunk.
+
+**Gate.** A point where work waits for a decision: the roadmap gate and each story gate are yours; red, green and review gates are Relay's.
+
+**Grant.** A worker's recorded right to do a piece of work. Results are accepted only for the grant that holds the work.
+
+**Green.** Relay's observation that a candidate makes its behaviour's contract pass, and breaks no earlier behaviour.
+
+**Inbox.** Everything waiting for the Product Owner, listed by `relay inbox`.
+
+**Ingestion.** How Relay learns an existing codebase: `relay ingest`.
+
+**Installation.** One PostgreSQL database and everything Relay keeps in it: projects, workers, machines and their record.
+
+**Interpreter.** The agent you talk to in `relay session`. It reads Relay's record and prepares actions for you to confirm.
+
+**Ledger.** Relay's complete record of events, in order. What is not in the ledger did not happen, as far as Relay is concerned.
+
+**Oracle.** The part of Relay that runs your software in a container and observes what it does, to judge red and green.
+
+**Outbox.** Messages recorded in the same database transaction as the change that caused them, and published to Redis afterwards, so none is lost.
+
+**Parked call.** Work stopped because a call's outcome is unknown, or several calls gave nothing. Relay pays for another call only when you allow it.
+
+**Passphrase.** The Product Owner's secret, read from the terminal, that confirms every decision.
+
+**Product Owner.** The person who decides what is built: you.
+
+**Project Theory.** In ingestion, a versioned, evidence-linked account of a codebase, from one run.
+
+**Readiness.** Whether a component is discovered, verified and maintenance ready, each a list of gates that say whether they hold and why not.
+
+**Red.** Relay's observation that a contract fails on the trunk in exactly the expected way, before any change is made.
+
+**Roadmap.** The Analyst's list of user stories for a feature, approved by you before work starts.
+
+**Story.** A small, valuable outcome with a few acceptance criteria, delivered as one or more behaviours and approved by you.
+
+**Trunk.** The main branch of your repository, which Relay integrates every change into. Only the control plane moves it.
+
+**Worker.** A process started by `relay worker start` that serves one role.

@@ -1708,7 +1708,9 @@ def _requests() -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Every command of `relay`, as `relay --help` shows it. The documentation's command
+    reference is generated from this, so that it cannot say what the CLI does not take."""
     parser = argparse.ArgumentParser(prog="relay")
     commands = parser.add_subparsers(dest="command", required=True)
     up = commands.add_parser("up", help="run the control plane")
@@ -1716,7 +1718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker = commands.add_parser("worker", help="run a worker")
     of_worker = worker.add_subparsers(dest="doing", required=True)
     start = of_worker.add_parser("start", help="serve one role")
-    start.add_argument("--role", required=True, choices=WORKER_ROLES)
+    start.add_argument("--role", required=True, choices=WORKER_ROLES, help="the role it serves")
     init = commands.add_parser(
         "init", help="set the installation up, register this checkout's project, set the passphrase"
     )
@@ -1734,7 +1736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     policy = commands.add_parser("policy", help="the operator's statement of remote policy")
     of_policy = policy.add_subparsers(dest="doing", required=True)
     stating = of_policy.add_parser("state", help="state it, with the passphrase")
-    stating.add_argument("statement")
+    stating.add_argument("statement", help="what remote policy applies to this host, in words")
     stating.add_argument("--request-id", help=repeat)
     on_this_host = (
         "for this host as a counterpart, by its identity: no other host's statement serves"
@@ -1751,7 +1753,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     setting = of_counterpart.add_parser(
         "set", help="set it for reviews that start later, with the passphrase"
     )
-    setting.add_argument("--policy", choices=("required", "best_effort", "disabled"))
+    setting.add_argument(
+        "--policy",
+        choices=("required", "best_effort", "disabled"),
+        help="what happens when no counterpart can be had: wait, go on without, or never ask",
+    )
     setting.add_argument(
         "--provider", choices=authority.COUNTERPART_PROVIDERS, help="the counterpart's provider"
     )
@@ -1767,8 +1773,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "extend", help="allow a feature's roadmap review more calls (as `relay extend`)"
     )
     extending.set_defaults(verb="extend", reason=None)
-    extending.add_argument("target", metavar="FEATURE")
-    extending.add_argument("text", metavar="CALLS")
+    extending.add_argument("target", metavar="FEATURE", help="the feature, such as F1")
+    extending.add_argument("text", metavar="CALLS", help="how many more calls")
     extending.add_argument(
         "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
     )
@@ -1813,7 +1819,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dashboard",
         help="serve this project's roadmap and ledger to a browser (reads; decides nothing)",
     )
-    showing_all.add_argument("--port", type=int, default=8787)
+    showing_all.add_argument(
+        "--port", type=int, default=8787, help="the port to listen on (default: 8787)"
+    )
     showing_all.add_argument("--bind", help="the address to listen on (default: 127.0.0.1)")
     showing_all.add_argument(
         "--public-origin",
@@ -1841,12 +1849,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     of_autonomy = governing.add_subparsers(dest="doing", required=True)
     showing_autonomy = of_autonomy.add_parser("show", help="each feature's policy as it stands")
-    showing_autonomy.add_argument("feature", nargs="?")
+    showing_autonomy.add_argument("feature", nargs="?", help="one feature (default: every one)")
     showing_autonomy.add_argument("--json", action="store_true", help="the same facts, as JSON")
     turning_on = of_autonomy.add_parser(
         "on", help="approve up to N of a feature's story gates whose assessment's verdict is met"
     )
-    turning_on.add_argument("target", metavar="FEATURE")
+    turning_on.add_argument("target", metavar="FEATURE", help="the feature, such as F1")
     turning_on.add_argument("--stories", required=True, help="how many story gates, at most")
     turning_on.add_argument("--hours", help="for how long, by the clock, from now")
     turning_on.add_argument(
@@ -1855,7 +1863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     turning_on.add_argument("--retries", help="until this many calls have given nothing")
     turning_on.add_argument("--findings", help="until this many findings have been raised")
     turning_off = of_autonomy.add_parser("off", help="every story gate waits for you again")
-    turning_off.add_argument("target", metavar="FEATURE")
+    turning_off.add_argument("target", metavar="FEATURE", help="the feature, such as F1")
     for each in (showing_autonomy, turning_on, turning_off):
         each.add_argument(
             "--project", help="the project meant (default: RELAY_PROJECT, or this checkout's)"
@@ -1965,12 +1973,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         looking.add_argument("--project", help=which)
         looking.add_argument("--json", action="store_true", help="the same facts, as JSON")
         if name == "show":
-            looking.add_argument("target", metavar="ITEM")
+            looking.add_argument(
+                "target", metavar="ITEM", help="the item, by its handle in `relay inbox`"
+            )
         if name == "roadmap":
-            looking.add_argument("feature", nargs="?")
+            looking.add_argument(
+                "feature", nargs="?", help="the feature, such as F1 (default: every one)"
+            )
         if name == "ledger":
             looking.add_argument("--subject", help="only the events about this")
-            looking.add_argument("--since", type=int, default=0, help="only events after this one")
+            looking.add_argument(
+                "--since", type=int, default=0, help="only events after this one, by its number"
+            )
     # What only the Product Owner may do: each asks for the passphrase at the terminal.
     for verb, about, takes in (
         ("approve", "approve what is put to you at a gate", ("ITEM",)),
@@ -1990,7 +2004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("waive", "go on without the counterpart's review a roadmap is waiting for", ("ITEM",)),
         (
             "extend",
-            "allow a feature's roadmap review more counterpart calls (ITEM: the feature)",
+            "allow a feature's roadmap review more counterpart calls",
             ("ITEM", "TEXT"),
         ),
     ):
@@ -1998,12 +2012,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         acting.set_defaults(verb=verb)
         acting.add_argument("--project", help=which)
         acting.add_argument("--request-id", help=repeat)
+        of_a_feature = verb in ("pause", "resume", "cancel", "extend")
         if "ITEM" in takes:
-            acting.add_argument("target", metavar="ITEM")
+            acting.add_argument(
+                "target",
+                metavar="FEATURE" if of_a_feature else "ITEM",
+                help="the feature, such as F1"
+                if of_a_feature
+                else "the item, by its handle in `relay inbox`",
+            )
         if "TEXT" in takes:
-            acting.add_argument("text", metavar="TEXT")
+            acting.add_argument(
+                "text",
+                metavar="CALLS" if verb == "extend" else "TEXT",
+                help="how many more calls"
+                if verb == "extend"
+                else "your answer"
+                if verb == "answer"
+                else "the decision that replaces it",
+            )
         if "--reason" in takes or "--reason?" in takes:
-            acting.add_argument("--reason", required="--reason" in takes)
+            acting.add_argument(
+                "--reason", required="--reason" in takes, help="why, in words, kept on record"
+            )
     challenging = commands.add_parser(
         "challenge", help="challenge a claim of the theory, investigate it, or resolve it"
     )
@@ -2058,14 +2089,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     preparing = commands.add_parser(
         "prepare", help="propose an action for the Product Owner to confirm (decides nothing)"
     )
-    preparing.add_argument("verb", choices=[each for each in deciding.VERBS if each != "start"])
-    preparing.add_argument("target", metavar="ITEM")
-    preparing.add_argument("text", metavar="TEXT", nargs="?")
+    preparing.add_argument(
+        "verb",
+        choices=[each for each in deciding.VERBS if each != "start"],
+        help="the action, as its own command is named",
+    )
+    preparing.add_argument(
+        "target", metavar="ITEM", help="what it acts on, as its command takes it"
+    )
+    preparing.add_argument(
+        "text", metavar="TEXT", nargs="?", help="the text its command takes, if it takes one"
+    )
     preparing.add_argument("--reason", help="the reason the action itself carries")
     preparing.add_argument("--why", required=True, help="why this is proposed")
     preparing.add_argument("--project", help=which)
     confirming = commands.add_parser("confirm", help="take a prepared action, with the passphrase")
-    confirming.add_argument("code")
+    confirming.add_argument("code", help="the code `relay prepare` or a session gave")
     confirming.add_argument("--project", help=which)
     talking = commands.add_parser(
         "session", help="talk to Relay: a conversation that reads and prepares, and decides nothing"
@@ -2088,14 +2127,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     explaining.add_argument("--project", help=which)
     explaining.add_argument("--json", action="store_true", help="the same facts, as JSON")
     # Started by a session's own calls, not by a person: it speaks a protocol.
-    serving = commands.add_parser("session-server")
-    serving.add_argument("--project", required=True)
-    serving.add_argument("--conversation", required=True)
+    serving = commands.add_parser(
+        "session-server", help="internal: the tools of a session, started by `relay session`"
+    )
+    serving.add_argument("--project", required=True, help="the session's project")
+    serving.add_argument("--conversation", required=True, help="the session's conversation")
     feature = commands.add_parser("feature", help="a feature")
     of_feature = feature.add_subparsers(dest="doing", required=True)
     starting = of_feature.add_parser("start", help="start a feature from a stated problem")
     starting.set_defaults(verb="start")
-    starting.add_argument("text", metavar="PROBLEM", nargs="?")
+    starting.add_argument(
+        "text", metavar="PROBLEM", nargs="?", help="the problem, in your own words"
+    )
     starting.add_argument(
         "--analysis",
         type=int,
@@ -2105,6 +2148,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     starting.add_argument("--project", help=which)
     starting.add_argument("--request-id", help=repeat)
     ingesting.add_parser(commands, which)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
     given = list(sys.argv[1:] if argv is None else argv)
     # `relay ingest verify propose ... -- PROGRAM ARGUMENT...`: what follows `--` is the
     # command proposed, word for word, and is read by nothing here: an argument of the

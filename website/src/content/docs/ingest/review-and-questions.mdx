@@ -1,0 +1,132 @@
+---
+title: Review and questions
+description: How claims about a codebase are reviewed by a second model, how open matters become questions for you, and how you challenge a claim you believe is wrong.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A claim proposed by one model is still only a proposal. This page covers three ways it is tested: a review by another model, questions that only you can answer, and your own challenges.
+
+## Review by a counterpart
+
+```sh
+relay ingest allow codex
+relay ingest review
+relay ingest review --claim 01a40b3e --with codex
+relay ingest reviews
+```
+
+`relay ingest review` has claims reviewed by another model, in rounds. It is a model call, held to the same approval, allowance and accounting as `discover`. Without `--claim`, it chooses by rule: disputed claims, the outcomes of behaviours, and claims about the architecture.
+
+### What the reviewer is given
+
+Each claim's statement, and the lines it cites, numbered, inside the request. No files, not what its author asserted about it, not who that was, and no other claim. A cited file over 64 KiB is given as windows around the cited lines. A request is at most 512 KiB.
+
+The reviewer is kept independent on purpose. If it were shown the author's confidence and rationale, it would tend to see what it was told to see.
+
+**What a claim is sent on.** Only if everything that went into it may be given to that reviewer under your approval. A claim from a call that was given uncommitted files is not sent to a reviewer whose approval leaves them out, even if it cites only committed ones. A claim with no citation is never reviewed.
+
+**A person's words go nowhere unless you say so.** A claim you handed in is sent only with `--send-authored`; a response of yours only with `--send-to PROVIDER`.
+
+### What it replies
+
+For each claim: `accept`, `challenge` or `request_information`. A challenge must cite counterevidence, which Relay checks against the lines that round supplied; a challenge that cites nothing found there is not taken.
+
+### Who reviews
+
+That follows how the run was made, with `relay ingest --collaboration`:
+
+| `--collaboration` | Reviewer |
+|---|---|
+| `claude` | Claude, in a separate session that sees only what is described above |
+| `auto` (default) | Codex if it can be had; otherwise Claude, and the review says so |
+| `claude,codex` | Codex. If it cannot be had, the review is blocked (exit `3`) and nothing is done in its place |
+
+The installation's setting `counterpart.ingest: required` requires Codex for every run. `--with codex` asks for Codex or says why not; `--with claude` is refused where Codex is required.
+
+If a Codex review was launched and failed, nothing falls back by itself. The round stays owed: `relay ingest review retry REVIEW` tries it again, and `--with claude` hands it to Claude where Codex is not required. After three attempts with no usable reply the round is not reviewed, and the review ends as that.
+
+### Answering a challenge
+
+You can answer a reviewer's challenges with a response file:
+
+```json
+{"schema": "relay.ingest.response/1",
+ "review": "01a40c11",
+ "responses": [
+  {"item": "01a40c2f", "kind": "rebut",
+   "statement": "The rate is applied once; line 4 only formats it.",
+   "evidence": [{"path": "billing/vat.py", "lines": [3, 4]}]}]}
+```
+
+```sh
+relay ingest review respond 01a40c11 response.json --send-to codex
+relay ingest review round 01a40c11
+```
+
+Each item is a `rebut`, an `inform` or a `concede`. A rebuttal and information must cite lines, and Relay checks they exist. A concession may name a `successor`: a recorded claim that proposes to replace the conceded one. `review round` then puts the response to the reviewer.
+
+**Conceding accepts nothing.** The challenged claim keeps the evidence cited against it. A better claim is another claim, with a verdict of its own.
+
+**The limit is two rounds** (`--rounds`, at most three). **Reaching it is never acceptance:** whatever is still open is escalated, each item to one question for you. `relay ingest review escalate REVIEW` does the same earlier.
+
+### What a review means
+
+A claim's standing is shown beside its own status, never in place of it: `accepted by a reviewer`, `challenged`, `information requested`, `escalated`, or `not reviewed` (with why), and by whom: another provider, or the same provider in an independent session.
+
+<Aside>
+Two models agreeing verifies nothing. A claim accepted by a reviewer is still inferred: it has been read twice, not observed.
+</Aside>
+
+## Questions for you
+
+```sh
+relay ingest questions derive
+relay ingest questions
+relay ingest ask "Which rate is charged on exports?" --about 01a40b3e
+relay ingest answer 01a41d02 --text "The document is right." --intended 01a40b3e
+relay ingest answer 01a41d05 --defer
+```
+
+**A question is asked only about something recorded and unresolved:** a part of a behaviour where a document says something other than what the code is inferred to do; a claim that is disputed or was asserted as unknown; or a reviewer's challenge that was escalated. There is one question per subject. `relay ingest questions derive` makes the questions that follow from what is recorded; `relay ingest ask` adds one of your own about a claim.
+
+**An answer is yours,** given with the passphrase: `--text`, `--defer`, `--unknown` or `--not-applicable`. Answering again makes a new revision of the decision; earlier ones are kept, and the latest is in force.
+
+**An answer is not evidence of what the code does.** It changes no claim, and it is kept apart from claims and their evidence.
+
+**`--intended CLAIM`** says which of the claims in a conflict states the rule you mean. That part of the behaviour then shows what is intended, by your decision. Where that is not what the code is inferred to do, it shows **for investigation**, with both claims and their evidence. Intent is decided once for a part, so two answers cannot give it two rules.
+
+**Answering an escalated challenge** closes the question. It does not make the claim accepted by a reviewer. To take your answer to a reviewer, start a new review with `relay ingest review --claim CLAIM --informed-by DECISION`.
+
+Ingestion's questions are listed by `relay ingest questions`. They are not in `relay inbox`, which holds questions about features being delivered.
+
+## Challenging a claim
+
+When you believe a claim is wrong, challenge it:
+
+```sh
+relay challenge 01a40b3e --because "It adds VAT twice." --cite billing/vat.py:2-2 --investigate "Whether VAT is added twice." --settled-by "A test that shows it."
+relay challenges --open
+relay challenge investigate 01a42a90
+relay challenge resolve 01a42a90 --uphold --text "Confirmed by the test in billing/tests."
+```
+
+**A challenge names four things:** the claim; your counterevidence, as at least one `--cite PATH:FIRST-LAST`, checked against the run's snapshot; what is to be investigated; and what would settle it. It is confirmed with your passphrase. `--run RUN` or `--version N` says which occurrence of the claim you mean; the dashboard's claim page gives the command with both filled in.
+
+**While it is open, the claim is in dispute:** no `verified` readiness gate that rests on it holds. A challenge follows the claim through every refresh that carries it forward.
+
+**`--provider codex`** puts the challenge to a counterpart as soon as it is recorded: a review of the claim, given your words and the lines on both sides. It is sent whole or not at all. If the claim, a cited file or your words may not be given to that provider under your approval, nothing is sent and the investigation is owed, saying which approval it needs. `relay challenge investigate` tries again, always with the counterpart you named. An investigation is **owed**, **bound** to a review with no verdict yet, **answered** by the reviewer's verdict, or **not reviewed**. A verdict resolves nothing by itself.
+
+**Resolution is yours,** with the passphrase:
+
+- `--uphold` rejects the claim, which then earns nothing and is given to the next reanalysis of its component to be replaced;
+- `--dismiss` leaves the claim as it was;
+- `--acknowledge` leaves it standing, with the disagreement kept beside it.
+
+Nothing accepts a claim into evidence but the lines it cites.
+
+A theory version never changes. A challenge opened or resolved after a version was built is shown beside it, by `relay ingest readiness` and the dashboard, with what it would change. Publishing the same run again then makes a new version that includes it.
+
+## Next
+
+[Publish a theory and assess readiness](/relay/ingest/theory-and-readiness/).

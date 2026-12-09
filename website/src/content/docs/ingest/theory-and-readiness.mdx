@@ -1,0 +1,118 @@
+---
+title: The theory and readiness
+description: Publishing a Project Theory, when it becomes the project's accepted theory, how readiness is assessed by component, and how to ask questions of it.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Everything recorded during ingestion comes together in a **theory**: a version of what Relay holds of the project, from one run. This page covers publishing it, assessing readiness, and using it.
+
+```sh
+relay ingest publish
+relay ingest handoff-check
+relay ingest readiness --component billing
+relay ingest answer 01a41e77 --text "Known, and tolerable." --accept-limitation
+```
+
+## What a theory is
+
+A theory holds a run's claims with their citations, its behaviours, its questions and your decisions, what reviewers said, what the project's commands did, and readiness as it was assessed.
+
+**A version never changes.** `relay ingest publish` with nothing changed gives you the same version again. Publishing the same inputs always gives the same version.
+
+**It is published even when partial.** What is missing is in it, under "not known". It states that nothing in it was observed by running a behaviour, and that a reviewer's acceptance verifies nothing.
+
+## When it becomes the accepted theory
+
+A theory becomes the project's **accepted theory** only where:
+
+- the run is of the project's trunk;
+- the remote's trunk is at the run's commit when Relay looks; and
+- nothing it was built from changed meanwhile.
+
+Otherwise it is kept as what it is (not of the trunk, trunk not established, superseded, or failed), the reasons are printed, the accepted theory stays as it was, and the command exits `8`. If another run's version was accepted since, the command says both: which version these inputs made, and which is accepted now.
+
+**Two files are written** in `.relay/knowledge/` of the checkout the accepted run is of: `theory.json` and `overview.md`, always of the version accepted now. If you have edited one, yours is kept and Relay says so. A version that holds a value now known to be secret is not written.
+
+## Readiness, by component
+
+Readiness answers a practical question: can Relay safely do normal work here? It is assessed by **component**: a top-level directory, or one a behaviour was declared for. There is no grade for the repository as a whole.
+
+Each level is a list of **gates**, and each gate says whether it holds, what it rests on, and why not.
+
+### Discovered
+
+The run listed the component whole, and an interface, a dependency and a behaviour's outcome are recorded, with citations that support them, into source or a test.
+
+### Verified
+
+Discovered, and also:
+
+- a command run in the component has two executions that qualify and agree: a **baseline**;
+- its latest execution still qualifies;
+- the lines its outcomes cite were in what that command was run against; and
+- nothing of it is in dispute or for investigation.
+
+An execution **qualifies** if it exited, its output is complete, its runner's report was read, and at least one test ran that was not skipped.
+
+A baseline that fails the same way each time makes a question for you. Answering it with `--accept-limitation` accepts that failure, as shown, as a known limitation. Any other answer leaves the component not verified. A different failure is another question.
+
+### Maintenance ready
+
+Verified, and also:
+
+- a handoff check established the workspace, the worker route and the gates normal work needs;
+- an integration by this installation was acknowledged by the trunk's remote; and
+- no question holds it up.
+
+`relay ingest handoff-check` looks at what maintenance work needs, and records it. It commits nothing and pushes nothing.
+
+<Aside>
+No ingested project is maintenance ready before its first feature has been integrated through Relay. The handoff check cannot show that this installation may push to the trunk; only an acknowledged push does.
+</Aside>
+
+### Capabilities
+
+Beside the three levels, each component lists what can be done with it now: whether Relay can explain it (it is discovered), reproduce its tests (it has a baseline that can still be run), build in it (the handoff check found a workspace and a worker route) and integrate into it (an acknowledged integration exists), and whether it requires a decision of yours. Whether Relay can write an acceptance test for it is shown as not established.
+
+### Whether an assessment still applies
+
+**An assessment says when it was made.** `relay ingest readiness` prints it as assessed, and then whether it still applies now: the trunk is still at its commit; its handoff check is in time (a day) and the latest; the configuration is unchanged; the worker route is there. Each is yes, no or not known.
+
+## Asking how something works
+
+```sh
+relay explain "How is VAT added?" --scope billing
+relay explain --history
+relay explain --show 01a43b10
+```
+
+`relay explain` asks the Interpreter a question about the project and answers it from the accepted theory. It is one call, through your Claude login, and a paid one.
+
+**Every sentence must name the claims it rests on.** Relay checks each named claim against what it included in that call, and strikes one it did not include. A sentence that names no included claim is shown as **not from the theory**. Whether a sentence actually follows from its claims is never checked.
+
+**It is held to what you allow.** It reads the accepted theory version and only the components you name (all of them, without `--scope`). A claim in a named component is given without its citations of files outside the scope. It is prepared under your approval for `claude` as it stands, and its call is made only while that same approval is in force. With `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` set, which could bill the call beyond a subscription, it is refused and nothing is sent.
+
+**It is kept, and changes nothing.** The question, the checked answer, the version and the scope are recorded; an explanation is never a claim or evidence.
+
+Exit `2` with no accepted theory or an unknown component, `3` with no approval for `claude`, and `4` where the answer could not be checked.
+
+## What the Interpreter is given of it
+
+In `relay session`, the Interpreter is given the accepted theory: a summary when a session starts afresh, and the rest in pages when it asks, a component at a time.
+
+- **Everything it is given is held to your approval for `claude`, as it is at that moment.** A claim is given only if every file it cites, and every file its author was given, may be given now. What is left out is counted, with the reason.
+- **Your words and a reviewer's are not given.** A question is its identity, what it is about and its state. You can tell the Interpreter the rest yourself.
+- **A turn reads one version.** A theory accepted during a turn is read by the next turn.
+
+You can start a session from a behaviour of a theory version, which the dashboard's behaviour page gives as a command:
+
+```sh
+relay session --behaviour 01a43c55 --version 3
+```
+
+An analysis recorded in that session keeps the behaviour and version, and a feature started from it with `relay feature start --analysis N` keeps them in its origin.
+
+## Next
+
+When the code changes, [refresh the theory](/relay/ingest/refresh-and-recovery/).

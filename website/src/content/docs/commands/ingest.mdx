@@ -1,0 +1,168 @@
+---
+title: Ingestion
+description: Reference for relay ingest and every word it takes, from the inventory to the theory, refresh and recovery.
+---
+
+import Command from '../../../components/Command.astro';
+
+`relay ingest` is one command that takes words: `relay ingest PATH` takes an inventory, and `relay ingest WORD ...` does everything else. Options go after the words: `relay ingest allow claude --days 7`. Each option applies to the words its description names.
+
+[Understanding existing projects](/relay/ingest/) explains the concepts; this page is the reference.
+
+<Command name="relay ingest" />
+
+## Inventory and runs
+
+| Command | What it does |
+|---|---|
+| `relay ingest [PATH]` | Take an inventory of the checkout at `PATH` (default `.`): no model, nothing run. `--dry-run` writes nothing |
+| `relay ingest status [--run RUN]` | How a run stands: inventory, the accepted theory and what this run published, readiness, what holds it up, baselines, spend, and the one command that comes next |
+| `relay ingest report [--run RUN]` | A run's report, from Relay's store, wherever the checkout is now |
+| `relay ingest resume RUN` | Finish publishing an interrupted run, then go on with the first discovery still owed |
+| `relay ingest abandon RUN` | End a run that made no accepted theory: nothing more is admitted, applied or accepted of it |
+| `relay ingest forget RUN` | Remove the uncommitted file contents a run kept (passphrase) |
+
+```sh
+relay ingest . --dry-run
+relay ingest . --scope billing --include-dirty
+relay ingest status --json
+```
+
+## Claims
+
+| Command | What it does |
+|---|---|
+| `relay ingest claims [--run RUN] [--status S] [--disputed]` | The claims of a run |
+| `relay ingest claims propose FILE` | Hand in claims, and behaviours, from a JSON file |
+| `relay ingest claims show CLAIM` | One claim, with what it is related to |
+| `relay ingest claims publish` | Write `claims.md` again |
+| `relay ingest proposals [--run RUN]` | Each proposal handed in, and what was refused |
+
+```sh
+relay ingest claims propose proposal.json
+relay ingest claims --disputed
+```
+
+## Approvals and allowances
+
+Each takes your passphrase.
+
+| Command | What it does |
+|---|---|
+| `relay ingest allow PROVIDER [--days N] [--with-uncommitted]` | Approve the project's source being given to `claude` or `codex`, for 30 days by default |
+| `relay ingest disallow PROVIDER` | Withdraw it, for calls not yet admitted |
+| `relay ingest allowed` | What approvals stand |
+| `relay ingest limit RUN --calls N [--budget USD]` | How many model calls a run may make, and at most what cost; `--budget none` removes the cost limit |
+
+```sh
+relay ingest allow claude --days 7
+relay ingest limit 01a3f2c4 --calls 4 --budget 2
+```
+
+## Discovery
+
+| Command | What it does |
+|---|---|
+| `relay ingest discover [--stage architecture\|behaviour] [--scope C]` | One call to a model about the architecture (default) or the behaviour |
+| `relay ingest discover --dry-run` | What would be given, what left out and why; sends nothing |
+| `relay ingest discover --finish` | Put right what earlier commands left, and make no call |
+| `relay ingest discover --request-id REQUEST` | The same request again: what it came to, and nothing more |
+| `relay ingest discover --again` | Another attempt of a discovery already done |
+| `relay ingest discover --retry CALL` | One more attempt at what a kept call attempted, with the same run, stage and scopes |
+| `relay ingest release CALL` | Record that you say the provider of a call whose host is gone has ended (passphrase) |
+| `relay ingest architecture [--run RUN]` | The recorded architecture, by directory, and what was not covered |
+| `relay ingest behaviours [--run RUN] [--capability C] [--conflicts] [--disputed]` | The recorded behaviours, part by part, and what was looked at for each component |
+
+```sh
+relay ingest discover --dry-run
+relay ingest discover --scope billing
+relay ingest discover --stage behaviour --scope billing
+relay ingest behaviours --conflicts
+```
+
+## Running the project's commands
+
+| Command | What it does |
+|---|---|
+| `relay ingest verify` | What is proposed, granted and run |
+| `relay ingest verify propose [--in DIR -- PROGRAM ARGS...]` | Propose commands by rule from the manifests, or one of your own |
+| `relay ingest verify export` | What a command would be given to read, and what is left out |
+| `relay ingest verify allow COMMAND [--timeout S] [--runs N] [--days N]` | Grant a command (passphrase) |
+| `relay ingest verify disallow COMMAND` | Withdraw the grant (passphrase) |
+| `relay ingest verify run COMMAND` | Run it once in the sandbox |
+| `relay ingest verify show EXECUTION` | One execution as recorded |
+| `relay ingest verify recover` | Record what Docker holds of executions left unsettled, and clean up |
+
+```sh
+relay ingest verify propose --in billing -- python -m unittest discover -s tests
+relay ingest verify allow 01a3f9e1 --timeout 120
+relay ingest verify run 01a3f9e1
+```
+
+## Review and questions
+
+| Command | What it does |
+|---|---|
+| `relay ingest review [--claim CLAIM] [--with codex\|claude] [--rounds N]` | A counterpart's review of claims, by rule or of the claims named |
+| `relay ingest reviews` | The reviews and how each stands |
+| `relay ingest review respond REVIEW FILE [--send-to PROVIDER]` | Hand in a response to a reviewer's challenges |
+| `relay ingest review round REVIEW` | Put the response to the reviewer: the next round |
+| `relay ingest review retry REVIEW` | Try a round that gave nothing again |
+| `relay ingest review escalate REVIEW` | Make each open item a question for you now |
+| `relay ingest questions [derive]` | The questions; `derive` makes those that follow from what is recorded |
+| `relay ingest ask TEXT --about CLAIM` | Ask a question of your own about a claim |
+| `relay ingest answer QUESTION --text T \| --defer \| --unknown \| --not-applicable` | Answer a question (passphrase); `--intended CLAIM` and `--accept-limitation` as described in the guide |
+
+```sh
+relay ingest review --claim 01a40b3e --with codex
+relay ingest ask "Which rate is charged on exports?" --about 01a40b3e
+relay ingest answer 01a41d02 --text "The document is right." --intended 01a40b3e
+```
+
+## The theory
+
+| Command | What it does |
+|---|---|
+| `relay ingest publish [--run RUN]` | Build a theory from a run, and accept it if it may be |
+| `relay ingest readiness [--component C]` | Readiness by component, as assessed, and whether that still applies |
+| `relay ingest handoff-check [--run RUN]` | Look at what maintenance work needs, and record it. Changes nothing |
+| `relay ingest history [--limit N]` | The theory's versions, newest first, and what each refreshed |
+
+```sh
+relay ingest publish
+relay ingest readiness --component billing
+```
+
+## Refresh
+
+| Command | What it does |
+|---|---|
+| `relay ingest refresh [--since COMMIT] [--scope C] [--dry-run] [--full]` | Bring the accepted theory up to date with what is checked out |
+| `relay ingest refresh --resume RUN` | Go on with a refresh from where it stopped |
+| `relay ingest refresh --resume RUN --retry OPERATION` | A new attempt at a step of the refresh's plan |
+| `relay ingest refresh --resume RUN --publish-partial` | Publish what is known, with the rest listed as not known |
+| `relay ingest refresh --resume RUN --reconcile` | Refresh the same snapshot again from the version accepted now |
+
+```sh
+relay ingest refresh --dry-run
+relay ingest refresh --resume 01a44d21
+```
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Done: for an inventory, the inventory was completed |
+| `2` | The command was wrong, or refused |
+| `3` | Something of yours to decide is missing (an approval, an allowance, a grant, a decision), or a step is waiting to be settled |
+| `4` | PostgreSQL or the disk failed; for `verify run`, the command did not start, was stopped, or its end is not known |
+| `5` | `.relay` is not a real directory inside the checkout |
+| `6` | The allowance or a budget is used up |
+| `7` | The checkout is not at the run's commit |
+| `8` | A theory was built and not accepted |
+
+With `--json`, every exit prints a status with `"schema": "relay.ingest.status/1"`.
+
+## Events
+
+In `relay ledger`: `ingest.requested` (a run first recorded), `ingest.inventory_completed`, `ingest.completed` (the run's files published), `ingest.theory.published` (a theory accepted as the project's), `ingest.theory.not_accepted`, `ingest.readiness.assessed`, `ingest.call_released`, `ingest.failed` (a run abandoned), `ingest.forgotten`, `ingest.claims_availability_changed`, and `ingest.knowledge_delta` when Relay integrates a change under an accepted theory.

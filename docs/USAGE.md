@@ -235,7 +235,7 @@ The dashboard shows a project in a browser. It reads, and decides nothing: every
 It is an extra. Install Relay with it:
 
 ```sh
-uv tool install "relay[dashboard]"     # or: pip install "relay[dashboard]"
+uv tool install ".[dashboard]"         # from the checkout; or: pip install ".[dashboard]"
 relay dashboard                         # http://127.0.0.1:8787
 ```
 
@@ -602,7 +602,7 @@ Codex is used only through its own login, and never where `OPENAI_API_KEY` or `C
 ```console
 relay ingest questions derive      # make the questions that follow from what is recorded
 relay ingest questions
-relay ingest ask Which rate is charged? --about CLAIM
+relay ingest ask "Which rate is charged?" --about CLAIM
 relay ingest answer QUESTION --text "The document is right." --intended CLAIM
 relay ingest answer QUESTION --defer
 ```

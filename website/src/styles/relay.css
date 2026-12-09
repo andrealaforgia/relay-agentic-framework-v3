@@ -1,0 +1,75 @@
+/* Restrained: Starlight's defaults, a quieter accent, readable measure, visible focus. */
+:root {
+	--sl-color-accent-low: #1d2b3a;
+	--sl-color-accent: #3d7ab8;
+	--sl-color-accent-high: #c4dcf2;
+	--sl-content-width: 48rem;
+}
+:root[data-theme='light'] {
+	--sl-color-accent-low: #d6e6f5;
+	--sl-color-accent: #1f5f9e;
+	--sl-color-accent-high: #12395f;
+}
+:focus-visible {
+	outline: 3px solid var(--sl-color-accent);
+	outline-offset: 2px;
+}
+.relay-muted {
+	color: var(--sl-color-gray-3);
+}
+.relay-command table {
+	font-size: var(--sl-text-sm);
+}
+.relay-command td:first-child {
+	white-space: nowrap;
+}
+figure.relay-diagram {
+	margin: 1.5rem 0;
+}
+figure.relay-diagram svg {
+	display: block;
+	width: 100%;
+	max-width: 44rem;
+	height: auto;
+	max-width: 100%;
+	font-family: var(--sl-font);
+}
+figure.relay-diagram figcaption {
+	font-size: var(--sl-text-sm);
+	color: var(--sl-color-gray-3);
+	margin-top: 0.5rem;
+}
+.relay-diagram .box {
+	fill: var(--sl-color-bg);
+	stroke: var(--sl-color-gray-4);
+	stroke-width: 1.5;
+}
+.relay-diagram .box.person {
+	stroke: var(--sl-color-accent);
+	stroke-width: 2;
+}
+.relay-diagram .box.relay {
+	fill: var(--sl-color-gray-6);
+}
+:root[data-theme='dark'] .relay-diagram .box.relay {
+	fill: var(--sl-color-gray-5);
+}
+.relay-diagram .label {
+	fill: var(--sl-color-white);
+	font-size: 14px;
+}
+.relay-diagram .small {
+	fill: var(--sl-color-gray-2);
+	font-size: 12px;
+}
+.relay-diagram .line {
+	stroke: var(--sl-color-gray-3);
+	stroke-width: 1.5;
+	fill: none;
+}
+.relay-diagram .line.dashed {
+	stroke-dasharray: 5 4;
+}
+.relay-diagram .arrowhead {
+	fill: var(--sl-color-gray-3);
+}

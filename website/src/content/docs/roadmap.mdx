@@ -1,0 +1,66 @@
+---
+title: Roadmap
+description: What Relay can do today, what has been built and how far it has been tried, and what is planned but not built. No delivery dates are given.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+This page keeps what works today apart from what is planned. Everything else on this site describes what is built. Nothing here comes with a date.
+
+## Where Relay stands
+
+Relay has delivered one very small feature end to end with a real model, driven by nothing but its command line: a problem stated by a person, a roadmap and a story approved at a terminal, and a change on the trunk that Relay itself observed to work. That feature had one story and one behaviour, a few lines of Python, and ran on the cheapest model. Nothing larger has been tried. Expect rough edges on anything larger.
+
+Relay was built in slices, each a vertical cut with executable acceptance tests against real PostgreSQL, Redis, Git and Docker. Each design and each step was reviewed by a second model, Codex, in up to three rounds. No step was accepted outright, and the fixes made after each last round were not reviewed again. The whole exchange, and every reservation left open, is in the repository under `docs/consensus/`.
+
+## Built
+
+**Delivery** (slices 1 to 3 of the core specification). Verified red and green observed by Relay's own oracle in containers; QA and Sentinel reviews of the same pinned candidate; integration with required checks and a conditional trunk update; stories and behaviours; the roadmap and story gates; questions and decisions; pause, resume and cancel; corrections; feature completion with a final check; workers driving the canonical agent definitions through the Claude CLI; token use captured on every call.
+
+**The command line and the Product Owner's tools** (slice 3c). `relay init`, `relay doctor`, the inbox and deciding commands, `relay costs`, `relay watch`, `relay session`, packaging, and the usage guide.
+
+**A counterpart review of roadmaps** (slice 4). Codex reviews a roadmap in rounds with the Analyst, through its own CLI, on any machine.
+
+**Recovery** (slice 5). Lost workers, late results, calls whose outcome is unknown, dead letters, provider outages and retry limits.
+
+**Bounded autonomy and budgets** (slice 6).
+
+**The dashboard** (slice 7) and **the live log tail** (slice 8). Neither has yet been checked by loading its pages in a real browser as part of the review.
+
+**Ingestion** (ingest slices 1 to 10). Inventory; evidence-backed claims; architecture and behaviour discovery; the project's tests in a sandbox; independent review and the Product Owner's questions and challenges; the theory and readiness by component; incremental refresh; the dashboard's Understanding pages and `relay explain`; and recovery from interruption.
+
+## Built, but not yet tried for real
+
+**Ingestion has been run only with stand-ins for the model providers.** Its discovery, review and explanation calls have not yet been made against a real provider.
+
+**Only Python projects have been exercised**, with the default container image.
+
+## Not built
+
+These are described in Relay's specifications and are not implemented. They are listed so that nobody mistakes them for features.
+
+**More roles for Codex.** Codex reviews roadmaps and, in ingestion, claims. The specification also describes a Codex counterpart that critiques the Interpreter's problem analysis, reviews the Verifier's behaviours and acceptance tests, and reviews the Builder's implementation; and roles other than reviewers run on Codex. None of these is built. The specification's scenario of a cross-provider challenge of the problem analysis is not met.
+
+**Changing models and caps from the command line.** Each role uses `claude-sonnet-5-5` with a two-dollar cap per call unless the installation's settings say otherwise, and there is no command to change those settings. Logical model profiles such as "advanced reasoning" and user aliases are not built.
+
+**A configuration file.** The specification's single YAML configuration file, with layered precedence per project, role and task, is not built. See [Configuration](/relay/configuration/) for what exists.
+
+**More than one feature at a time.** One feature is delivered at a time in a project.
+
+**Other kinds of evidence.** Relay's oracle observes a process: arguments, standard input, exit code and output. Observing an HTTP API, a user interface or files would need further adapters.
+
+**Protection of test wrappers.** If an acceptance contract launches a wrapper script or relies on a fixture kept in the repository, a Builder could change that file instead of the product. Protecting such files by digest is not built; the Verifier is expected to launch the product's public entry point.
+
+**Deterministic security scanners.** The Sentinel is a model's assessment. Combining it with configured scanners is not built.
+
+**A refactoring specialist.** The specification names `alf-clean-coder` as an optional refactoring role. It is not used.
+
+**OpenTelemetry.** Traces and metrics across the processes are not built.
+
+**An API.** There is no API, and the dashboard cannot decide anything. Everything is done from the command line.
+
+**In ingestion:** observed behaviour, which needs a behaviour to be shown by running it; characterisation tests; installing a project's dependencies in the sandbox; and importing an existing backlog.
+
+<Aside>
+Relay's repository is the place to follow its progress: the slice records in `docs/consensus/` and the architecture document's slice table say what each step proved and what it left open.
+</Aside>
