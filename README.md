@@ -4,6 +4,8 @@
 
 Version 3 of a distributed, multi-provider agentic software development framework. Agents negotiate and perform work; deterministic code validates evidence and controls every workflow transition.
 
+**Documentation: https://www.andrealaforgia.com/relay/** explains what Relay is, how it works, how to set it up and deliver a first feature, and every command. Its source is in `website/`.
+
 **Status: early, and usable for small things.** Relay has delivered one very small feature end to end with the real provider, driven by nothing but its command line: a problem stated by a person, a roadmap and a story approved at a terminal, and a change on the trunk that Relay itself observed to work. Nothing larger has been tried. `docs/USAGE.md` says how to use it, what it costs, and what it does not do yet.
 
 What is there:
@@ -12,12 +14,17 @@ What is there:
 - **The durable core.** State, an append-only ledger and a transactional outbox in PostgreSQL; at-least-once delivery over Redis Streams with one durable effect.
 - **Processes.** One control plane and a worker for each role (Analyst, Verifier, Builder, QA, Sentinel), each a call of the Claude CLI on a canonical agent definition, confined, capped and recorded.
 - **The Product Owner's part.** One inbox of everything waiting, decisions confirmed by a passphrase read from the terminal, `relay watch` and `relay costs`, and `relay session`: a conversation with Relay that can read and prepare, and decide nothing.
+- **Codex as counterpart.** Codex can review the Analyst's roadmaps, and the claims of an ingestion, as a second opinion. It does no other role.
+- **Understanding existing projects.** `relay ingest` learns a repository already in use: its inventory, claims about it with evidence, its behaviours, its tests run in isolation, and a theory the Product Owner accepts before Relay works on it.
+- **The dashboard.** `relay dashboard`, an optional web page that reads the same record and decides nothing.
 
-There is one provider, no web interface and no API.
+Every decision is made at a terminal. There is no web interface for making changes and no API.
 
 ## Documents
 
+- https://www.andrealaforgia.com/relay/: the documentation site, built from `website/` (see `website/README.md`).
 - `docs/USAGE.md`: how to use Relay, from nothing to a first feature.
+- `docs/INGEST.md`: the brief for understanding existing projects.
 - `docs/SPEC.md`: the specification.
 - `docs/ARCHITECTURE.md`: assessment of the previous Relay, the agreed architecture and the slice order.
 - `docs/DECISIONS.md`: Product Owner decisions.
