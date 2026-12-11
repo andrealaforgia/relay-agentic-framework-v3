@@ -8,6 +8,7 @@ description: What Relay keeps where, the branches and working copies it makes, t
 | Path | What it is | In Git |
 |---|---|---|
 | `relay.toml` | The project's commands and settings. See [Configuration](/relay/configuration/). | Committed by you |
+| `RELAY.md` | Relay's notes on the project, read by every agent. See [What Relay remembers](/relay/project-notes/). | Committed by Relay with an iteration, after you approve them |
 | `.relay/state.json` | The feature in progress: its idea, its roadmap, the current iteration and where it stands. | Ignored |
 | `.relay/log.jsonl` | One line per event: every step, check, approval, rejection and agent call. | Ignored |
 | `.relay/work/F1-1/` | The working copy of feature F1, iteration 1: a Git worktree. Removed once the iteration is merged. | Ignored |
@@ -26,7 +27,7 @@ F1 iteration 1: acceptance tests for Celsius to Fahrenheit
 F1 iteration 1: Celsius to Fahrenheit
 ```
 
-and, when your build creates files on a clean copy, `Files produced by the project's setup and tests` before the tests. Each rejection and each further attempt of the Builder adds a commit on the branch, so the iteration's history shows how it got there.
+and, when your build creates files on a clean copy, `Files produced by the project's setup and tests` before the tests. When you approved new or revised notes with the roadmap, the first iteration also has `F1: the project's notes`, just before the tests. Each rejection and each further attempt of the Builder adds a commit on the branch, so the iteration's history shows how it got there.
 
 When you approve an iteration, the trunk is fast-forwarded to the branch, then the branch and its worktree are removed.
 

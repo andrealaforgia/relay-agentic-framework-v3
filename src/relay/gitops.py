@@ -15,7 +15,7 @@ def git(cwd: Path, *args: str, check: bool = True) -> str:
     done = subprocess.run(["git", *args], check=False, cwd=cwd, capture_output=True, text=True)
     if check and done.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {done.stderr.strip() or done.stdout.strip()}")
-    return done.stdout.strip()
+    return done.stdout.rstrip()
 
 
 def root_of(path: Path) -> Path:

@@ -29,9 +29,11 @@ The Analyst reads your code (it can read, and nothing else) and splits the idea 
 - an **outcome**: what someone can do once it is done;
 - **acceptance criteria**: concrete behaviours, each checkable by an automated test through the product's public interface (its command line, its API, its public functions).
 
+It is given the project's notes, `RELAY.md`, if there are any. If there are none, it writes them with this first roadmap: what the project is, how it is built and tested, and its conventions. See [What Relay remembers](/relay/project-notes/).
+
 ### 3. You approve the roadmap, or send it back
 
-`relay approve` starts the first iteration. `relay reject "..."` gives the Analyst your feedback and the roadmap it proposed, and it revises it. You can send it back as often as you like.
+`relay approve` starts the first iteration, and approves any notes shown with the roadmap. `relay reject "..."` gives the Analyst your feedback and the roadmap it proposed, and it revises it. You can send it back as often as you like.
 
 ### 4. Relay checks the trunk is green
 

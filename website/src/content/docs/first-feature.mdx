@@ -34,11 +34,31 @@ A library function that converts temperatures between Celsius and Fahrenheit, de
    - to_celsius(32.0) returns 0.0
    - to_celsius(212.0) returns 100.0
 
+New notes on the project, which every agent reads. Approving the roadmap approves them too; they are committed as RELAY.md with the first iteration:
+
+# temperature
+
+A Rust library crate, newly created with `cargo new --lib`. It has no behaviour yet: `src/lib.rs` holds only the template's `add` function and its unit test.
+
+## Building and testing
+
+`cargo build --all-targets`, then `cargo test`. There are no dependencies.
+
+## Conventions
+
+None established yet beyond Cargo's defaults: library code in `src/lib.rs`, unit tests in a `tests` module beside it. Acceptance tests go in `tests/`, one file per behaviour, using only the crate's public functions.
+
+## Not known
+
+Who uses the library, and whether results should be rounded.
+
 Approve: relay approve
 Send back: relay reject "what should change"
 ```
 
-`F1` is the feature's name: the first feature of this repository. The cost is the Claude CLI's estimate at API prices; see [Costs and your subscription](/relay/costs/).
+`F1` is the feature's name: the first feature of this repository.
+
+Under the roadmap are the Analyst's notes on the project. This project has none yet, so the Analyst wrote them from the code. Every agent will read them, in this feature and the ones after it, so correct anything wrong in them now, with the roadmap. See [What Relay remembers](/relay/project-notes/). The cost is the Claude CLI's estimate at API prices; see [Costs and your subscription](/relay/costs/).
 
 ## 2. Approve the roadmap
 
@@ -137,11 +157,12 @@ Relay ran the tests: they pass, and the approved tests are unchanged.
 Added to_fahrenheit to src/lib.rs: celsius * 9/5 + 32. All tests pass.
 
  Cargo.lock          |  7 +++++++
+ RELAY.md            | 15 +++++++++++++++
  src/lib.rs          | 16 +++-------------
  tests/fahrenheit.rs | 16 ++++++++++++++++
- 3 files changed, 26 insertions(+), 13 deletions(-)
+ 4 files changed, 41 insertions(+), 13 deletions(-)
 
-Every change: git diff d408fc185f7e relay/F1-1
+Every change: git diff b816e2e764d4 relay/F1-1
 Try it:       cd .../temperature/.relay/work/F1-1
 
 Approve: relay approve
@@ -150,14 +171,14 @@ Send back: relay reject "what should change"
 
 Before showing you this, Relay checked the files of the tests you approved are byte for byte as you approved them, and that your whole test command passes. Had the Builder failed, Relay would have told it what failed and let it try again, up to three times.
 
-`Cargo.lock` appears because building the project on a clean copy created it. Relay commits what your own build produces separately from the tests, so it is not mistaken for a test.
+`Cargo.lock` appears because building the project on a clean copy created it. Relay commits what your own build produces separately from the tests, so it is not mistaken for a test. `RELAY.md` is the notes you approved with the roadmap: they reach the trunk with the first iteration.
 
 ## 6. Look at the code, and approve the iteration
 
 The summary lists every file changed. To read the whole change:
 
 ```sh
-git diff d408fc185f7e relay/F1-1
+git diff b816e2e764d4 relay/F1-1
 ```
 
 To try it, go to the working copy Relay printed and run whatever you like there. When you are happy:
@@ -193,12 +214,13 @@ Your trunk now has the feature, as a readable series of commits:
 
 ```
 $ git log --oneline
-ab12750 F1 iteration 2: Fahrenheit to Celsius
-81fb87b F1 iteration 2: acceptance tests for Fahrenheit to Celsius
-15ef123 F1 iteration 1: Celsius to Fahrenheit
-e284ae5 F1 iteration 1: acceptance tests for Celsius to Fahrenheit
-99a815c Files produced by the project's setup and tests
-d408fc1 Relay
+99f9d7d F1 iteration 2: Fahrenheit to Celsius
+3a55aa3 F1 iteration 2: acceptance tests for Fahrenheit to Celsius
+f33ec94 F1 iteration 1: Celsius to Fahrenheit
+31aad80 F1 iteration 1: acceptance tests for Celsius to Fahrenheit
+0c0d5a8 F1: the project's notes
+34c3a2f Files produced by the project's setup and tests
+b816e2e Relay
 ```
 
 The tests come before the code that makes them pass, in every iteration. If `push = true` is set in `relay.toml`, Relay also pushed the trunk after each approval; by default it does not, and you push when you choose.

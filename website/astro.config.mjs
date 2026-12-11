@@ -42,7 +42,7 @@ export default defineConfig({
 				},
 				{
 					label: 'How it works',
-					items: ['how-relay-works', 'what-relay-checks', 'agents'],
+					items: ['how-relay-works', 'what-relay-checks', 'agents', 'project-notes'],
 				},
 				{
 					label: 'Using Relay',

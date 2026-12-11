@@ -90,17 +90,17 @@ def project(
     return Project(root, queue, capsys)
 
 
-def roadmap(*titles: str) -> dict[str, Any]:
-    return {
-        "agent": "alf-user-story-writer",
-        "structured": {
-            "summary": "A plan.",
-            "iterations": [
-                {"title": t, "outcome": f"{t} works.", "acceptance_criteria": [f"{t} is right"]}
-                for t in titles
-            ],
-        },
+def roadmap(*titles: str, notes: str = "") -> dict[str, Any]:
+    structured: dict[str, Any] = {
+        "summary": "A plan.",
+        "iterations": [
+            {"title": t, "outcome": f"{t} works.", "acceptance_criteria": [f"{t} is right"]}
+            for t in titles
+        ],
     }
+    if notes:
+        structured["notes"] = notes
+    return {"agent": "alf-user-story-writer", "structured": structured}
 
 
 def verifier(files: dict[str, str], result: str = "Wrote the tests.") -> dict[str, Any]:

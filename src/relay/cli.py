@@ -11,7 +11,7 @@ from typing import Any, TextIO
 
 from relay import gitops
 from relay.config import FILE, Config, propose
-from relay.flow import WORKING, Relay
+from relay.flow import NOTES, WORKING, Relay
 
 DEFINITIONS = ("alf-user-story-writer", "alf-atdd-developer")
 
@@ -177,6 +177,12 @@ def show(relay: Relay, running: bool) -> None:
             for criterion in item["acceptance_criteria"]:
                 print(f"   - {criterion}")
         print()
+        if roadmap.get("notes"):
+            new = not relay.notes(relay.config.trunk)
+            print(f"{'New' if new else 'Revised'} notes on the project, which every agent "
+                  f"reads. Approving the roadmap approves them too; they are committed as "
+                  f"{NOTES} with the first iteration:\n")  # fmt: skip
+            print(roadmap["notes"].strip() + "\n")
     elif status == "tests_review":
         iteration = relay.iteration
         print(f"WAITING FOR YOU: the acceptance tests of iteration {feature['current'] + 1}, "
@@ -185,7 +191,7 @@ def show(relay: Relay, running: bool) -> None:
             print("Relay ran the tests: they fail, as they must before the work.\n")
         else:
             print("Relay ran the tests: THEY DO NOT FAIL, so they cannot be approved.\n")
-        print(iteration.get("verifier_summary", "").strip(), "\n")
+        print(iteration.get("verifier_summary", "").strip() + "\n")
         print(gitops.diff(relay.worktree(), iteration["tests_base"], "HEAD", *iteration["tests"]))
         print(f"\nThe failing run, last lines:\n{tail(iteration['output'])}\n")
     elif status == "iteration_review":
@@ -195,7 +201,7 @@ def show(relay: Relay, running: bool) -> None:
         if feature["note"]:
             print(f"Note: {feature['note']}\n")
         print("Relay ran the tests: they pass, and the approved tests are unchanged.\n")
-        print(iteration.get("builder_summary", "").strip(), "\n")
+        print(iteration.get("builder_summary", "").strip() + "\n")
         print(gitops.diff(relay.worktree(), iteration["base"], "HEAD", stat=True))
         print(f"\nEvery change: git diff {iteration['base'][:12]} {iteration['branch']}")
         print(f"Try it:       cd {relay.worktree()}\n")

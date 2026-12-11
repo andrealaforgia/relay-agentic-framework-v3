@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from conftest import Project, builder, git, roadmap, verifier
 
 RUNNER = 'set -e\nfor t in tests/*.sh; do sh "$t"; done\n'
@@ -189,3 +191,68 @@ def test_the_roles_are_confined_as_designed(project: Project) -> None:
     assert verifying["cwd"].endswith(".relay/work/F1-1")
     for call in (analyst, verifying):
         assert "nobody will answer a question" in call["prompt"]
+
+
+def test_the_first_roadmap_comes_with_notes_on_the_project(project: Project) -> None:
+    ready(project)
+    project.script(roadmap("Add", notes="# Calculator\nShell scripts, one per operation."))
+    out = project.ok("start", "add")
+    planning = project.calls()[-1]
+    assert "no notes yet" in planning["prompt"]
+    schema = json.loads(planning["arguments"][planning["arguments"].index("--json-schema") + 1])
+    assert "notes" in schema["required"]
+    assert "New notes on the project" in out and "one per operation" in out
+
+    project.script(verifier(ADD_TEST))
+    project.ok("approve")
+    assert "one per operation" in project.calls()[-1]["prompt"], "the Verifier reads them"
+    assert project.state()["feature"]["iterations"][0]["tests"] == ["tests/add.sh"]
+
+    project.script(builder(ADD))
+    project.ok("approve")
+    assert "one per operation" in project.calls()[-1]["prompt"], "the Builder reads them"
+    project.ok("approve")
+    assert "one per operation" in (project.root / "RELAY.md").read_text()
+
+
+def test_notes_are_kept_from_one_feature_to_the_next(project: Project) -> None:
+    ready(project)
+    project.commit({"RELAY.md": "# Calculator\nAnswers go to stdout.\n"}, "notes")
+    project.script(roadmap("Add"))
+    out = project.ok("start", "add")
+    planning = project.calls()[-1]
+    assert "Answers go to stdout" in planning["prompt"] and "no notes yet" not in planning["prompt"]
+    schema = json.loads(planning["arguments"][planning["arguments"].index("--json-schema") + 1])
+    assert "notes" not in schema["required"]
+    assert "notes on the project" not in out
+
+    revised = "# Calculator\nAnswers go to stdout, with no trailing spaces.\n"
+    project.script(verifier(ADD_TEST), builder({**ADD, "RELAY.md": revised}))
+    project.ok("approve")
+    project.ok("approve")
+    project.ok("approve")
+    assert (project.root / "RELAY.md").read_text() == revised
+
+
+def test_the_verifier_cannot_change_the_notes(project: Project) -> None:
+    ready(project)
+    project.commit({"RELAY.md": "# Calculator\n"}, "notes")
+    project.script(roadmap("Add"), verifier({**ADD_TEST, "RELAY.md": "# Rewritten\n"}))
+    project.ok("start", "add")
+    project.ok("approve")
+    assert project.state()["feature"]["iterations"][0]["tests"] == ["tests/add.sh"]
+    work = project.root / ".relay" / "work" / "F1-1"
+    assert (work / "RELAY.md").read_text() == "# Calculator\n"
+
+
+def test_a_revised_roadmap_can_revise_the_notes(project: Project) -> None:
+    ready(project)
+    project.commit({"RELAY.md": "# Calculator\n"}, "notes")
+    project.script(roadmap("Add"), roadmap("Add", notes="# Calculator\nIntegers only.\n"))
+    project.ok("start", "add")
+    out = project.ok("reject", "integers only, always")
+    assert "Revised notes on the project" in out and "Integers only." in out
+    project.script(verifier(ADD_TEST))
+    project.ok("approve")
+    work = project.root / ".relay" / "work" / "F1-1"
+    assert "Integers only." in (work / "RELAY.md").read_text()

@@ -63,9 +63,20 @@ or anything else work the same way. The agents use the same commands.
 4. An iteration reaches the trunk only after you approve it, as a fast-forward of the
    trunk, so nothing on the trunk is lost.
 
+## What Relay remembers
+
+What Relay knows of a project between features is in `RELAY.md`, committed with the
+project. The Analyst writes it with the first roadmap where there is none, from the code,
+and you approve it with that roadmap; it is committed with the first iteration. Every
+agent's prompt includes it. The Builder updates it when an iteration changes what it says
+or your feedback states something lasting, in the diff you approve; the Analyst may
+propose a revision with a roadmap. Changes the Verifier makes to it are undone. This
+replaces v3's `relay ingest` (D-48).
+
 ## Where things are
 
 - `relay.toml`: the project's commands (committed with the project).
+- `RELAY.md`: Relay's notes on the project (committed with the project).
 - `.relay/`: Relay's state and working copies (kept out of Git automatically):
   `state.json` (the feature, its roadmap and where it stands), `log.jsonl` (every step
   and every agent call, with its cost), and `work/` (a Git worktree per iteration).

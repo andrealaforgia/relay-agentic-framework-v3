@@ -17,15 +17,15 @@ Every agent is told it works on its own: nobody answers a question until it has 
 
 ## The Analyst
 
-Given your idea, and the roadmap it proposed with your feedback if you sent one back. It reads your code to understand what exists, then answers with a roadmap in a fixed shape: a summary, and iterations with a title, an outcome and acceptance criteria. It is asked to make the first iteration the smallest useful slice, to prefer few iterations and few criteria, and to write criteria an automated test can check through the product's public interface. It cannot write files or run commands.
+Given your idea, and the roadmap it proposed with your feedback if you sent one back. It reads your code to understand what exists, then answers with a roadmap in a fixed shape: a summary, and iterations with a title, an outcome and acceptance criteria. It is asked to make the first iteration the smallest useful slice, to prefer few iterations and few criteria, and to write criteria an automated test can check through the product's public interface. With its first roadmap in a project, it also writes the project's notes, and with a later one it may propose revised notes; see [What Relay remembers](/relay/project-notes/). It cannot write files or run commands: Relay commits the notes once you approve them.
 
 ## The Verifier
 
-Given the feature, the roadmap's summary, the iterations already merged, this iteration's outcome and criteria, and your test and setup commands. It is asked to:
+Given the project's notes, the feature, the roadmap's summary, the iterations already merged, this iteration's outcome and criteria, and your test and setup commands. It is asked to:
 
 - write at least one test per criterion, through the product's public interface;
 - use the project's existing test framework and conventions, or set up the standard minimal one for the language if there is none;
-- change only test files and test configuration, and not change existing tests;
+- change only test files and test configuration, and not change existing tests or `RELAY.md` (Relay undoes any change it makes to the notes);
 - not implement the behaviour, and run the tests to confirm they fail;
 - finish with a short summary, which you see when you review the tests.
 
@@ -33,7 +33,7 @@ When you send the tests back, it is given your feedback and revises the tests al
 
 ## The Builder
 
-Given the same context, and the list of files holding the approved tests, which it must not change. It is asked to make the tests pass by implementing the behaviour, keeping the whole test suite passing; to write simple code in the project's style; to test first for any further detail it needs; to refactor while the tests are green; and to finish with a short summary, which you see when you review the iteration.
+Given the same context, and the list of files holding the approved tests, which it must not change. It is asked to make the tests pass by implementing the behaviour, keeping the whole test suite passing; to write simple code in the project's style; to test first for any further detail it needs; to refactor while the tests are green; to update `RELAY.md` when its work changes something the notes say, or your feedback states something lasting about the project; and to finish with a short summary, which you see when you review the iteration.
 
 When an attempt fails, the next is given what went wrong: the end of the failing output, or the test files it changed and that Relay put back. When you send an iteration back or give guidance, it is given your words.
 

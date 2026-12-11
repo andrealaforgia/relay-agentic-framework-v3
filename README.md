@@ -112,9 +112,34 @@ These are checked by Relay's code, not by asking a model:
 5. **The trunk only moves forward.** An approved iteration is fast-forwarded onto the trunk.
    If the trunk moved on meanwhile, the iteration is rebased and tested again first.
 
+## What Relay remembers about a project
+
+Relay keeps what it knows about a project in one file, `RELAY.md`, committed with the
+project. Agents read it so they don't have to work the project out from the code every
+time. It is ordinary Markdown: you can read it, edit it, and see its history.
+
+- **Written with the first roadmap.** The first time you run `relay start` in a project
+  with no `RELAY.md`, the Analyst reads the code and writes the notes as well as the
+  roadmap. They say what the project is, how it is laid out, how it is built and tested,
+  and the conventions to follow. You see them under the roadmap, and approving the roadmap
+  approves them too. Relay commits them with the first iteration, so they reach your trunk
+  when you approve that iteration.
+- **Read by every agent.** The notes are part of every prompt: the Analyst's, the
+  Verifier's and the Builder's.
+- **Kept up to date through your reviews.** When an iteration changes something the notes
+  describe, or your feedback states something lasting ("integers only, always"), the
+  Builder updates `RELAY.md` as part of the iteration, and you see the change in the diff
+  you approve. The Analyst can propose revised notes with a roadmap, shown as "Revised
+  notes" under it. The Verifier cannot change them: if it tries, Relay puts them back.
+
+On a project that already exists, this is how Relay gets to know it. Nothing is imported.
+The notes are written from the code by the first feature, and corrected by you, either
+with `relay reject` at the roadmap or by editing the file yourself.
+
 ## Where things are
 
 - `relay.toml`: the project's commands. Commit it.
+- `RELAY.md`: Relay's notes on the project, committed with it (see above).
 - `.relay/`: Relay's own files, kept out of Git automatically. `state.json` is where the
   feature stands; `log.jsonl` records every step, every check, and every agent call with
   its estimated cost; `work/` holds a Git worktree for the iteration in progress, on a

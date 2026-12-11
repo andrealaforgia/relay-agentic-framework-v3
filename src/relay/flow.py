@@ -11,6 +11,10 @@ that needs the person is a status the flow stops at:
 
 The working statuses (planning, writing_tests, building, merging) are what a command was
 doing when it stopped; `relay resume` carries on from there.
+
+What Relay knows of a project between features is in one committed file, RELAY.md: the
+Analyst writes it with the first roadmap, the person approves it with that roadmap, every
+agent reads it, and changes to it go through the same reviews as the code.
 """
 
 from __future__ import annotations
@@ -36,6 +40,14 @@ ALONE = (
     "simplest reasonable choice and say so in your summary.\n\n"
 )
 OUTPUT_TAIL = 4000
+NOTES = "RELAY.md"
+NOTES_GUIDE = (
+    "The notes are Markdown for the agents who will work on this project after you, and "
+    "for the Product Owner: what the project is and does, how it is laid out, how it is "
+    "built and tested, the conventions to follow, and decisions the Product Owner has made "
+    "that the code does not show. Only what you found or were told; say what you could not "
+    "tell. Keep them short: under 150 lines."
+)
 
 WAITING = ("roadmap_review", "tests_review", "iteration_review", "stuck", "blocked")
 WORKING = ("planning", "writing_tests", "building", "merging")
@@ -44,6 +56,7 @@ ROADMAP_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "summary": {"type": "string"},
+        "notes": {"type": "string"},
         "iterations": {
             "type": "array",
             "minItems": 1,
@@ -220,6 +233,21 @@ class Relay:
             "observable behaviours, each checkable by an automated test through the product's "
             "public interface. Prefer few iterations and few criteria. Do not write code."
         )
+        notes = self.notes(self.config.trunk)
+        schema = ROADMAP_SCHEMA
+        if notes:
+            prompt += (
+                f"\n\nThe project's notes ({NOTES}), approved by the Product Owner:\n{notes}\n\n"
+                "Leave `notes` out of your answer unless they need to change: if they are "
+                "wrong or out of date, or the Product Owner's feedback states something "
+                "lasting about the project, give the whole revised notes in `notes`. " + NOTES_GUIDE
+            )
+        else:
+            schema = {**ROADMAP_SCHEMA, "required": [*ROADMAP_SCHEMA["required"], "notes"]}
+            prompt += (
+                f"\n\nThe project has no notes yet. Write them in `notes`; they will be "
+                f"committed as {NOTES}. " + NOTES_GUIDE
+            )
         if feedback and feature["roadmap"]:
             prompt += (
                 "\n\nYou proposed this roadmap:\n"
@@ -227,7 +255,7 @@ class Relay:
                 + f"\n\nThe Product Owner sent it back with this feedback:\n{feedback}\n"
                 "Revise the roadmap accordingly."
             )
-        reply = self.call("analyst", prompt, self.root, schema=ROADMAP_SCHEMA)
+        reply = self.call("analyst", prompt, self.root, schema=schema)
         assert reply.data is not None
         feature["roadmap"] = reply.data
         feature["iterations"] = [{} for _ in reply.data["iterations"]]
@@ -256,6 +284,10 @@ class Relay:
         # is the trunk's, not the Verifier's: it is committed apart, so it is not taken for
         # a test file and protected.
         gitops.commit_all(self.worktree(), "Files produced by the project's setup and tests")
+        if feature["current"] == 0 and feature["roadmap"].get("notes"):
+            # Approved with the roadmap, so on the trunk with the first iteration.
+            (self.worktree() / NOTES).write_text(feature["roadmap"]["notes"].strip() + "\n")
+            gitops.commit_all(self.worktree(), f"{feature['id']}: the project's notes")
         self.iteration["tests_base"] = gitops.head(self.worktree())
         self.save()
         self.write_tests("")
@@ -277,8 +309,8 @@ class Relay:
                 "tests yet, set up the standard minimal test framework for its language so "
                 f"that `{self.config.test}` runs them.\n"
                 "Change only test files and test configuration: do NOT implement the "
-                "behaviour, and do not change existing tests. The new tests must fail now "
-                "because the behaviour is missing. Run the test command and confirm they "
+                f"behaviour, and do not change existing tests or {NOTES}. The new tests "
+                "must fail now because the behaviour is missing. Run the test command and confirm they "
                 "fail. Do not commit. Finish with a short summary of the tests."
             )
             if feedback:
@@ -287,6 +319,11 @@ class Relay:
                     f"copy). They were sent back with this feedback:\n{feedback}\nRevise them."
                 )
             reply = self.call("verifier", prompt, work)
+            # The notes change only with an approved roadmap or iteration.
+            if gitops.git(work, "ls-tree", "--name-only", "HEAD", NOTES):
+                gitops.git(work, "checkout", "HEAD", "--", NOTES)
+            else:
+                (work / NOTES).unlink(missing_ok=True)
             gitops.commit_all(
                 work,
                 f"{feature['id']} iteration {feature['current'] + 1}: "
@@ -332,7 +369,9 @@ class Relay:
                 + "\n".join(f"- {path}" for path in iteration["tests"])
                 + "\nWrite simple, clean code in the project's style, test first for any "
                 "further detail you need, and refactor while the tests are green. Run the "
-                f"tests with `{self.config.test}` until they pass. Do not commit. Finish with "
+                f"tests with `{self.config.test}` until they pass. If your work changes "
+                f"anything {NOTES} says, or the feedback below states something lasting about "
+                f"the project, update {NOTES} to match, briefly. Do not commit. Finish with "
                 "a short summary of what you changed."
             )
             if feedback:
@@ -421,7 +460,17 @@ class Relay:
             + f"\nThe project's tests run with `{self.config.test}`"
             + (f", after `{self.config.setup}`" if self.config.setup else "")
             + ".\n\n"
+            + (
+                f"The project's notes ({NOTES}), approved by the Product Owner:\n{notes}\n\n"
+                if (notes := self.notes("HEAD"))
+                else ""
+            )
         )
+
+    def notes(self, ref: str) -> str:
+        """The project's notes as committed at `ref`, in the trunk or the worktree."""
+        cwd = self.root if ref == self.config.trunk else self.worktree()
+        return gitops.git(cwd, "show", f"{ref}:{NOTES}", check=False)
 
     def call(self, role: str, prompt: str, cwd: Path, **options: Any) -> agents.Reply:
         try:

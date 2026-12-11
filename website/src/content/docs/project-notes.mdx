@@ -1,0 +1,76 @@
+---
+title: What Relay remembers
+description: RELAY.md, the one file in which Relay keeps what it knows about a project between features. Who writes it, who reads it, how it changes, and how Relay gets to know a project that already exists.
+---
+
+Relay keeps what it knows about a project in one file, `RELAY.md`, at the root of your repository and committed with it. It is plain Markdown, written for the agents and for you. There is no database and no hidden memory: if something is not in `RELAY.md`, in your code or in your idea, the agents do not know it.
+
+## What is in it
+
+The notes say what the project is and does, how it is laid out, how it is built and tested, the conventions to follow, and decisions you have made that the code does not show. They also say what the Analyst could not tell. They are kept short, under 150 lines, because every agent reads all of them.
+
+The notes Relay wrote for the Rust library in [Your first feature](/relay/first-feature/#1-give-relay-the-idea):
+
+```markdown
+# temperature
+
+A Rust library crate, newly created with `cargo new --lib`. It has no behaviour yet: `src/lib.rs` holds only the template's `add` function and its unit test.
+
+## Building and testing
+
+`cargo build --all-targets`, then `cargo test`. There are no dependencies.
+
+## Conventions
+
+None established yet beyond Cargo's defaults: library code in `src/lib.rs`, unit tests in a `tests` module beside it. Acceptance tests go in `tests/`, one file per behaviour, using only the crate's public functions.
+
+## Not known
+
+Who uses the library, and whether results should be rounded.
+```
+
+## How they are written
+
+The first time you run `relay start` in a repository with no `RELAY.md` on the trunk, the Analyst reads the code and writes the notes along with the roadmap. Relay shows them under the roadmap, headed "New notes on the project".
+
+**Approving the roadmap approves the notes too.** If something in them is wrong, send the roadmap back and say so, the same way as for anything else in the roadmap:
+
+```sh
+relay reject "The notes are wrong: results are rounded to one decimal place"
+```
+
+Once approved, Relay commits the notes as the first commit of the first iteration's branch, `F1: the project's notes`. So they reach your trunk when you approve that iteration, like everything else. You see `RELAY.md` in that iteration's list of changed files.
+
+## Who reads them
+
+Every agent, every time. The notes on the trunk are part of the Analyst's prompt when it plans a feature, and the notes in the iteration's working copy are part of the Verifier's and the Builder's prompts. They are given the notes as text, so they do not depend on an agent choosing to open the file.
+
+## How they change
+
+Notes change only through something you review:
+
+- **The Builder updates them as part of an iteration** when its work changes something the notes describe, or when your feedback states something lasting about the project. For example, `relay reject "integers only, always"` sent to a finished iteration. The change is in the iteration's diff, and you approve it with the iteration.
+- **The Analyst can propose revised notes with a roadmap**, when the notes are wrong or out of date or your feedback on the roadmap states something lasting. Relay shows them under the roadmap, headed "Revised notes on the project", and they are committed with the first iteration, as above. When the notes need no change, the Analyst leaves them out and Relay shows nothing.
+- **The Verifier cannot change them.** If it does, Relay puts the file back as it was before the Verifier ran, so a change to the notes is never mistaken for an acceptance test.
+- **You can edit them yourself**, at any time, like any file in your repository. Commit the change to the trunk and the next agent reads it.
+
+## A project that already exists
+
+This is how Relay gets to know a project it has never seen. There is nothing to import or index first:
+
+```sh
+cd ~/dev/your-project
+relay init
+git add relay.toml && git commit -m "Relay"
+relay start "The first thing you want"
+```
+
+The Analyst reads the code and writes the notes with the first roadmap. Read them carefully: they are the Analyst's understanding of your project, and every later agent starts from them. Correct what is wrong before you approve.
+
+If you would rather write the notes yourself, commit a `RELAY.md` before your first `relay start`. The Analyst then reads yours and does not write new ones.
+
+## What the notes are not
+
+They are not a specification: the acceptance tests are what "done" means. They are not a backlog: Relay keeps no list of features you plan to do later. They are not checked by Relay: unlike the tests, nothing proves the notes true, which is why every change to them goes through your review.
+
+Relay v3 had a command, `relay ingest`, that built an evidence-backed model of a project in a database. It has been replaced by this file. The reasons are recorded as D-48 in the project's [decisions](https://github.com/andrealaforgia/relay-agentic-framework-v3/blob/main/docs/DECISIONS.md).
