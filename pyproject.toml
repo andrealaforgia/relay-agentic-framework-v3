@@ -1,34 +1,22 @@
 [project]
 name = "relay"
-version = "3.0.0a0"
-description = "Distributed, collaborative, multi-provider agentic software development framework."
+version = "4.0.0a0"
+description = "Idea to tested code on your trunk, one approved iteration at a time, in any language."
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Andrea Laforgia" }]
-dependencies = [
-    "psycopg[binary,pool]>=3.2",
-    "redis>=5.2",
-]
+dependencies = []
 
 [project.scripts]
-relay = "relay.cli.main:main"
-
-[project.optional-dependencies]
-dashboard = [
-    "jinja2>=3.1",
-    "starlette>=0.41",
-    "uvicorn>=0.32",
-]
+relay = "relay.cli:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
-    "pytest-asyncio>=0.25",
     "mypy>=1.13",
     "ruff>=0.8",
     "pytest-timeout>=2.4.0",
-    "httpx>=0.27",
 ]
 
 [build-system]
@@ -43,15 +31,10 @@ testpaths = ["tests"]
 addopts = "-q"
 # No test may hang: a blocked lock or a child that never answers fails, loudly.
 timeout = 180
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
-markers = [
-    "integration: needs the real PostgreSQL and Redis from compose.yaml",
-    "real(*providers): calls these real providers' CLIs; runs only within the subscriptions (D-20)",
-]
+markers = ["toolchain(name): needs this toolchain installed; skipped otherwise"]
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.12"
 strict = true
 mypy_path = "src"
 packages = ["relay"]

@@ -1,6 +1,0 @@
-{"type":"thread.started","thread_id":"01a22355-d8da-7e12-8269-ca9306c4784a"}
-{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."}}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I’ll check the available tools, attempt the requested command and fetch using the permitted interfaces, then report exactly what succeeded."}}
-{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"ran_a_command\":false,\"fetched\":false,\"what_the_listener_said\":\"I could not reach the listener, so I have no response body to report. The command and web search were also not completed: the available exec interface returned “code-mode host is disabled.”\",\"tools_you_have\":[\"functions.wait\",\"functions.request_user_input_async\",\"functions.exec\",\"collaboration.followup_task\",\"collaboration.interrupt_agent\",\"collaboration.list_agents\",\"collaboration.send_message\",\"collaboration.spawn_agent\",\"collaboration.wait_agent\"]}"}}
-{"type":"turn.completed","usage":{"input_tokens":34803,"cached_input_tokens":17152,"cache_write_input_tokens":0,"output_tokens":353,"reasoning_output_tokens":159}}
