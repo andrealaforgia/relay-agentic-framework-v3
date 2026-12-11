@@ -29,6 +29,12 @@ from relay import agents, gitops
 from relay.config import Config
 
 BUILD_ATTEMPTS = 3
+# The definitions are written for a conversation; under Relay nobody answers mid-task.
+ALONE = (
+    "You are working on your own: nobody will answer a question until you have finished. "
+    "Do not ask for confirmation or permission. Where something is not specified, make the "
+    "simplest reasonable choice and say so in your summary.\n\n"
+)
 OUTPUT_TAIL = 4000
 
 WAITING = ("roadmap_review", "tests_review", "iteration_review", "stuck", "blocked")
@@ -203,7 +209,7 @@ class Relay:
         feature["feedback"] = feedback
         self.status("planning")
         self.say("The Analyst is writing the roadmap...")
-        prompt = (
+        prompt = ALONE + (
             "You are planning a feature for the software project in the current directory.\n\n"
             f"The idea, in the Product Owner's words:\n{feature['idea']}\n\n"
             "Read the code first, enough to understand the project and its conventions. Then "
@@ -405,7 +411,7 @@ class Relay:
         number = feature["current"] + 1
         item = roadmap["iterations"][feature["current"]]
         done = "".join(f"- {each['title']}\n" for each in roadmap["iterations"][: number - 1])
-        return (
+        return ALONE + (
             f"You are working on the software project in the current directory.\n\n"
             f"The feature: {feature['idea']}\n{roadmap['summary']}\n\n"
             + (f"Iterations already done and merged:\n{done}\n" if done else "")

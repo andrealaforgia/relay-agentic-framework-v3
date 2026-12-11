@@ -187,3 +187,5 @@ def test_the_roles_are_confined_as_designed(project: Project) -> None:
     tools = analyst["arguments"][analyst["arguments"].index("--allowedTools") + 1]
     assert tools == "Read,Glob,Grep"
     assert verifying["cwd"].endswith(".relay/work/F1-1")
+    for call in (analyst, verifying):
+        assert "nobody will answer a question" in call["prompt"]

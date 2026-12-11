@@ -13,6 +13,8 @@ An agent is an AI model working in a role. Relay has three, and each is a call o
 
 The definitions are Markdown files in `~/.claude/agents`, from [claude-code-agents](https://github.com/andrealaforgia/claude-code-agents). Install them as in [Getting started](/relay/getting-started/#what-you-need).
 
+Every agent is told it works on its own: nobody answers a question until it has finished, so it should not ask for confirmation, and where something is not specified it makes the simplest reasonable choice and says so in its summary. The definitions are written for a conversation; under Relay, your review is where questions are answered.
+
 ## The Analyst
 
 Given your idea, and the roadmap it proposed with your feedback if you sent one back. It reads your code to understand what exists, then answers with a roadmap in a fixed shape: a summary, and iterations with a title, an outcome and acceptance criteria. It is asked to make the first iteration the smallest useful slice, to prefer few iterations and few criteria, and to write criteria an automated test can check through the product's public interface. It cannot write files or run commands.

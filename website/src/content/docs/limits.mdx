@@ -24,3 +24,9 @@ Relay is deliberately small. These are its limits as it stands.
 **The model is the same for every role,** set by `model` in `relay.toml` or the CLI's default.
 
 **Each Relay command waits for the agents.** A command that calls an agent returns when the agent is done, which can take several minutes. Nothing runs in the background.
+
+## How far it has been tried
+
+Relay's tests drive every path of the flow with a stand-in for the Claude CLI, and deliver a feature in Rust, Go, TypeScript, C++ and Python with their real toolchains.
+
+With the real Claude CLI, on Sonnet, Relay has delivered one feature: a Rust command-line tool, `wordfreq`, that counts the words of its input, in three iterations (counting and ranking; case and punctuation; an option for how many to print), with one roadmap sent back and revised. It took eight agent calls, about two minutes of agent time in all, and an estimated $0.84 at API prices. Every Builder attempt passed first time. Larger features and larger code bases have not been tried yet.
