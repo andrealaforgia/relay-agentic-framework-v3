@@ -1,0 +1,76 @@
+---
+title: Commands
+description: Every Relay command, what it does, what it prints, and when it fails. The syntax of each is generated from the command line's own definition.
+---
+
+import Command from '../../components/Command.astro';
+
+Relay has six commands. Each is run from anywhere inside your project's repository. `relay` alone, or `relay --help`, lists them.
+
+## relay init
+
+<Command name="relay init" />
+
+Sets Relay up in the repository: records the trunk and the project's commands in `relay.toml`, and makes Git ignore `.relay/`. In a terminal, without `--test`, it proposes the commands from the project's files and asks you to confirm them; elsewhere it uses the proposals. Run it again to change the commands; your other settings are kept.
+
+```sh
+relay init
+relay init --test "go test ./..."
+relay init --test "make check" --setup "make build" --trunk develop
+```
+
+**Prints** what it wrote. It warns if the `claude` command is not on your path, or if the agent definitions are missing from `~/.claude/agents`.
+
+**Fails** outside a Git repository, when no branch is checked out and `--trunk` is not given, and when no test command is given or recognised.
+
+## relay start
+
+<Command name="relay start" />
+
+Starts a feature from your idea, calls the Analyst, and stops at the roadmap for you. See [Your first feature](/relay/first-feature/).
+
+```sh
+relay start "Users can export their report as CSV, with a header row"
+```
+
+**Fails** when another feature is still in progress: one feature at a time in a repository.
+
+## relay status
+
+<Command name="relay status" />
+
+Shows the feature, the iteration, the estimated cost so far, and what is waiting for you, with everything you need to decide: the roadmap; the tests, as a diff, with the failing run; or the finished iteration, with its summary, the files changed and where to try it. It changes nothing, and can be run at any time, even while another command is running.
+
+## relay approve
+
+<Command name="relay approve" />
+
+Approves what is waiting for you, and carries on until Relay needs you again:
+
+| Waiting | Approving it |
+|---|---|
+| The roadmap | starts the first iteration: Relay checks the trunk, the Verifier writes the tests, Relay checks they fail |
+| The tests | fixes them as the iteration's definition of done; the Builder writes the code; Relay checks it |
+| The finished iteration | moves the trunk forward to it, and starts the next iteration, or finishes the feature |
+
+**Refuses** tests that do not fail; a Builder that is stuck (give it guidance with `relay reject`); and a blocked feature (fix the trunk and `relay resume`).
+
+## relay reject
+
+<Command name="relay reject" />
+
+Sends what is waiting back to the agent that made it, with your feedback, and carries on until Relay needs you again. The roadmap goes back to the Analyst, the tests to the Verifier, and a finished iteration or a stuck Builder to the Builder. See [Reviewing well](/relay/reviewing/#writing-feedback).
+
+```sh
+relay reject "Make the first iteration only read the file and print the row count"
+```
+
+**Refuses** empty feedback, and when nothing is waiting for you.
+
+## relay resume
+
+<Command name="relay resume" />
+
+Carries on after an interruption: a closed terminal, a failed call, a usage limit. It starts again the step that was interrupted. On a blocked feature, it starts the iteration again from the trunk as it is now. See [When something goes wrong](/relay/troubleshooting/).
+
+**Refuses** when nothing was interrupted: then something is waiting for you, and `relay status` says what.

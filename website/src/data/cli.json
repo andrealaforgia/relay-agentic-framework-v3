@@ -1,0 +1,106 @@
+{
+  "schema": "relay.docs.cli/1",
+  "commands": [
+    {
+      "command": "relay init",
+      "help": "set Relay up in this repository",
+      "usage": "relay init [-h] [--test TEST] [--setup SETUP] [--trunk TRUNK]",
+      "arguments": [
+        {
+          "flags": [
+            "--test"
+          ],
+          "name": "test",
+          "metavar": "TEST",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the command that runs every test (proposed if omitted)"
+        },
+        {
+          "flags": [
+            "--setup"
+          ],
+          "name": "setup",
+          "metavar": "SETUP",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "a command to run before the tests, such as a build"
+        },
+        {
+          "flags": [
+            "--trunk"
+          ],
+          "name": "trunk",
+          "metavar": "TRUNK",
+          "required": false,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "the branch iterations are merged into (default: current)"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay start",
+      "help": "plan a feature from an idea",
+      "usage": "relay start [-h] IDEA",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "idea",
+          "metavar": "IDEA",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what you want, in your own words"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay status",
+      "help": "where things stand, and what is waiting for you",
+      "usage": "relay status [-h]",
+      "arguments": [],
+      "subcommands": []
+    },
+    {
+      "command": "relay approve",
+      "help": "approve what is waiting, and carry on",
+      "usage": "relay approve [-h]",
+      "arguments": [],
+      "subcommands": []
+    },
+    {
+      "command": "relay reject",
+      "help": "send what is waiting back, with feedback",
+      "usage": "relay reject [-h] FEEDBACK",
+      "arguments": [
+        {
+          "flags": [],
+          "name": "feedback",
+          "metavar": "FEEDBACK",
+          "required": true,
+          "repeatable": false,
+          "choices": null,
+          "nargs": null,
+          "help": "what should change"
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "command": "relay resume",
+      "help": "carry on after an interruption",
+      "usage": "relay resume [-h]",
+      "arguments": [],
+      "subcommands": []
+    }
+  ]
+}

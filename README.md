@@ -7,6 +7,8 @@ language. AI agents plan, write the acceptance tests, and write the code. You ap
 plan, the tests of each iteration, and each finished iteration. Relay checks, without a
 model, that the tests fail before the work, pass after it, and were not changed to pass.
 
+**Documentation: https://www.andrealaforgia.com/relay/**
+
 ```
 idea -> roadmap (you approve)
         -> for each iteration:

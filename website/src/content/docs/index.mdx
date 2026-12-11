@@ -1,0 +1,58 @@
+---
+title: Relay
+description: Relay turns an idea into tested code on your trunk, one iteration at a time, in any language. You approve the plan, the tests of each iteration, and each finished iteration.
+template: splash
+hero:
+  tagline: Give Relay an idea. AI agents plan it, write the acceptance tests and write the code, one small iteration at a time. You approve the plan, the tests and every iteration, and Relay checks the tests really fail before the work and really pass after it.
+  actions:
+    - text: Get started
+      link: /relay/getting-started/
+      icon: right-arrow
+    - text: See a whole feature
+      link: /relay/first-feature/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+import DeliveryFlow from '../../components/DeliveryFlow.astro';
+
+## What it is
+
+Relay is a command-line tool you run in your project's repository. You describe what you want in your own words. Relay's agents turn it into a plan of small iterations, and deliver them one at a time: tests first, then the code. Nothing reaches your trunk until you have approved it.
+
+<DeliveryFlow />
+
+<CardGrid>
+	<Card title="You decide" icon="approve-check">
+		Three things need you: the roadmap, the acceptance tests of each iteration, and each finished iteration. Each time, you answer `relay approve` or `relay reject "why"`.
+	</Card>
+	<Card title="Relay checks" icon="seti:checkbox">
+		Relay's own code, with no model involved, checks the tests fail before the work, pass after it, and were not changed to make them pass. See [What Relay checks](/relay/what-relay-checks/).
+	</Card>
+	<Card title="Any language" icon="seti:config">
+		Relay runs your project's own build and test commands. Rust, Go, TypeScript, C++, Python, Java or anything with a command that runs its tests. See [Languages and toolchains](/relay/languages/).
+	</Card>
+	<Card title="Nothing to run" icon="seti:shell">
+		No database, no server, no containers, nothing in the background. Python, Git and the Claude CLI are all it needs.
+	</Card>
+</CardGrid>
+
+## Six commands
+
+```sh
+relay init                    # set Relay up in this repository
+relay start "IDEA"            # plan a feature; stops at the roadmap for you
+relay status                  # where things stand, and what is waiting for you
+relay approve                 # approve what is waiting, and carry on
+relay reject "FEEDBACK"       # send it back with your feedback, and carry on
+relay resume                  # carry on after an interruption
+```
+
+That is all of them. The [command reference](/relay/commands/) describes each.
+
+## Where to go next
+
+- [Getting started](/relay/getting-started/): install Relay and set it up in a project.
+- [Your first feature](/relay/first-feature/): a whole feature, from idea to trunk, with everything Relay prints.
+- [How Relay works](/relay/how-relay-works/): the flow, step by step.
+- [Reviewing well](/relay/reviewing/): what to look for at each approval, and how to write feedback an agent can act on.

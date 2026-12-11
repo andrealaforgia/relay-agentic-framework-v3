@@ -1,0 +1,24 @@
+---
+// How a feature is delivered. Keep in step with how-relay-works.mdx and src/relay/flow.py.
+import Flow from './Flow.astro';
+---
+
+<Flow
+	id="delivery"
+	title="How Relay delivers a feature"
+	caption="How a feature is delivered. Boxes outlined in colour are yours; shaded boxes are Relay's own code, with no model involved; the rest are agents."
+	steps={[
+		{ who: 'You', what: 'Give Relay an idea: relay start "..."', kind: 'person' },
+		{ who: 'Analyst', what: 'Reads the code and proposes a roadmap of iterations' },
+		{ who: 'You', what: 'Approve the roadmap, or send it back with feedback', kind: 'person' },
+		{ who: 'Relay', what: "Checks the trunk's tests pass before the iteration starts", kind: 'relay' },
+		{ who: 'Verifier', what: "Writes the iteration's acceptance tests" },
+		{ who: 'Relay', what: 'Runs the tests: they must fail before the work', kind: 'relay' },
+		{ who: 'You', what: 'Approve the tests, or send them back with feedback', kind: 'person' },
+		{ who: 'Builder', what: 'Writes the code that makes the tests pass' },
+		{ who: 'Relay', what: 'Checks the approved tests are unchanged and every test passes', kind: 'relay' },
+		{ who: 'You', what: 'Approve the iteration, or send it back with feedback', kind: 'person' },
+		{ who: 'Relay', what: 'Moves your trunk forward to the iteration', kind: 'relay' },
+	]}
+	loops={[{ from: 10, to: 3, label: 'next iteration' }]}
+/>

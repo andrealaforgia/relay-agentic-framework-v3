@@ -1,0 +1,43 @@
+---
+title: Configuration
+description: Every setting in relay.toml, what it does and its default, and the environment variables Relay reads.
+---
+
+Everything Relay needs to know about a project is in `relay.toml`, at the root of the repository. `relay init` writes it. Commit it with the project; edit it by hand whenever you like.
+
+```toml
+# Relay: how to build and test this project. See `relay --help`.
+trunk = "main"
+test = "cargo test"      # exits 0 when every test passes
+setup = "cargo build --all-targets"      # run before the tests in a fresh copy
+timeout = 1800      # seconds allowed for setup and tests together
+model = ""      # empty: the Claude CLI's default
+push = false      # push the trunk after each approval
+remote = "origin"
+```
+
+## The settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `trunk` | the branch checked out when you ran `relay init` | The branch each iteration starts from, and is merged into. Required. |
+| `test` | proposed by `relay init` | The command that runs every test. It must exit with 0 when every test passes. Required. |
+| `setup` | proposed by `relay init`, or empty | A command run before `test`, each time, in the same directory. Empty for none. |
+| `timeout` | `1800` | Seconds allowed for `setup` and `test` together, each time they run. A run that takes longer counts as failing. |
+| `model` | empty | The model every agent uses, as the Claude CLI names it (for example `claude-sonnet-5-5` or `claude-opus-5-5`). Empty: the CLI's own default. |
+| `push` | `false` | `true`: after each iteration is merged, push the trunk to `remote`. A failed push is reported, and the merge stands. |
+| `remote` | `origin` | The remote `push` pushes to. |
+
+A setting Relay does not know is refused, with its name, so that a typo does not go unnoticed.
+
+`test` and `setup` run through your shell (`sh -c`), so they can be pipelines or several commands joined with `&&`.
+
+## Environment variables
+
+| Variable | What it does |
+|---|---|
+| `RELAY_CLAUDE` | The `claude` command to call, if it is not the one on your path. |
+
+Relay refuses to call a model while any of these is set, because each would send calls somewhere billed outside the Claude CLI's own login: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`.
+
+Your environment is passed to your test and setup commands, and to the agents, as it is.

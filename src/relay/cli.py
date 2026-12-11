@@ -184,7 +184,7 @@ def show(relay: Relay, running: bool) -> None:
         if iteration["red"]:
             print("Relay ran the tests: they fail, as they must before the work.\n")
         else:
-            print(f"Relay ran the tests: THEY DO NOT FAIL. {feature['note']}\n")
+            print("Relay ran the tests: THEY DO NOT FAIL, so they cannot be approved.\n")
         print(iteration.get("verifier_summary", "").strip(), "\n")
         print(gitops.diff(relay.worktree(), iteration["tests_base"], "HEAD", *iteration["tests"]))
         print(f"\nThe failing run, last lines:\n{tail(iteration['output'])}\n")

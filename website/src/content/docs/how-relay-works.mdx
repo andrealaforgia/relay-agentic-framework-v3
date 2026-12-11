@@ -1,0 +1,87 @@
+---
+title: How Relay works
+description: The flow of a feature through Relay, step by step, what each participant does, and what happens when you send something back.
+---
+
+import DeliveryFlow from '../../components/DeliveryFlow.astro';
+
+Relay turns an idea into changes on your trunk, one small iteration at a time. Three kinds of participant take part, and it helps to keep them apart:
+
+**You**, the person who wants the feature. You make three kinds of decision: whether the plan is right, whether an iteration's tests say what you want, and whether a finished iteration is acceptable. Nothing else needs you.
+
+**Agents**, AI models working in a role: the Analyst plans, the Verifier writes acceptance tests, the Builder writes code. An agent proposes; what it proposes changes nothing until it has passed Relay's checks and your approval. See [The agents](/relay/agents/).
+
+**Relay**, the tool's own code. It runs your tests, decides whether a step has really been done, keeps the record, and moves your trunk. It never asks a model whether something is acceptable.
+
+<DeliveryFlow />
+
+## The steps
+
+### 1. You give Relay an idea
+
+`relay start "..."` records the idea as the feature, named `F1`, `F2` and so on, and calls the Analyst. One feature is in progress at a time in a repository.
+
+### 2. The Analyst proposes a roadmap
+
+The Analyst reads your code (it can read, and nothing else) and splits the idea into a short sequence of **iterations**. Each iteration is a thin, valuable slice that builds on the ones before it, with:
+
+- a **title**;
+- an **outcome**: what someone can do once it is done;
+- **acceptance criteria**: concrete behaviours, each checkable by an automated test through the product's public interface (its command line, its API, its public functions).
+
+### 3. You approve the roadmap, or send it back
+
+`relay approve` starts the first iteration. `relay reject "..."` gives the Analyst your feedback and the roadmap it proposed, and it revises it. You can send it back as often as you like.
+
+### 4. Relay checks the trunk is green
+
+Each iteration starts from the trunk as it is now, in a working copy of its own (a Git worktree in `.relay/work/`, on a branch named `relay/F1-1` for feature F1, iteration 1). Relay runs your setup and test commands there. If the tests fail, Relay stops and tells you, because a new test failing on a trunk that already fails proves nothing.
+
+### 5. The Verifier writes the acceptance tests
+
+The Verifier writes automated tests for the iteration's acceptance criteria, in your project's existing test framework and style, and does not implement anything. Relay commits them on the iteration's branch.
+
+### 6. Relay checks the tests fail
+
+Relay runs your test command. It must fail: tests that pass before the work is done do not show the behaviour is missing. If they pass, Relay tells the Verifier and it tries once more. If they still pass, Relay shows you the tests marked **THEY DO NOT FAIL**, and they cannot be approved.
+
+### 7. You approve the tests, or send them back
+
+You see every test file the Verifier changed, as a diff, and the end of the failing run. `relay approve` fixes those files as the definition of done for the iteration. `relay reject "..."` gives the Verifier your feedback; it revises the tests in place and Relay checks them again.
+
+### 8. The Builder writes the code
+
+The Builder is told the iteration, its criteria, and which files hold the approved tests, which it must not change. It writes the code, runs your tests, and refactors while they pass.
+
+### 9. Relay checks the work
+
+Relay checks every approved test file is byte for byte as you approved it, and runs your setup and test commands. If a test file was changed, Relay puts it back as approved and tells the Builder. If the tests fail, Relay gives the Builder the end of the output. Either way the Builder tries again, up to three attempts in all. If the third fails, Relay stops and asks you for guidance (see [When something goes wrong](/relay/troubleshooting/#the-builder-could-not-make-the-tests-pass)).
+
+### 10. You approve the iteration, or send it back
+
+You see the Builder's summary, every file changed, the command that shows the whole change, and where the working copy is, so you can try it. `relay reject "..."` sends your feedback to the Builder, which works on the same branch, and Relay checks again.
+
+### 11. Relay moves the trunk forward
+
+On `relay approve`, Relay fast-forwards your trunk to the iteration: the trunk gains the iteration's commits, and nothing already on it is lost. If someone committed to the trunk meanwhile, Relay first rebases the iteration onto it and runs the tests again (see [What Relay checks](/relay/what-relay-checks/#5-the-trunk-only-moves-forward)). If `push = true` in `relay.toml`, Relay then pushes the trunk.
+
+The next iteration starts at once, from step 4. After the last one, the feature is done, and you can start another.
+
+## Sending things back
+
+Every rejection takes your feedback in words and goes back to the agent that made what you rejected:
+
+| Waiting for you | `relay reject "..."` goes to | Which then |
+|---|---|---|
+| The roadmap | the Analyst | revises the roadmap, given the one it proposed and your words |
+| The acceptance tests | the Verifier | revises the tests in the working copy |
+| The finished iteration | the Builder | revises the code on the same branch |
+| The Builder is stuck | the Builder | tries again, with your guidance and the last failure |
+
+Nothing is thrown away when you reject: the agent revises what it did. Feedback that says what should be true, rather than what is wrong, works best: see [Reviewing well](/relay/reviewing/#writing-feedback).
+
+## What runs, and when
+
+Nothing runs in the background. Each command does its work and returns when Relay needs you again: `relay start` returns at the roadmap, `relay approve` on the roadmap returns at the first iteration's tests, and so on. A command that calls an agent takes as long as the agent does, usually minutes. If it is interrupted, `relay resume` carries on from the step it was in.
+
+Only one Relay command runs at a time in a repository. Another one started meanwhile says so and does nothing; `relay status` can always be run.

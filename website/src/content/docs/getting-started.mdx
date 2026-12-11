@@ -1,0 +1,99 @@
+---
+title: Getting started
+description: What Relay needs, how to install it, and how to set it up in a project so that it is ready for a first feature.
+---
+
+This page takes you from nothing to a project that is ready for its first feature. It takes a few minutes. The [next page](/relay/first-feature/) delivers a feature.
+
+## What you need
+
+**Python 3.12 or later, and uv.** Relay is a Python program with no dependencies beyond the standard library. [uv](https://docs.astral.sh/uv/) installs it as a command.
+
+**Git.** Your project must be a Git repository, with a branch that is its trunk (usually `main`).
+
+**The Claude CLI, installed and signed in.** Every agent is a call of the `claude` command, under the account it is signed in to. Check it answers:
+
+```sh
+claude --version
+```
+
+**Two agent definitions.** Relay does not write its own instructions for its agents: each runs on a published agent definition, a Markdown file in `~/.claude/agents`.
+
+| Role | Definition |
+|---|---|
+| Analyst (the roadmap) | `alf-user-story-writer.md` |
+| Verifier (the tests) and Builder (the code) | `alf-atdd-developer.md` |
+
+To install them:
+
+```sh
+git clone https://github.com/andrealaforgia/claude-code-agents
+mkdir -p ~/.claude/agents
+cp claude-code-agents/alf-user-story-writer/alf-user-story-writer.md ~/.claude/agents/
+cp claude-code-agents/alf-atdd-developer/alf-atdd-developer.md ~/.claude/agents/
+```
+
+**Your project's own toolchain.** Whatever builds and tests your project on your machine: Cargo, Go, Node, CMake and a compiler, Maven, uv, Make. Relay uses those, and nothing else. If `cargo test` (or your equivalent) works in your terminal, it works for Relay.
+
+Nothing else is needed: no database, no server, no Docker.
+
+## Install Relay
+
+```sh
+uv tool install git+https://github.com/andrealaforgia/relay-agentic-framework-v3
+relay --help
+```
+
+To upgrade later, run `uv tool upgrade relay`.
+
+## Set up a project
+
+Go to your project's repository, on its trunk branch, with no uncommitted changes:
+
+```sh
+cd ~/code/temperature
+relay init
+```
+
+`relay init` looks at the files at the root of the repository and proposes the command that runs every test, and a command to run before it (a build, an install). In a terminal it asks you to confirm them; press Enter to accept a proposal, or type your own:
+
+```
+Recognised: Rust (Cargo)
+Command that runs every test [cargo test]:
+Command to run before the tests (empty for none) [cargo build --all-targets]:
+wrote relay.toml: trunk main, test `cargo test`, setup `cargo build --all-targets`
+Commit relay.toml with the project, then: relay start "your idea"
+```
+
+You can also give them directly, which is what you do when Relay recognises nothing:
+
+```sh
+relay init --test "make check" --setup "make build"
+```
+
+[Languages and toolchains](/relay/languages/) lists what Relay recognises and how to set up other projects.
+
+`relay init` writes `relay.toml` at the root of the repository and tells Git to ignore Relay's own working directory, `.relay/`, without changing any file you commit. Commit `relay.toml`:
+
+```sh
+git add relay.toml
+git commit -m "Relay"
+```
+
+## Check the tests pass
+
+Before every iteration Relay runs your tests on the trunk, and stops if they fail: a new test failing proves nothing on a trunk that already fails. Make sure they pass now:
+
+```sh
+cargo build --all-targets && cargo test
+```
+
+## Start
+
+You are ready:
+
+```sh
+relay start "A library that converts temperatures between Celsius and Fahrenheit"
+```
+
+[Your first feature](/relay/first-feature/) shows what happens next, with everything Relay prints.

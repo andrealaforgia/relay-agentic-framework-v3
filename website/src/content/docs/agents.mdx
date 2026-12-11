@@ -1,0 +1,58 @@
+---
+title: The agents
+description: The three agents Relay uses, the published definitions they run on, what each may do, where it works, and what it is told.
+---
+
+An agent is an AI model working in a role. Relay has three, and each is a call of the Claude CLI on a published agent definition: Relay does not write its own instructions for what a role is, only what this particular task is.
+
+| Role | Definition | Works in | May | Produces |
+|---|---|---|---|---|
+| Analyst | `alf-user-story-writer` | your repository | read files | the roadmap |
+| Verifier | `alf-atdd-developer` | the iteration's working copy | read, write and run commands | the acceptance tests |
+| Builder | `alf-atdd-developer` | the iteration's working copy | read, write and run commands | the code |
+
+The definitions are Markdown files in `~/.claude/agents`, from [claude-code-agents](https://github.com/andrealaforgia/claude-code-agents). Install them as in [Getting started](/relay/getting-started/#what-you-need).
+
+## The Analyst
+
+Given your idea, and the roadmap it proposed with your feedback if you sent one back. It reads your code to understand what exists, then answers with a roadmap in a fixed shape: a summary, and iterations with a title, an outcome and acceptance criteria. It is asked to make the first iteration the smallest useful slice, to prefer few iterations and few criteria, and to write criteria an automated test can check through the product's public interface. It cannot write files or run commands.
+
+## The Verifier
+
+Given the feature, the roadmap's summary, the iterations already merged, this iteration's outcome and criteria, and your test and setup commands. It is asked to:
+
+- write at least one test per criterion, through the product's public interface;
+- use the project's existing test framework and conventions, or set up the standard minimal one for the language if there is none;
+- change only test files and test configuration, and not change existing tests;
+- not implement the behaviour, and run the tests to confirm they fail;
+- finish with a short summary, which you see when you review the tests.
+
+When you send the tests back, it is given your feedback and revises the tests already in the working copy.
+
+## The Builder
+
+Given the same context, and the list of files holding the approved tests, which it must not change. It is asked to make the tests pass by implementing the behaviour, keeping the whole test suite passing; to write simple code in the project's style; to test first for any further detail it needs; to refactor while the tests are green; and to finish with a short summary, which you see when you review the iteration.
+
+When an attempt fails, the next is given what went wrong: the end of the failing output, or the test files it changed and that Relay put back. When you send an iteration back or give guidance, it is given your words.
+
+## How an agent is called
+
+Each call is `claude -p` in the working directory shown above, with:
+
+- `--agent` naming the definition;
+- `--allowedTools` limiting the tools (`Read,Glob,Grep` for the Analyst; those plus `Edit,Write,Bash` for the Verifier and the Builder);
+- `--permission-mode acceptEdits` for the Verifier and the Builder, so they can write without asking;
+- `--json-schema` for the Analyst, so its roadmap comes back in the shape Relay reads;
+- `--model` when `relay.toml` names one; otherwise the Claude CLI's default model.
+
+The prompt is given on standard input. Relay waits for the call to end, for up to two hours.
+
+Agents do not commit. Relay commits what they leave, with a message naming the feature, the iteration and the step.
+
+## What an agent can reach
+
+The Verifier and the Builder can run commands, because they need to run your tests. They run them on your machine, as you, like any command you run yourself; they work in the iteration's working copy, but a command can reach anything your account can. Run Relay on projects you trust, as you would any build.
+
+## Which account pays
+
+Every call goes through the Claude CLI's own login. Relay refuses to call a model while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` is set, because any of them would send the call somewhere billed separately. See [Costs and your subscription](/relay/costs/).

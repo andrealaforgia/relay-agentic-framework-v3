@@ -1,0 +1,73 @@
+---
+title: Files, branches and the log
+description: What Relay keeps where, the branches and working copies it makes, the commits it writes, and the log of every step and call.
+---
+
+## In your repository
+
+| Path | What it is | In Git |
+|---|---|---|
+| `relay.toml` | The project's commands and settings. See [Configuration](/relay/configuration/). | Committed by you |
+| `.relay/state.json` | The feature in progress: its idea, its roadmap, the current iteration and where it stands. | Ignored |
+| `.relay/log.jsonl` | One line per event: every step, check, approval, rejection and agent call. | Ignored |
+| `.relay/work/F1-1/` | The working copy of feature F1, iteration 1: a Git worktree. Removed once the iteration is merged. | Ignored |
+| `.relay/lock` | Held while a Relay command runs, so that only one runs at a time. | Ignored |
+
+`relay init` adds `/.relay/` to the repository's own exclude file (`.git/info/exclude`), so it is ignored without any change to a file you commit.
+
+## Branches and commits
+
+Each iteration is built on a branch named `relay/F<feature>-<iteration>`, starting from the trunk, in its own worktree. Your own checkout is not touched while the iteration is built, so you can keep working in it.
+
+Relay commits what the agents leave, as "Relay", with messages like:
+
+```
+F1 iteration 1: acceptance tests for Celsius to Fahrenheit
+F1 iteration 1: Celsius to Fahrenheit
+```
+
+and, when your build creates files on a clean copy, `Files produced by the project's setup and tests` before the tests. Each rejection and each further attempt of the Builder adds a commit on the branch, so the iteration's history shows how it got there.
+
+When you approve an iteration, the trunk is fast-forwarded to the branch, then the branch and its worktree are removed.
+
+## The log
+
+`.relay/log.jsonl` has one JSON object per line, each with the time (`at`) and the `event`:
+
+| Event | Recorded when | With |
+|---|---|---|
+| `started` | a feature starts | `feature`, `idea` |
+| `status` | the feature moves to a new status | `feature`, `status`, `note` |
+| `call` | an agent call ends | `role`, `cost_usd`, `seconds` |
+| `call_failed` | an agent call fails | `role`, `error` |
+| `checked` | Relay runs your commands | `command`, `passed` |
+| `not_red` | the Verifier's tests did not fail | `attempt`, `files` |
+| `not_green` | a Builder attempt did not pass | `attempt`, `tampered` |
+| `approved` | you approve | `what` (roadmap, tests, iteration) |
+| `rejected` | you send something back | `status`, `feedback` |
+| `merged` | an iteration reaches the trunk | `iteration`, `commit` |
+
+For example, the time and estimated cost of every call so far:
+
+```sh
+grep '"event": "call"' .relay/log.jsonl
+```
+
+## The statuses
+
+`state.json` records the feature's status. `relay status` explains each.
+
+| Status | Means |
+|---|---|
+| `planning` | The Analyst is writing or revising the roadmap. |
+| `roadmap_review` | Waiting for you: the roadmap. |
+| `writing_tests` | The Verifier is writing or revising the tests. |
+| `tests_review` | Waiting for you: the tests. |
+| `building` | The Builder is working. |
+| `iteration_review` | Waiting for you: the finished iteration. |
+| `stuck` | Waiting for you: the Builder needs guidance. |
+| `blocked` | The trunk's tests fail; fix them and resume. |
+| `merging` | Relay is moving the trunk forward. |
+| `done` | Every iteration is on the trunk. |
+
+A working status (`planning`, `writing_tests`, `building`, `merging`) found when no command is running means a command was interrupted; `relay resume` carries on.

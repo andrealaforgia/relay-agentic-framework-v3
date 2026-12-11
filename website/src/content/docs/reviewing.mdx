@@ -1,0 +1,52 @@
+---
+title: Reviewing well
+description: What to look for when you approve a roadmap, an iteration's acceptance tests, and a finished iteration, and how to write feedback an agent can act on.
+---
+
+You are asked three things, and each is a different kind of review. The one that matters most is the tests: once approved, they are what "done" means, and nothing checks they say what you meant except you.
+
+## The roadmap
+
+You see a summary and the iterations, each with its outcome and acceptance criteria. Ask:
+
+- **Is the first iteration small?** It should be the thinnest slice that does something useful. If it takes the whole feature, ask for it to be split.
+- **Could you see each iteration working?** An outcome is something a person or a program can do once it is done, not a piece of internal work ("add the database layer").
+- **Are the criteria observable?** Each should describe something the product does that a test can check: an output for an input, an error for a wrong input, a file written. "Is fast" or "is well designed" cannot be tested.
+- **Is anything missing, or extra?** Edge cases you care about (empty input, errors, limits), or iterations you do not want.
+- **Is the order right?** Each iteration builds on the ones before it.
+
+Once approved, the roadmap is fixed for the feature. If you later want something different, finish the feature and start another, or abandon it as described in [When something goes wrong](/relay/troubleshooting/#abandoning-a-feature).
+
+## The acceptance tests
+
+You see every file the Verifier changed, as a diff, and the end of the failing run. Ask:
+
+- **Does every criterion have a test, and does each test check what its criterion says?** Read the assertions, not the test names.
+- **Do they fail for the right reason?** The failing run should show the behaviour is missing: a missing function, a wrong output, a command not found. Not a typo or a broken import of something that exists.
+- **Do they test through the public interface?** Tests that reach into private details tie the Builder to one implementation.
+- **Did it change only tests?** Every file it changed is protected from the Builder. If it changed product code, send the tests back: the Builder would not be able to change that code.
+- **Are the values right?** A wrong expected value in an approved test will be faithfully implemented.
+
+## The finished iteration
+
+You see the Builder's summary, the files changed, the command that shows every change, and where the working copy is. Relay has already checked the tests pass, unchanged. Ask:
+
+- **Does it do what you wanted?** Try it in the working copy: run it, use it.
+- **Is the code something you would accept from a colleague?** Readable, in the project's style, no needless complexity.
+- **Does it change anything it should not?** Unrelated files, configuration, dependencies.
+
+## Writing feedback
+
+`relay reject "..."` sends your words to the agent that made what you rejected. It sees them with what it did before. Good feedback:
+
+- **Says what should be true,** not only what is wrong. "The first iteration should only handle positive numbers" rather than "too big".
+- **Is specific.** Name the criterion, the test, the file, the case.
+- **Is one decision at a time** where possible. Several unrelated changes in one rejection are harder to get all right.
+
+Examples:
+
+```sh
+relay reject "Split iteration 1: first parse the file, then compute the totals"
+relay reject "The test for an empty file expects an exception; it should print 'no data' and exit with 0"
+relay reject "Use the existing Money type in src/money.rs instead of f64"
+```

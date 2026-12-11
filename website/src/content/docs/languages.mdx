@@ -1,0 +1,65 @@
+---
+title: Languages and toolchains
+description: How Relay works with any language, what it recognises, and how to set up Rust, Go, TypeScript, C++, Python, Java and other projects.
+---
+
+Relay knows no programming language. It runs two commands of your project's, recorded in `relay.toml`:
+
+- **`test`**: runs every test, and exits with 0 when they all pass and with anything else when one fails. Required.
+- **`setup`**: anything to run first on a fresh copy of the project, such as installing dependencies or building. Optional.
+
+Relay runs them in the iteration's working copy, through your shell, with your environment and your toolchains, exactly as if you typed them there. The agents use the same commands. If they work in your terminal, they work for Relay.
+
+## What `relay init` recognises
+
+`relay init` looks at the root of the repository, in this order, and proposes:
+
+| Found | Recognised as | Setup | Test |
+|---|---|---|---|
+| `Cargo.toml` | Rust (Cargo) | `cargo build --all-targets` | `cargo test` |
+| `go.mod` | Go | | `go test ./...` |
+| `package.json` with `package-lock.json` | JavaScript or TypeScript | `npm ci` | `npm test` |
+| `package.json` with `pnpm-lock.yaml` | JavaScript or TypeScript | `pnpm install --frozen-lockfile` | `pnpm test` |
+| `package.json` with `yarn.lock` | JavaScript or TypeScript | `yarn install --frozen-lockfile` | `yarn test` |
+| `package.json` alone | JavaScript or TypeScript | `npm install` | `npm test` |
+| `CMakeLists.txt` | C or C++ (CMake) | `cmake -S . -B build && cmake --build build` | `ctest --test-dir build --output-on-failure` |
+| `pom.xml` | Java (Maven) | | `mvn -q test` |
+| `build.gradle` or `build.gradle.kts` | Java or Kotlin (Gradle) | | `./gradlew test` |
+| `pyproject.toml` with `uv.lock` | Python (uv) | `uv sync` | `uv run pytest` |
+| `pyproject.toml` or `setup.py` | Python | | `python3 -m pytest` |
+| `Makefile` | Make | | `make test` |
+
+In a terminal, `relay init` asks you to confirm or change each. If nothing is recognised, give the commands yourself:
+
+```sh
+relay init --test "./run-tests.sh"
+relay init --test "bazel test //..." --setup ""
+```
+
+Running `relay init` again rewrites the two commands and the trunk (from `--trunk`, or the branch checked out), and keeps your other settings.
+
+## Notes by language
+
+**Rust.** The proposal builds every target first, so a test that does not compile shows as a build failure, which is a fine reason for a new test to fail. Make sure `/target` is in your `.gitignore`, as `cargo new` does.
+
+**Go.** No setup is needed: `go test` builds what it tests.
+
+**TypeScript and JavaScript.** `npm test` runs whatever your `package.json` says under `scripts.test`. If you compile TypeScript before testing, put that in the test script or in `setup` (`npm ci && npm run build`). Make sure `node_modules` and build output are in `.gitignore`.
+
+**C and C++.** With CMake, the proposal configures and builds into `build/`, and runs CTest. A new test must be registered with CTest (`add_test`) to be run; the Verifier is asked to use your existing conventions, so a project that already has tests shows it how. Keep `build/` in `.gitignore`. With a `Makefile`, `make test` is proposed.
+
+**Python.** With uv, `uv sync` installs the locked dependencies and `uv run pytest` runs the tests. Without uv, the tests run with the `python3` on your path, which must have your dependencies.
+
+**Java and Kotlin.** Maven and Gradle download dependencies on first use. Run them once yourself so the first check is not slow.
+
+**Anything else.** Any command that runs every test and reports by its exit code works: `make check`, `./test.sh`, `dotnet test`, `mix test`, `swift test`, `bazel test //...`.
+
+## What a working copy contains
+
+Each iteration works in a fresh Git worktree of your trunk: only the files you have committed. Anything your setup needs that is not committed (a `.env` file, a local configuration, generated files) is not there. If your tests need it, make your setup command create it, or commit a sample.
+
+Files your build produces should be in `.gitignore`. Relay commits whatever is in the working copy and not ignored: a build directory that is not ignored would end up on your trunk.
+
+## Long builds
+
+Setup and tests together have `timeout` seconds, 1800 by default, each time Relay runs them. A project whose build takes longer needs a larger `timeout` in `relay.toml`. Relay runs them several times per iteration (on the trunk, after the tests are written, after each attempt of the Builder), so a faster test command makes for faster iterations.

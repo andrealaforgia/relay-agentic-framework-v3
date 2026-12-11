@@ -1,0 +1,48 @@
+---
+title: Developing Relay
+description: How Relay's own code is organised and tested, and how this documentation is kept in step with it.
+---
+
+Relay is a small Python package with no dependencies beyond the standard library. Its source is at [github.com/andrealaforgia/relay-agentic-framework-v3](https://github.com/andrealaforgia/relay-agentic-framework-v3).
+
+## The code
+
+| Module | What it does |
+|---|---|
+| `cli.py` | The six commands, and what `relay status` shows |
+| `flow.py` | The flow: every step, every check, every status |
+| `agents.py` | Calls the Claude CLI for a role |
+| `gitops.py` | Worktrees, commits, the protected tests, the fast-forward |
+| `config.py` | `relay.toml`, and the commands proposed for a project |
+
+## The tests
+
+```sh
+make check      # lint, types and tests
+```
+
+No test calls a model. The tests use a stand-in for the Claude CLI (`tests/fake_claude.py`) that plays a scripted sequence of agents: each step writes files as an agent would and answers as the CLI does. With it they drive every path of the flow on real Git repositories: rejections, tests that do not fail, a Builder that changes the approved tests, a Builder that is stuck, a red trunk, a trunk that moved on, an interrupted call.
+
+`tests/test_toolchains.py` delivers a feature in Rust, Go, TypeScript, C++ and Python with their real toolchains, each skipped where its toolchain is not installed. GitHub Actions runs them all.
+
+## This documentation
+
+The site is built with Astro and Starlight from `website/`, and published under `https://www.andrealaforgia.com/relay/`.
+
+```sh
+cd website
+npm ci
+npm run dev          # http://localhost:4321/relay/
+npm run build        # into dist/, checking every internal link
+npm run check-site   # every link, asset and canonical URL under /relay/
+```
+
+The syntax of each command in the [command reference](/relay/commands/) is generated from the CLI's own parser into `website/src/data/cli.json`:
+
+```sh
+uv run python website/scripts/cli_reference.py
+```
+
+The test suite fails if that file is out of date, if a command has no section in the reference, or if a `relay` command shown in any example on the site is one the CLI would refuse. When you change the CLI, regenerate the file and update the pages the tests point at.
+
+To publish, `website/scripts/deploy.sh` builds, checks, and copies the site into the personal site's checkout; commit and push it there.

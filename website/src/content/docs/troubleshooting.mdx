@@ -1,0 +1,111 @@
+---
+title: When something goes wrong
+description: What to do when Relay is blocked, when the Builder is stuck, when a command was interrupted or a call failed, and how to abandon a feature.
+---
+
+`relay status` always tells you where things are and what to do next. This page explains each situation it can report.
+
+## Blocked: the trunk's tests do not pass
+
+```
+BLOCKED: the tests of main do not pass, so a new test failing would prove nothing. Make `cargo test` pass on main.
+...
+
+Fix that, then: relay resume
+```
+
+Before each iteration, Relay runs your setup and tests on a fresh copy of the trunk. They failed. The output shows why. Common causes:
+
+- a test that really fails on the trunk: fix it and commit;
+- a test that needs something not committed (a `.env`, a local file): see [What a working copy contains](/relay/languages/#what-a-working-copy-contains);
+- a toolchain that is not on the path Relay runs with, or a `setup` that is wrong: correct `relay.toml`.
+
+Then run `relay resume`: Relay starts the iteration again from the trunk as it is now.
+
+## The Builder could not make the tests pass
+
+```
+WAITING FOR YOU: the Builder could not make the tests of iteration 1 pass in 3 attempts.
+
+The tests fail:
+...
+
+Give it guidance: relay reject "what to try"
+```
+
+The Builder had three attempts, each told what failed in the one before. Read the output, look at the working copy (`.relay/work/F1-1`), and give it guidance:
+
+```sh
+relay reject "The parser must skip blank lines; that is why the totals are off"
+```
+
+It gets three more attempts, with your words and the last failure. If the tests themselves are wrong, the Builder cannot fix that, because it cannot change them: see [abandoning a feature](#abandoning-a-feature).
+
+## A command was interrupted
+
+```
+The Builder is working, and was interrupted: run `relay resume`.
+```
+
+The terminal was closed, the machine slept, or you pressed Ctrl-C while an agent was working. Nothing is lost: Relay records each step before starting it. `relay resume` starts that step again. An agent's work that was not finished is in the working copy, and the agent continues from there.
+
+## A call failed
+
+```
+the builder's call failed: ...
+Nothing is lost: `relay resume` tries again.
+```
+
+The Claude CLI returned an error: a network failure, a usage limit, a model that was busy. The message is the CLI's. If it is a usage limit, wait until it resets. Then run `relay resume`.
+
+If it says the CLI is not installed or not on the path, install it or set `RELAY_CLAUDE` to where it is. If it names an agent definition that does not exist, install the definitions as in [Getting started](/relay/getting-started/#what-you-need).
+
+## Relay refuses to call a model
+
+```
+refusing to call a model while ANTHROPIC_API_KEY is set: unset it, so that calls go through the Claude CLI's own login
+```
+
+See [Costs and your subscription](/relay/costs/). Unset the variable in the shell you run Relay from.
+
+## The tests do not fail
+
+```
+Relay ran the tests: THEY DO NOT FAIL, so they cannot be approved.
+```
+
+The Verifier's tests passed before any work, twice. They do not show the behaviour is missing. Send them back and say what they should check:
+
+```sh
+relay reject "The test calls the old parse function; it must call parse_csv, which does not exist yet"
+```
+
+If the iteration's behaviour already exists in the code, the roadmap was wrong about it. Abandon the feature and start one without it.
+
+## The trunk moved on, and the iteration does not rebase
+
+```
+Note: it does not rebase onto main: ...
+```
+
+Someone committed to the trunk while you were reviewing, and the iteration conflicts with it. Send the iteration back to the Builder with what changed, so it can bring its work in line:
+
+```sh
+relay reject "main now renames Config to Settings; rebase your work on it"
+```
+
+## Another relay command is running
+
+Only one Relay command runs at a time in a repository. Wait for the other to finish, or find the terminal it runs in. `relay status` works meanwhile.
+
+## Abandoning a feature
+
+There is no command to abandon a feature. To do it by hand, from the root of the repository:
+
+```sh
+git worktree remove --force .relay/work/F1-1     # the iteration's working copy, if any
+git branch -D relay/F1-1                          # its branch
+rm .relay/state.json
+```
+
+Iterations already merged stay on your trunk. The log in `.relay/log.jsonl` is kept. The next feature is named `F1` again, since the count was in the file you removed.

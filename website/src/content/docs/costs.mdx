@@ -1,0 +1,25 @@
+---
+title: Costs and your subscription
+description: What Relay's agent calls cost, what the figures it shows mean, and how Relay makes sure calls go through your Claude subscription.
+---
+
+Every agent is a call of the Claude CLI, so every call is made under the account the CLI is signed in to, and counts against that account as any use of Claude Code does.
+
+## The figures Relay shows
+
+`relay status` shows an estimated cost so far, and the log records each call's. These are the Claude CLI's own estimates of what the call would cost at API prices. If the CLI is signed in with a Claude subscription, you are not charged these amounts: the calls count towards your plan's usage limits instead. The figures are still a useful measure of how much work a feature took.
+
+How much a feature takes depends on the size of your code, the model, and how many iterations, rejections and attempts there are. Each iteration makes at least two calls (the Verifier and the Builder), more for each rejection and each failed attempt; each feature makes at least one more (the Analyst).
+
+## Making sure nothing is billed separately
+
+Relay refuses to call a model while any of these environment variables is set: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`. Each would make the CLI send calls to an API account, Amazon Bedrock or Google Vertex, billed separately from a subscription.
+
+Relay cannot see your account's settings. If your plan allows extra usage beyond its limits, a long feature can draw on it like any other use of Claude Code; turn it off in your account if you do not want that.
+
+## Using less
+
+- Keep iterations small: ask for a smaller first iteration when you review the roadmap.
+- Make your test command fast: it runs several times per iteration.
+- Choose the model in `relay.toml` (`model`): a smaller model costs less, a larger one may need fewer attempts.
+- Write specific feedback: a vague rejection tends to need another.

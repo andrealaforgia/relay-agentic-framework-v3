@@ -1,0 +1,208 @@
+---
+title: Your first feature
+description: A whole feature delivered with Relay, from an idea to two iterations on the trunk, with everything Relay prints and what to do at each step.
+---
+
+This page follows one feature from the idea to the trunk: a small Rust library that converts temperatures. Everything shown as printed by Relay was copied from a run, with only the long paths shortened. The project is a new Cargo library (`cargo new --lib temperature`), set up as in [Getting started](/relay/getting-started/).
+
+## 1. Give Relay the idea
+
+```sh
+relay start "A library that converts temperatures between Celsius and Fahrenheit"
+```
+
+Say what you want as an outcome, in your own words. The Analyst reads your code first, so it knows what is already there.
+
+Relay calls the Analyst, which takes a minute or two, and then stops and shows you its roadmap:
+
+```
+The Analyst is writing the roadmap...
+F1: A library that converts temperatures between Celsius and Fahrenheit
+Iteration 1 of 2. Estimated cost so far: $0.21 at API prices.
+
+WAITING FOR YOU: the roadmap.
+
+A library function that converts temperatures between Celsius and Fahrenheit, delivered in two thin iterations.
+
+1. Celsius to Fahrenheit
+   A caller can convert a temperature in Celsius to Fahrenheit.
+   - to_fahrenheit(0.0) returns 32.0
+   - to_fahrenheit(100.0) returns 212.0
+   - to_fahrenheit(-40.0) returns -40.0
+2. Fahrenheit to Celsius
+   A caller can convert a temperature in Fahrenheit to Celsius.
+   - to_celsius(32.0) returns 0.0
+   - to_celsius(212.0) returns 100.0
+
+Approve: relay approve
+Send back: relay reject "what should change"
+```
+
+`F1` is the feature's name: the first feature of this repository. The cost is the Claude CLI's estimate at API prices; see [Costs and your subscription](/relay/costs/).
+
+## 2. Approve the roadmap
+
+Read it as the person who will use the result. Is each iteration something you could see working? Is the first one small? Are the criteria the ones you care about? [Reviewing well](/relay/reviewing/#the-roadmap) has a checklist.
+
+If something is wrong, send it back and say what:
+
+```sh
+relay reject "Round results to one decimal place, and add a third iteration for Kelvin"
+```
+
+The Analyst revises it with your feedback and Relay shows you the new roadmap. This one is right, so:
+
+```sh
+relay approve
+```
+
+## 3. Relay checks the trunk, and the Verifier writes the tests
+
+```
+Iteration 1: checking the trunk's tests pass first...
+The Verifier is writing the acceptance tests...
+F1: A library that converts temperatures between Celsius and Fahrenheit
+Iteration 1 of 2. Estimated cost so far: $0.55 at API prices.
+
+WAITING FOR YOU: the acceptance tests of iteration 1, Celsius to Fahrenheit.
+
+Relay ran the tests: they fail, as they must before the work.
+
+Wrote tests/fahrenheit.rs with three tests, one per criterion, calling temperature::to_fahrenheit. They fail to compile because the function does not exist yet.
+
+diff --git a/tests/fahrenheit.rs b/tests/fahrenheit.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/fahrenheit.rs
+@@ -0,0 +1,16 @@
++use temperature::to_fahrenheit;
++
++#[test]
++fn freezing_point() {
++    assert_eq!(to_fahrenheit(0.0), 32.0);
++}
++
++#[test]
++fn boiling_point() {
++    assert_eq!(to_fahrenheit(100.0), 212.0);
++}
++
++#[test]
++fn minus_forty_is_the_same() {
++    assert_eq!(to_fahrenheit(-40.0), -40.0);
++}
+
+The failing run, last lines:
+$ cargo build --all-targets
+   Compiling temperature v0.1.0 (.../temperature/.relay/work/F1-1)
+error[E0432]: unresolved import `temperature::to_fahrenheit`
+ --> tests/fahrenheit.rs:1:5
+  |
+1 | use temperature::to_fahrenheit;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^ no `to_fahrenheit` in the root
+
+error: could not compile `temperature` (test "fahrenheit") due to 1 previous error
+
+Approve: relay approve
+Send back: relay reject "what should change"
+```
+
+Three things happened before Relay asked you anything:
+
+1. Relay made a working copy of your trunk for this iteration (in `.relay/work/F1-1`, on the branch `relay/F1-1`) and ran your tests there. They passed. Had they failed, Relay would have stopped: see [What Relay checks](/relay/what-relay-checks/#1-the-trunk-is-green-before-an-iteration-starts).
+2. The Verifier wrote the tests, in your project's own test framework and conventions.
+3. Relay ran your test command again, and it failed. Here it fails because the function does not exist yet, which is the right reason.
+
+You see the whole diff of the tests and the end of the failing run.
+
+## 4. Approve the tests
+
+This is the most important review. Once you approve them, these tests are what "done" means for the iteration, and the Builder cannot change them. Check each criterion has a test, and each test checks what its criterion says. [Reviewing well](/relay/reviewing/#the-acceptance-tests) says what to look for.
+
+```sh
+relay approve
+```
+
+## 5. The Builder writes the code
+
+```
+The Builder is working (attempt 1 of 3)...
+F1: A library that converts temperatures between Celsius and Fahrenheit
+Iteration 1 of 2. Estimated cost so far: $0.97 at API prices.
+
+WAITING FOR YOU: iteration 1, Celsius to Fahrenheit, is built.
+
+Relay ran the tests: they pass, and the approved tests are unchanged.
+
+Added to_fahrenheit to src/lib.rs: celsius * 9/5 + 32. All tests pass.
+
+ Cargo.lock          |  7 +++++++
+ src/lib.rs          | 16 +++-------------
+ tests/fahrenheit.rs | 16 ++++++++++++++++
+ 3 files changed, 26 insertions(+), 13 deletions(-)
+
+Every change: git diff d408fc185f7e relay/F1-1
+Try it:       cd .../temperature/.relay/work/F1-1
+
+Approve: relay approve
+Send back: relay reject "what should change"
+```
+
+Before showing you this, Relay checked the files of the tests you approved are byte for byte as you approved them, and that your whole test command passes. Had the Builder failed, Relay would have told it what failed and let it try again, up to three times.
+
+`Cargo.lock` appears because building the project on a clean copy created it. Relay commits what your own build produces separately from the tests, so it is not mistaken for a test.
+
+## 6. Look at the code, and approve the iteration
+
+The summary lists every file changed. To read the whole change:
+
+```sh
+git diff d408fc185f7e relay/F1-1
+```
+
+To try it, go to the working copy Relay printed and run whatever you like there. When you are happy:
+
+```sh
+relay approve
+```
+
+Relay moves your trunk forward to the iteration, and goes straight on to the next one: it checks the trunk, the Verifier writes the tests of iteration 2, and Relay stops for you again.
+
+```
+Iteration 2: checking the trunk's tests pass first...
+The Verifier is writing the acceptance tests...
+F1: A library that converts temperatures between Celsius and Fahrenheit
+Iteration 2 of 2. Estimated cost so far: $1.26 at API prices.
+
+WAITING FOR YOU: the acceptance tests of iteration 2, Fahrenheit to Celsius.
+...
+```
+
+## 7. And again, until the last iteration
+
+Iteration 2 goes the same way: approve its tests, approve the built iteration. After the last approval:
+
+```
+F1: A library that converts temperatures between Celsius and Fahrenheit
+Iteration 2 of 2. Estimated cost so far: $1.64 at API prices.
+
+Done: every iteration is on main.
+```
+
+Your trunk now has the feature, as a readable series of commits:
+
+```
+$ git log --oneline
+ab12750 F1 iteration 2: Fahrenheit to Celsius
+81fb87b F1 iteration 2: acceptance tests for Fahrenheit to Celsius
+15ef123 F1 iteration 1: Celsius to Fahrenheit
+e284ae5 F1 iteration 1: acceptance tests for Celsius to Fahrenheit
+99a815c Files produced by the project's setup and tests
+d408fc1 Relay
+```
+
+The tests come before the code that makes them pass, in every iteration. If `push = true` is set in `relay.toml`, Relay also pushed the trunk after each approval; by default it does not, and you push when you choose.
+
+## If you stop halfway
+
+You can close the terminal at any point. `relay status` tells you where things are, and what you are being asked. If Relay was in the middle of a step when it stopped, `relay status` says so and `relay resume` carries on from that step. See [When something goes wrong](/relay/troubleshooting/).

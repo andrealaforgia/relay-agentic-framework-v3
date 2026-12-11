@@ -1,0 +1,51 @@
+---
+title: What Relay checks
+description: The checks Relay's own code makes, with no model involved, before you are asked to approve anything, and what they do not prove.
+---
+
+Agents propose. Relay's own code checks, and it never asks a model whether something is acceptable. These are the checks, in the order they happen in an iteration. Each is made by running your project's own commands, or by Git.
+
+## 1. The trunk is green before an iteration starts
+
+Before the Verifier writes anything, Relay makes a fresh working copy of the trunk and runs your setup and test commands. If they fail, Relay stops with the status **blocked** and shows you the output.
+
+**Why:** the next check relies on the tests failing. On a trunk whose tests already fail, a failing run proves nothing about the new tests. Fix the trunk, commit, and run `relay resume`.
+
+Whatever your build creates on a clean copy (a lock file, generated code) is committed apart, as "Files produced by the project's setup and tests", so it is never mistaken for one of the Verifier's tests.
+
+## 2. The acceptance tests fail before the work
+
+After the Verifier writes the tests, Relay runs your test command. It must fail, and the Verifier must have changed at least one file.
+
+**Why:** a test that passes before the behaviour exists does not test the behaviour. If the tests pass, the Verifier is told and tries once more; if they still pass, you see them marked **THEY DO NOT FAIL**, and `relay approve` refuses them. Send them back with what they should check.
+
+**What it does not prove:** that they fail *for the right reason*. A test that fails because of a typo also fails. That is why you see the end of the failing run, and why the tests need your approval: see [Reviewing well](/relay/reviewing/#the-acceptance-tests).
+
+## 3. The approved tests are not changed
+
+When you approve the tests, Relay records exactly which files the Verifier changed, and their content. After every attempt of the Builder, Relay compares each of those files with what you approved, byte for byte.
+
+**Why:** the easiest way to make a failing test pass is to change the test. If the Builder changed one, Relay puts it back as you approved it, does not count the attempt as passing, and tells the Builder to make the tests pass without changing them.
+
+The Builder may add more tests of its own, and change any other file.
+
+## 4. The whole test suite passes after the work
+
+Relay runs your setup and test commands on the iteration's working copy. They must succeed: the new tests and every test that was there before.
+
+**Why:** it is what "done" means. A Builder whose work fails is given the end of the output and tries again, up to three attempts; then Relay stops and asks you.
+
+## 5. The trunk only moves forward
+
+When you approve an iteration, Relay moves your trunk to it by a fast-forward: the trunk gains the iteration's commits and loses nothing.
+
+If the trunk moved on while you were reviewing (someone committed to it), Relay rebases the iteration onto the new trunk and runs the tests again before moving it. If the rebase conflicts, Relay leaves the iteration waiting for you and says so. If the tests fail after the rebase, the Builder is told and fixes it, and you are asked to approve the iteration again.
+
+If your trunk branch is checked out in your own copy, Relay updates it with `git merge --ff-only`; otherwise it moves the branch without touching your copy.
+
+## What the checks do not cover
+
+- **That the tests test the right thing.** Relay checks they fail and then pass, unchanged. Whether they check what you meant is your review of the tests.
+- **That the code is good.** Relay checks it passes your tests. Its design, readability and security are your review of the iteration.
+- **What your commands do.** Relay trusts your test command to exit with 0 when every test passes and with anything else when one fails. A command that always exits 0 makes every check meaningless.
+- **Files the Verifier changed that are not tests.** Relay protects every file the Verifier changed. If it touched product code, that code is protected too, and the Builder cannot change it. You see every file it changed before you approve, so send such tests back.

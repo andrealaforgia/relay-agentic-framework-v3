@@ -1,0 +1,26 @@
+---
+title: Limits
+description: What Relay does not do, and the assumptions it makes about your project.
+---
+
+Relay is deliberately small. These are its limits as it stands.
+
+**One feature at a time in a repository,** and its iterations one after another. A second `relay start` is refused until the feature is done.
+
+**No command to abandon a feature.** It can be done by hand: see [Abandoning a feature](/relay/troubleshooting/#abandoning-a-feature).
+
+**The roadmap is fixed once approved.** To change course, finish the feature, or abandon it, and start another.
+
+**Your commands decide.** Relay trusts your test command to exit with 0 exactly when every test passes. Everything it checks depends on that.
+
+**The agents run on your machine, as you.** The Verifier and the Builder run commands, including your tests, with your account's access. Run Relay on projects you trust, as you would any build.
+
+**Only committed files reach a working copy.** Anything your tests need that is not committed must be created by your `setup` command.
+
+**Everything the Verifier changes is protected,** not only test files. If it changed product code, send its tests back.
+
+**Claude only.** Every agent is a call of the Claude CLI.
+
+**The model is the same for every role,** set by `model` in `relay.toml` or the CLI's default.
+
+**Each Relay command waits for the agents.** A command that calls an agent returns when the agent is done, which can take several minutes. Nothing runs in the background.

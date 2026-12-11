@@ -1,0 +1,20 @@
+{
+  "name": "relay-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "reference": "cd .. && uv run python website/scripts/cli_reference.py",
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check-site": "node scripts/check-site.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14",
+    "starlight-links-validator": "^0.27.1"
+  },
+  "engines": {
+    "node": ">=22.23.4"
+  }
+}
