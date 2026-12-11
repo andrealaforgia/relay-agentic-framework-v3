@@ -48,6 +48,18 @@ def test_an_idea_goes_through_every_gate_to_the_trunk(project: Project) -> None:
     assert "relay/" not in git(project.root, "branch")
 
 
+def test_what_the_build_produces_is_not_taken_for_a_test(project: Project) -> None:
+    project.commit({"run_tests.sh": RUNNER, "tests/true.sh": "true\n"}, "start")
+    project.ok("init", "--test", "sh run_tests.sh", "--setup", "echo 1 > build.lock")
+    git(project.root, "add", "relay.toml")
+    git(project.root, "commit", "-q", "-m", "relay")
+    project.script(roadmap("Add"), verifier(ADD_TEST))
+    project.ok("start", "add")
+    out = project.ok("approve")
+    assert project.state()["feature"]["iterations"][0]["tests"] == ["tests/add.sh"]
+    assert "build.lock" not in out
+
+
 def test_the_person_can_send_the_roadmap_back(project: Project) -> None:
     ready(project)
     project.script(roadmap("Everything"), roadmap("Add", "Multiply"))

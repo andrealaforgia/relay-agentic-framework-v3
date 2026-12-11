@@ -186,7 +186,7 @@ def show(relay: Relay, running: bool) -> None:
         else:
             print(f"Relay ran the tests: THEY DO NOT FAIL. {feature['note']}\n")
         print(iteration.get("verifier_summary", "").strip(), "\n")
-        print(gitops.diff(relay.worktree(), iteration["base"], "HEAD", *iteration["tests"]))
+        print(gitops.diff(relay.worktree(), iteration["tests_base"], "HEAD", *iteration["tests"]))
         print(f"\nThe failing run, last lines:\n{tail(iteration['output'])}\n")
     elif status == "iteration_review":
         iteration = relay.iteration

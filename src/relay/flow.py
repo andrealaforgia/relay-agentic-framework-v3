@@ -246,6 +246,12 @@ class Relay:
                 + checked.output,
             )
             return
+        # What the project's own setup and tests produced on a clean copy (a lock file, say)
+        # is the trunk's, not the Verifier's: it is committed apart, so it is not taken for
+        # a test file and protected.
+        gitops.commit_all(self.worktree(), "Files produced by the project's setup and tests")
+        self.iteration["tests_base"] = gitops.head(self.worktree())
+        self.save()
         self.write_tests("")
 
     def write_tests(self, feedback: str) -> None:
@@ -280,7 +286,7 @@ class Relay:
                 f"{feature['id']} iteration {feature['current'] + 1}: "
                 f"acceptance tests for {item['title']}",
             )
-            files = gitops.changed_files(work, iteration["base"])
+            files = gitops.changed_files(work, iteration["tests_base"])
             checked = self.check(work)
             iteration.update(
                 tests=files, red=bool(files) and not checked.passed,
